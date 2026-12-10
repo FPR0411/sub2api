@@ -1,0 +1,82 @@
+name: Rust PostgreSQL compatibility
+
+on:
+  push:
+    branches: [rust-rewrite]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust/**'
+      - 'backend/migrations/**'
+      - '.github/workflows/rust-postgres.yml'
+  pull_request:
+    branches: [rust-rewrite]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust/**'
+      - 'backend/migrations/**'
+      - '.github/workflows/rust-postgres.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-postgres-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  postgres:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          # Disposable CI service only. Never a deployment configuration.
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - '127.0.0.1:55432:5432'
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      SUB2API_LOCAL_DB_TESTS: '1'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust compiler
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Locate PostgreSQL client and create isolated databases
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v psql
+          psql --version
+          psql -X -h 127.0.0.1 -p 55432 -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE sub2api_rust_test TEMPLATE template0'
+          psql -X -h 127.0.0.1 -p 55432 -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE sub2api_rust_migration_test TEMPLATE template0'
+      - name: Bootstrap independent unchanged SQL reference schema
+        shell: pwsh
+        run: ./rust/store/bootstrap_test_db.ps1 -Psql (Get-Command psql).Source
+      - name: Clone reference schema into separate test databases
+        shell: bash
+        run: |
+          set -euo pipefail
+          for db in sub2api_rust_store_test sub2api_rust_identity_test sub2api_rust_settings_test; do
+            psql -X -h 127.0.0.1 -p 55432 -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE $db TEMPLATE sub2api_rust_test"
+          done
+      - name: Run Rust migration compatibility and cancellation tests
+        run: cargo +1.100.1 test -p sub2api-migrations --test local_postgres --locked -- --ignored --test-threads=1
+      - name: Run real billing transaction and recovery tests
+        run: cargo +1.100.1 test -p sub2api-store --test local_postgres --locked -- --ignored --test-threads=1
+      - name: Run identity read compatibility tests
+        run: cargo +1.100.1 test -p sub2api-store --test identity_postgres --locked -- --ignored --test-threads=1
+      - name: Run settings repository compatibility tests
+        env:
+          SUB2API_SETTINGS_DB_TESTS: '1'
+        run: cargo +1.100.1 test -p sub2api-store --test settings_postgres --locked -- --ignored --test-threads=1

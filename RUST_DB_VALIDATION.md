@@ -2,7 +2,7 @@
 
 ## What this proves, and what it does not
 
-The Rust persistence boundary now executes real PostgreSQL transactions for the original billing command. It is **not wired into the HTTP gateway**, and is not permission to enable remote, billable relay. Browser authentication, account scheduling, usage-log persistence/recovery, Redis behavior and the production migration runner remain incomplete. The unchanged Vue preview is not evidence that its business APIs work.
+The Rust persistence boundary now executes real PostgreSQL transactions for the original billing command. It is **not wired into the HTTP gateway**, and is not permission to enable remote, billable relay. Browser authentication, account scheduling, usage-log persistence/recovery, Redis behavior and production startup integration remain incomplete. A subsequent local-only Rust migration port is documented below; it does not make application startup or existing-data rollout complete. The unchanged Vue preview is not evidence that its business APIs work.
 
 Compatibility reference: Go v0.2.28, `aa5d53fe81509314f371d53e3b3aa6495ac88b00`. `git diff --exit-code aa5d53fe81509314f371d53e3b3aa6495ac88b00 -- backend frontend` returned 0 during this validation. Original Go and Vue source were retained unchanged.
 
@@ -71,9 +71,42 @@ The 15 database scenarios cover exact costs, hot conflict/replay, archive rollba
 
 ## Open acceptance gates
 
-- No production migration runner, upgrade/import, original checksum exception/repair or Atlas alignment acceptance yet. Fresh SQL bootstrap success is not production migration parity.
+- The later local-only migration port now has source-specific checksum/repair/Atlas and full306-chain tests (see the dated continuation below). Production startup wiring, remote TLS targets, real-user upgrade/import rehearsal, backup/restore and crash-boundary rollout acceptance remain open. Fresh bootstrap or local library tests are not production migration certification.
 - No HTTP-to-durable-settlement integration, usage-log insertion, crash-safe recovery journal, billing-worker shutdown/restart proof, cache invalidation or platform-quota flusher yet. **All production relay remains blocked.**
 - No injected lost-COMMIT-ack test or crash-at-every-boundary recovery proof yet. The ambiguous-result API is conservative, not proof of completed recovery.
 - Account quota malformed metadata/JSON shapes, all four hints, mode/weekday/DST boundaries and concurrent distinct identities require further differential coverage against the Go reference.
 - No claim that a pool/semaphore ceiling equals measured RSS. No whole-stack memory/CPU/latency gain has been established by these tests.
 - Full endpoint, CLI, provider, UI, payment, multimedia and operational closure remains governed by `RUST_FEATURE_MATRIX.md`; this work does not mark those contracts complete.
+
+## Same-day continuation: source-compatible Rust migration library
+
+The later `sub2api-migrations` implementation now embeds and executes all306
+original SQL files itself. Latest focused local evidence is8 pure assertions
+plus17 explicitly opted-in PostgreSQL16.16 tests; strict migration-only Clippy
+and release build passed. See `rust/migrations/README.md` for the actual RED/GREEN
+sequence, independent review findings and corrected CancelRequest behavior.
+
+Evidence includes fresh application/reopening retaining synthetic IDs/exact8
+balance, original ledger hashes, historical checksum compatibility, Atlas
+ordering/public probes/blank latest file, transaction rollback versus partial
+notx effects, all7 invalid-index repair mappings, payment-precheck order,
+concurrent startup and cancellation of30-second SQL without waiting30 seconds.
+The external total deadline was also tested against SQL overriding the default
+server statement timeout. Dedicated cleanup retains its admission slot while
+attempting bounded out-of-band cancellation.
+
+This remains a **local-only library**. It is not wired into setup/startup, is not
+a production migrator/backup strategy, and does not certify full old-user data
+compatibility, crash-at-every-boundary recovery or full backend parity. A new
+separate PostgreSQL CI workflow is authored but has no successful run claimed
+here. Identity/settings/JWT work is parallel and needs its own final integrated
+checks; none of it increases the route implementation count by itself.
+
+## Integrated continuation — 2026-12-11
+
+Root independently reran all103 ordinary assertions,2 doctests, strict workspace
+Clippy, formatting and release build successfully. Separate opted-in PostgreSQL
+runs passed20 migrations +15 billing +8 identity +7 settings =50 cases. The3 new
+independent migration edge assertions passed; no new implementation was needed
+for those already-correct ledger/preflight boundaries. See
+`RUST_FOUNDATIONS_VALIDATION.md` for exact command scopes and remaining gates.

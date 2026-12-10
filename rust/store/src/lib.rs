@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 //! Local-only PostgreSQL boundary. Not connected to public HTTP or paid relay.
 mod account_quota;
+pub mod identity;
+pub mod settings;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use std::{net::IpAddr, sync::Arc, time::Duration};
 use sub2api_billing::{BillingCommand, BillingError};
