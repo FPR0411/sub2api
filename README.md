@@ -1,3 +1,5 @@
+> **Rust 重构开发分支，尚不可用于生产。** 本 Fork 正在将服务端完整迁移到 Rust，优先约束空闲占用和负载下的内存增长。当前范围和本机验证记录见 [Rust 开发说明](README_RUST.md) 与 [执行清单](RUST_REWRITE.md)。下方保留的是上游 Go 版说明，安装命令不是 Rust 版安装入口。
+
 <div align="center">
 
 <img src="assets/logo.svg" alt="Sub2API Logo" width="128" />

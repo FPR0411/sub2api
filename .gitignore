@@ -166,3 +166,12 @@ issues/
 .vite/
 # 本地闭源插件开发目录及构建产物不进入 Sub2API 仓库
 /plugins/
+
+# Rust build caches and private local test environments
+target/
+/.local/
+/.tools/
+/rust-config.json
+/rust/bench/results/raw/
+!rust/**/tests/
+!rust/**/tests/**

@@ -1,0 +1,21 @@
+[package]
+name = "sub2api-resource"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared RAII byte-budget accounting for protected Sub2API buffers"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"
+
+[lib]
+path = "src/lib.rs"
+
+# This crate intentionally has no external dependencies.

@@ -1,0 +1,234 @@
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RuntimeConfig {
+    pub listen: SocketAddr,
+    pub api_keys: Vec<String>,
+    pub upstream_base_url: Option<String>,
+    pub upstream_api_key: Option<String>,
+    pub limits: Limits,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    pub max_concurrent_requests: usize,
+    pub max_request_bytes: usize,
+    pub request_budget_bytes: usize,
+    pub max_response_bytes: usize,
+    pub max_stream_chunk_bytes: usize,
+    pub header_timeout_seconds: u64,
+    pub stream_idle_timeout_seconds: u64,
+    pub total_timeout_seconds: u64,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:8080".parse().unwrap(),
+            api_keys: Vec::new(),
+            upstream_base_url: None,
+            upstream_api_key: None,
+            limits: Limits::default(),
+        }
+    }
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_concurrent_requests: 16,
+            max_request_bytes: 8 * 1024 * 1024,
+            request_budget_bytes: 32 * 1024 * 1024,
+            max_response_bytes: 8 * 1024 * 1024,
+            max_stream_chunk_bytes: 1024 * 1024,
+            header_timeout_seconds: 30,
+            stream_idle_timeout_seconds: 60,
+            total_timeout_seconds: 1800,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("invalid configuration: {0}")]
+pub struct ConfigError(pub &'static str);
+
+pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+
+impl RuntimeConfig {
+    pub fn from_json(data: &[u8]) -> Result<Self, ConfigError> {
+        if data.len() > MAX_CONFIG_BYTES {
+            return Err(ConfigError("configuration exceeds the 1 MiB size limit"));
+        }
+        let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
+        let config: Self = serde_json::from_slice(data)
+            .map_err(|_| ConfigError("malformed JSON or unknown configuration field"))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let l = &self.limits;
+        if l.max_concurrent_requests == 0 || l.max_concurrent_requests > 65536 {
+            return Err(ConfigError("max_concurrent_requests must be in 1..=65536"));
+        }
+        if l.max_request_bytes == 0 || l.request_budget_bytes < l.max_request_bytes {
+            return Err(ConfigError(
+                "request byte limit must be positive and fit the shared budget",
+            ));
+        }
+        if l.max_response_bytes == 0 || l.max_stream_chunk_bytes == 0 {
+            return Err(ConfigError(
+                "response and stream chunk limits must be positive",
+            ));
+        }
+        if l.header_timeout_seconds == 0
+            || l.stream_idle_timeout_seconds == 0
+            || l.total_timeout_seconds == 0
+        {
+            return Err(ConfigError("timeouts must be positive"));
+        }
+        if l.header_timeout_seconds > l.total_timeout_seconds
+            || l.stream_idle_timeout_seconds > l.total_timeout_seconds
+        {
+            return Err(ConfigError(
+                "header and idle timeouts must not exceed the total timeout",
+            ));
+        }
+        for key in &self.api_keys {
+            if key.len() < 24 || key.len() > 4096 || key.bytes().any(|b| !b.is_ascii_graphic()) {
+                return Err(ConfigError(
+                    "API keys must contain 24..=4096 visible ASCII bytes without whitespace",
+                ));
+            }
+        }
+        if let Some(base) = &self.upstream_base_url {
+            let url =
+                reqwest::Url::parse(base).map_err(|_| ConfigError("upstream URL is invalid"))?;
+            if !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return Err(ConfigError(
+                    "upstream URL must not contain credentials, a query, or a fragment",
+                ));
+            }
+            let host = url
+                .host_str()
+                .ok_or(ConfigError("upstream URL must have a host"))?;
+            let loopback = host == "localhost"
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
+                return Err(ConfigError(
+                    "upstream must use HTTPS, except for local loopback tests",
+                ));
+            }
+        }
+        if self.upstream_api_key.as_ref().is_some_and(|token| {
+            self.upstream_base_url.is_none()
+                || token.is_empty()
+                || token.len() > 4096
+                || token.bytes().any(|b| !b.is_ascii_graphic())
+        }) {
+            return Err(ConfigError(
+                "upstream token requires a URL and must contain visible ASCII bytes",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configuration_files_reject_unknown_keys_and_invalid_credentials() {
+        assert!(RuntimeConfig::from_json(br#"{"api_keeys": []}"#).is_err());
+        assert!(RuntimeConfig::from_json(br#"{"api_keys": ["short-private-value"]}"#).is_err());
+    }
+
+    #[test]
+    fn configuration_size_is_bounded_and_parse_errors_are_redacted() {
+        assert!(RuntimeConfig::from_json(&vec![b' '; MAX_CONFIG_BYTES + 1]).is_err());
+        let error = RuntimeConfig::from_json(br#"{"api_keys": private-secret}"#)
+            .err()
+            .expect("malformed JSON must fail");
+        assert!(!error.to_string().contains("private-secret"));
+    }
+
+    #[test]
+    fn utf8_bom_from_windows_editors_is_accepted() {
+        assert!(RuntimeConfig::from_json(b"\xef\xbb\xbf{}").is_ok());
+    }
+
+    #[test]
+    fn default_config_is_safe_and_loopback_only() {
+        let c = RuntimeConfig::from_json(b"{}")
+            .expect("an empty JSON object must select safe defaults");
+        assert!(c.listen.ip().is_loopback());
+        assert!(c.validate().is_ok());
+        assert!(c.api_keys.is_empty());
+        assert!(c.upstream_base_url.is_none());
+    }
+
+    #[test]
+    fn zero_concurrency_must_be_rejected() {
+        let mut c = RuntimeConfig::default();
+        c.limits.max_concurrent_requests = 0;
+        assert!(
+            c.validate().is_err(),
+            "unbounded or zero concurrency must not start"
+        );
+    }
+
+    #[test]
+    fn body_limit_cannot_exceed_shared_budget() {
+        let mut c = RuntimeConfig::default();
+        c.limits.request_budget_bytes = c.limits.max_request_bytes - 1;
+        assert!(
+            c.validate().is_err(),
+            "a request must fit within the shared byte budget"
+        );
+    }
+
+    #[test]
+    fn upstream_credentials_in_url_must_be_rejected() {
+        let c = RuntimeConfig {
+            upstream_base_url: Some("https://secret:secret@example.com/v1".into()),
+            ..RuntimeConfig::default()
+        };
+        assert!(
+            c.validate().is_err(),
+            "URL userinfo must not enter request logs"
+        );
+    }
+
+    #[test]
+    fn plain_http_remote_upstream_is_not_silently_allowed() {
+        let c = RuntimeConfig {
+            upstream_base_url: Some("http://example.com/v1".into()),
+            ..RuntimeConfig::default()
+        };
+        assert!(
+            c.validate().is_err(),
+            "upstream API credentials require transport security"
+        );
+    }
+
+    #[test]
+    fn loopback_mock_is_allowed_without_real_credentials() {
+        let mut c = RuntimeConfig {
+            upstream_base_url: Some("http://127.0.0.1:32199/v1".into()),
+            ..RuntimeConfig::default()
+        };
+        c.api_keys.push("sk-local-test-0000000000000000".into());
+        assert!(c.validate().is_ok());
+    }
+}

@@ -1,0 +1,96 @@
+# Rust 重构执行记录 / implementation contract
+
+## Status
+
+**开发进行中；尚不可替代生产版 Sub2API。**
+
+This branch is a complete-backend rewrite effort, not a claim that a small proxy already implements all of Sub2API. Do not point experimental builds at a production database. Only publish pre-releases until compatibility and migration gates pass.
+
+- Upstream: https://github.com/Wei-Shaw/sub2api
+- Baseline: `v0.2.28`, commit `aa5d53fe81509314f371d53e3b3aa6495ac88b00`.
+- Fork: https://github.com/FPR0411/sub2api
+- Development branch: `rust-rewrite`.
+- Original source remains in `backend/` and `frontend/` as reference. Rust runtime must not require the Go executable at final parity.
+- License remains LGPL-3.0-or-later; original copyright and license notices are retained.
+
+## User acceptance constraints
+
+1. Prioritize low idle usage and memory bounded by configured workload budgets.
+2. Run functional and **whole-stack** resource validation on the local machine, never deploy a test to the user's servers.
+3. Publish source and honestly labelled GitHub pre-releases for community testing.
+4. No fabricated memory savings, no passing off application-only measurements as total PostgreSQL/Redis/application usage, no comparison of unequal functionality as a win.
+5. Preserve existing API keys, authentication, account capabilities, subscription/billing semantics, database data and admin functionality through tested migration.
+6. Resource admission must not silently drop billable work. Decline excess work before forwarding, or fail explicitly and record reconciliation requirements.
+
+## Structure
+
+- `rust/resource/`: shared, byte-counted RAII reservations. It measures reserved payload bytes, not entire process RSS.
+- `rust/protocol/`: bounded incremental SSE framing and usage parsing; transport cancellation and protocol conversion must be covered separately.
+- `rust/server/`: async HTTP entry point, security/configuration validation, admission, forwarding and diagnostics.
+- Persistence, account scheduling, billing, admin routes and provider adapters will be added behind explicit interfaces. No permanent dependency on the old Go HTTP backend.
+
+Single-process modular Rust service is the default; do not create extra services merely to look modular. Keep the Vue frontend and the existing PostgreSQL schema initially. Decide optional Redis/single-node coordination only after compatibility tests; do not remove a safety boundary to reduce the footprint.
+
+## Delivery gates
+
+### G0 — repository and reproducibility
+
+- [x] Official fork, fixed compatibility baseline and isolated development branch.
+- [x] Install local Rust/Git tools without changing global PATH.
+- [x] Record manifests, lockfile, build and unit-test commands in CI (remote result pending).
+- [ ] Produce route/config/schema compatibility inventory from pinned sources.
+
+### G1 — bounded first request path
+
+- [x] Resource reservation has zero/overflow/concurrency/cancellation tests (13 unit tests and a non-Clone compile-fail doctest passed locally).
+- [ ] Incremental SSE handles chunk boundaries, CRLF, multiline data and oversized events.
+- [x] Config rejects insecure URLs, invalid auth settings and impossible limits.
+- [ ] HTTP gateway authentication and admission work before contacting upstream.
+- [ ] JSON and SSE preserve payload semantics; cancelled clients release capacity.
+- [ ] Timeouts, overload and unsupported capabilities fail explicitly.
+- [ ] A full path includes safe usage persistence/reconciliation, not only forwarding.
+
+### G2 — compatible data and business logic
+
+- [ ] Original API-key lookup, ACLs, expiry/revocation and user/group/subscription constraints.
+- [ ] Shared database migration history/checksums and advisory-lock behavior.
+- [ ] Transactional/idempotent usage billing and exact decimal calculations.
+- [ ] Provider account selection, concurrency accounting and failover without duplicate charge/replay.
+- [ ] OAuth refresh single-flight/locking, refresh-token rotation and encrypted secret compatibility.
+- [ ] JWT/password/TOTP/session validation and management APIs.
+
+### G3 — provider and management parity
+
+- [ ] OpenAI Chat Completions, Responses HTTP and WebSocket behavior.
+- [ ] Anthropic Messages, count_tokens and streaming/tool events.
+- [ ] Gemini/other baseline provider capabilities, images/audio and documented endpoint matrix.
+- [ ] User/admin/subscription/payment/monitoring/audit/backup behavior.
+- [ ] Plugin-host gRPC/versioning/lifecycle compatibility, or clearly disclosed unsupported plugin capability in pre-releases.
+- [ ] Existing frontend can complete important flows against Rust without a Go process.
+
+### G4 — local acceptance and pre-release
+
+- [ ] Local functional integration suite against deterministic mock upstreams (no paid calls by default).
+- [ ] Test only disposable/de-identified databases; restore and rollback rehearsal.
+- [ ] Cold start, stable idle, parallel streams, slow consumer, repeated disconnect, large request, long WS history, sustained load and recovery after load.
+- [ ] Measure process-private/working-set and whole-stack memory separately; record platform, versions, configuration, dataset, sample interval and workload.
+- [ ] Compare baseline Go, tuned Go, Rust and New API only where functionality/load/storage match.
+- [ ] Release build, checksums, versioned configuration, limitations, test instructions and security disclosure contact.
+- [ ] Tag `rust-v...` and mark GitHub Release **pre-release**; do not trigger the legacy Go release workflow with a misleading `v...` tag.
+
+## Migration safeguards
+
+- Keep migration filenames and checksums intact; do not feed the original migration table into an unrelated default migrator.
+- The original PostgreSQL migration runner handles non-transactional migrations and historical checksum exceptions. This behavior needs dedicated compatibility tests.
+- Route a live request to one implementation only. Do not shadow-send billable requests or run two independent settlement loops against the same account.
+- Restore database snapshots as well as application versions when a rollback requires it; an old image alone is not a data rollback.
+- Do not leak inbound API keys to providers or return upstream credentials/URLs in errors.
+- Unsupported features must have explicit errors and must remain marked unsupported in release notes.
+
+## Local environment discovered
+
+The local host is Windows. A portable Rust MSVC toolchain and existing Visual Studio Build Tools can build native tests. Git and GitHub CLI authentication are now available. Go is available as a workspace-local executable. A working local Docker/WSL Linux runtime has **not** been established. No Linux or whole-stack benchmark has been run yet. Setting up a non-disruptive local test stack is a separate tracked requirement, not a reason to claim a benchmark passed.
+
+## Current verification
+
+Repository establishment and baseline commit are verified. Unit tests and the first Rust modules are being implemented test-first. See subsequent commits for actual test outcomes; checklist items are not performance claims.
