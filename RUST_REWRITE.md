@@ -37,7 +37,7 @@ Single-process modular Rust service is the default; do not create extra services
 
 - [x] Official fork, fixed compatibility baseline and isolated development branch.
 - [x] Install local Rust/Git tools without changing global PATH.
-- [x] Record manifests, lockfile, build and unit-test commands in CI (remote result pending).
+- [x] Record manifests, lockfile, build and unit-test commands in CI (Windows 2025 and Ubuntu 24.04 checks verified in run 48483308857).
 - [ ] Produce route/config/schema compatibility inventory from pinned sources.
 
 ### G1 — bounded first request path

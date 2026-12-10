@@ -44,7 +44,7 @@ cargo run --release -p sub2api-server -- --config rust/config.example.json
 - `cargo test --workspace --locked`：资源模块 13 项、服务模块 18 项、不可复制预留凭证的编译失败文档测试 1 项通过；这些是测试项数，不是覆盖率或功能兼容比例。
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`：通过。协议模块还未接入时，Cargo 有 `bytes` workspace 依赖暂未使用的 manifest 提示，不是 RSS 或运行时分配。
 - `cargo build --release --locked -p sub2api-server`：通过；优化二进制的 `--version`、`--check-config` 已运行。
-- 真正启动 Windows 优化二进制的本机临时端口冒烟通过：`GET /health` → `200`、`GET /readyz` → `503`、无密钥 `POST /v1/chat/completions` → `401`；测试进程已关闭。跨平台 CI 已加入，远端结果尚待核实。
+- 真正启动 Windows 优化二进制的本机临时端口冒烟通过：`GET /health` → `200`、`GET /readyz` → `503`、无密钥 `POST /v1/chat/completions` → `401`；测试进程已关闭。跨平台 CI 已核实通过：Windows 2025 与 Ubuntu 24.04 的格式、Clippy、单元/文档测试和优化构建均通过（[运行记录](https://github.com/FPR0411/sub2api/actions/runs/48483308857)）。这不是 Linux 运行占用或整栈性能验证。
 
 还没有本机 Linux/容器全栈数据，也没有发布任何“比 Go 节省多少内存”的数字。后续测试会分别记录应用、PostgreSQL、Redis及整栈，并对齐功能、数据和负载后再和原版 Sub2API、调优 Go、New API 做比较。
 
