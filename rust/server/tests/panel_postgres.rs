@@ -1,0 +1,341 @@
+//! Opt-in real-PostgreSQL HTTP proof for the two panel profile routes.
+//! Synthetic users only; the fixed disposable database is asserted before writes.
+use axum::{
+    body::Body,
+    extract::ConnectInfo,
+    http::{Request, StatusCode},
+};
+use http_body_util::BodyExt;
+use std::{
+    net::SocketAddr,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use sub2api_auth::{JwtSecret, access_claims, derived_token_version, sign_hs256};
+use sub2api_server::{application, config::RuntimeConfig};
+use sub2api_store::{LocalStore, StoreLimits};
+use tokio::task::JoinHandle;
+use tokio_postgres::{Client, Config, NoTls};
+use tower::ServiceExt;
+
+const DATABASE: &str = "sub2api_rust_panel_test";
+const SECRET: &str = "synthetic-panel-test-secret-not-for-production-use";
+fn pg() -> Config {
+    let mut c = Config::new();
+    c.host("127.0.0.1")
+        .port(55432)
+        .user("postgres")
+        .dbname(DATABASE)
+        .options("-c timezone=UTC");
+    c
+}
+struct Fixture {
+    db: Client,
+    driver: JoinHandle<()>,
+    prefix: String,
+    users: Vec<i64>,
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+impl Fixture {
+    async fn new() -> Self {
+        assert_eq!(
+            std::env::var("SUB2API_LOCAL_DB_TESTS").as_deref(),
+            Ok("1"),
+            "explicit local database test opt-in required"
+        );
+        let (db, conn) = pg()
+            .connect(NoTls)
+            .await
+            .expect("fixed disposable panel database must be running");
+        let driver = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let row = db.query_one("SELECT current_database(),current_user,host(inet_server_addr()),inet_server_port(),(SELECT count(*) FROM public.schema_migrations)", &[]).await.unwrap();
+        assert_eq!(row.get::<_, String>(0), DATABASE);
+        assert_eq!(row.get::<_, String>(1), "postgres");
+        assert_eq!(row.get::<_, String>(2), "127.0.0.1");
+        assert_eq!(row.get::<_, i32>(3), 55432);
+        assert_eq!(row.get::<_, i64>(4), 306);
+        Self {
+            db,
+            driver,
+            prefix: format!(
+                "rust-panel-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ),
+            users: Vec::new(),
+        }
+    }
+    async fn user(&mut self, role: &str) -> (i64, String, i64) {
+        let email = format!("{}-{}@example.invalid", self.prefix, self.users.len());
+        let password = format!("synthetic-password-{}", self.users.len());
+        let row = self
+            .db
+            .query_one(
+                "INSERT INTO public.users(email,password_hash,username,role,balance,frozen_balance,total_recharged,concurrency,rpm_limit) VALUES($1,$2,$3,$4,12.5,0,3.25,4,60) RETURNING id",
+                &[&email, &password, &format!("panel-user-{}", self.users.len()), &role],
+            )
+            .await
+            .unwrap();
+        let id = row.get::<_, i64>(0);
+        self.users.push(id);
+        let version = derived_token_version(&email, &password, 0);
+        (id, email, version)
+    }
+    async fn cleanup(&mut self) {
+        for id in self.users.drain(..) {
+            // Deterministic child cleanup for the synthetic user only.
+            for table in ["auth_identities", "user_avatars", "user_allowed_groups"] {
+                let _ = self
+                    .db
+                    .execute(
+                        &format!("DELETE FROM public.{table} WHERE user_id=$1"),
+                        &[&id],
+                    )
+                    .await;
+            }
+            let _ = self
+                .db
+                .execute("DELETE FROM public.users WHERE id=$1", &[&id])
+                .await;
+        }
+    }
+}
+
+fn panel_config() -> RuntimeConfig {
+    RuntimeConfig {
+        panel: Some(
+            serde_json::from_value(serde_json::json!({
+                "database_url": "host=127.0.0.1 port=55432 user=postgres dbname=sub2api_rust_panel_test",
+                "jwt_secret": SECRET,
+                "run_mode": "standard"
+            }))
+            .unwrap(),
+        ),
+        ..RuntimeConfig::default()
+    }
+}
+
+async fn get(path: &str, token: &str) -> (StatusCode, serde_json::Value) {
+    let mut request = Request::builder()
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"));
+    request = request.header("user-agent", "sub2api-rust-panel-test/1.0");
+    let mut request = request.body(Body::empty()).unwrap();
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    let response = application(panel_config())
+        .unwrap()
+        .oneshot(request)
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+fn signed_token(id: i64, email: &str, role: &str, version: i64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let claims = access_claims(id, email, role, version, "", "", now, 600).unwrap();
+    sign_hs256(&claims, &JwtSecret::new(SECRET.as_bytes())).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn real_jwt_and_database_produce_original_profile_envelope() {
+    let mut f = Fixture::new().await;
+    let (id, email, version) = f.user("user").await;
+    let token = signed_token(id, &email, "user", version);
+    let (status, body) = get("/api/v1/auth/me", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["code"], 0);
+    assert_eq!(body["message"], "success");
+    let data = &body["data"];
+    assert_eq!(data["id"], id);
+    assert_eq!(data["email"], email);
+    assert_eq!(data["role"], "user");
+    assert_eq!(data["status"], "active");
+    assert_eq!(data["run_mode"], "standard");
+    assert_eq!(data["balance"], 12.5);
+    assert_eq!(data["frozen_balance"], 0.0);
+    assert_eq!(data["total_recharged"], 3.25);
+    assert_eq!(data["concurrency"], 4);
+    assert_eq!(data["rpm_limit"], 60);
+    assert_eq!(data["identities"]["email"]["bound"], true);
+    assert_eq!(data["identities"]["email"]["bound_count"], 1);
+    assert_eq!(data["auth_bindings"], data["identities"]);
+    // /api/v1/user/profile is the same payload without run_mode.
+    let (status, body) = get("/api/v1/user/profile", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["data"].get("run_mode").is_none());
+    assert_eq!(body["data"]["id"], id);
+
+    // A token expired by the clock is refused by the middleware path.
+    let expired = {
+        let claims = access_claims(id, &email, "user", version, "", "", 1_000, 1).unwrap();
+        sign_hs256(&claims, &JwtSecret::new(SECRET.as_bytes())).unwrap()
+    };
+    let (status, body) = get("/api/v1/auth/me", &expired).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["code"], "TOKEN_EXPIRED");
+
+    // The password-derived version mismatch is a revocation, not an invalid token.
+    let stale = signed_token(id, &email, "user", version ^ 0x1234);
+    let (status, body) = get("/api/v1/auth/me", &stale).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["code"], "TOKEN_REVOKED");
+
+    // A signed token for a nonexistent user never invents a profile.
+    let ghost = signed_token(id + 9_999_999, &email, "user", version);
+    let (status, body) = get("/api/v1/auth/me", &ghost).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["code"], "USER_NOT_FOUND");
+
+    // Inactive accounts are refused after the database read.
+    f.db.execute(
+        "UPDATE public.users SET status='disabled' WHERE id=$1",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    let (status, body) = get("/api/v1/auth/me", &token).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["code"], "USER_INACTIVE");
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn backend_mode_and_session_binding_use_stored_settings() {
+    let mut f = Fixture::new().await;
+    let (id, email, version) = f.user("user").await;
+    let token = signed_token(id, &email, "user", version);
+    async fn set(f: &Fixture, key: &str, value: &str) {
+        f.db.execute(
+                "INSERT INTO public.settings(key,value,updated_at) VALUES($1,$2,NOW()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=EXCLUDED.updated_at",
+                &[&key, &value],
+            )
+            .await
+            .unwrap();
+    }
+    set(&f, "backend_mode_enabled", "true").await;
+    let (status, body) = get("/api/v1/auth/me", &token).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], 403);
+    set(&f, "backend_mode_enabled", "false").await;
+
+    // A bound token presented from a different user agent must not match.
+    let bound = {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let hash = sub2api_auth::session_binding_hash("127.0.0.1", "original-agent/1.0");
+        let claims = access_claims(id, &email, "user", version, "", &hash, now, 600).unwrap();
+        sign_hs256(&claims, &JwtSecret::new(SECRET.as_bytes())).unwrap()
+    };
+    // Binding is disabled by default: the mismatched fingerprint is ignored.
+    let (status, _) = get("/api/v1/auth/me", &bound).await;
+    assert_eq!(status, StatusCode::OK);
+    set(&f, "session_binding_enabled", "true").await;
+    let (status, body) = get("/api/v1/auth/me", &bound).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["code"], "SESSION_BINDING_MISMATCH");
+    set(&f, "session_binding_enabled", "false").await;
+
+    // An enabled rate limiter cannot be honestly served without shared counters.
+    set(
+        &f,
+        "panel_rate_limit_settings",
+        r#"{"enabled":true,"user_rpm":10}"#,
+    )
+    .await;
+    let (status, body) = get("/api/v1/auth/me", &token).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["code"], "SERVICE_UNAVAILABLE");
+    set(&f, "panel_rate_limit_settings", r#"{"enabled":false}"#).await;
+    let (status, _) = get("/api/v1/auth/me", &token).await;
+    assert_eq!(status, StatusCode::OK);
+
+    for key in [
+        "backend_mode_enabled",
+        "session_binding_enabled",
+        "panel_rate_limit_settings",
+    ] {
+        let _ =
+            f.db.execute("DELETE FROM public.settings WHERE key=$1", &[&key])
+                .await;
+    }
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn avatar_and_auth_identities_are_read_from_the_database() {
+    let mut f = Fixture::new().await;
+    let (id, email, version) = f.user("user").await;
+    f.db.execute(
+        "INSERT INTO public.user_avatars(user_id,storage_provider,storage_key,url,content_type,byte_size,sha256) VALUES($1,'local','stored-secret-key','/api/v1/user/avatar/local','image/png',5,'private-sha')",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    let provider_key = format!("{}-ldo-key", f.prefix);
+    let provider_subject = format!("{}-ldo-subject", f.prefix);
+    f.db.execute(
+        "INSERT INTO public.auth_identities(user_id,provider_type,provider_key,provider_subject,metadata) VALUES($1,'linuxdo',$2,$3,'{\"display_name\":\"Bound Alice\",\"avatar_url\":\"/api/v1/user/avatar/local\",\"secret\":\"never-public\"}'::jsonb)",
+        &[&id, &provider_key, &provider_subject],
+    )
+    .await
+    .unwrap();
+    // Confirm the shared store repository sees the same synthetic rows before
+    // relying on the HTTP layer's reading of them.
+    let store = LocalStore::new_local(pg(), StoreLimits::default()).unwrap();
+    let extras = store.profile_extras_by_id(id).await.unwrap();
+    assert_eq!(
+        extras.avatar.as_ref().unwrap().url,
+        "/api/v1/user/avatar/local"
+    );
+    assert_eq!(extras.identities.len(), 1);
+
+    let token = signed_token(id, &email, "user", version);
+    let (status, body) = get("/api/v1/auth/me", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["avatar_url"], "/api/v1/user/avatar/local");
+    assert_eq!(
+        body["data"]["identities"]["linuxdo"]["display_name"],
+        "Bound Alice"
+    );
+    assert_eq!(body["data"]["identities"]["linuxdo"]["bound"], true);
+    assert_eq!(body["data"]["linuxdo_bound"], true);
+    assert_eq!(
+        body["data"]["avatar_source"],
+        serde_json::json!({"provider":"linuxdo","source":"linuxdo"})
+    );
+    let text = body.to_string();
+    assert!(!text.contains("never-public"));
+    assert!(!text.contains("stored-secret-key"));
+    assert!(!text.contains("private-sha"));
+
+    let _ =
+        f.db.execute(
+            "DELETE FROM public.auth_identities WHERE user_id=$1",
+            &[&id],
+        )
+        .await;
+    let _ =
+        f.db.execute("DELETE FROM public.user_avatars WHERE user_id=$1", &[&id])
+            .await;
+    f.cleanup().await;
+}

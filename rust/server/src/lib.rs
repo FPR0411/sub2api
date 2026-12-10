@@ -3,6 +3,7 @@
 pub mod cli;
 pub mod config;
 mod gateway;
+mod panel;
 
 use axum::{
     Json, Router,
@@ -19,11 +20,16 @@ struct AppState {
     config: config::RuntimeConfig,
     key_hashes: Vec<[u8; 32]>,
     transport: Option<gateway::Transport>,
+    panel: Option<panel::Panel>,
 }
 
 pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::ConfigError> {
     config.validate()?;
     let transport = gateway::Transport::new(&mut config)?;
+    let panel = match config.panel.as_ref() {
+        Some(value) => Some(panel::Panel::open(value)?),
+        None => None,
+    };
     let key_hashes = config
         .api_keys
         .drain(..)
@@ -33,6 +39,7 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
         config,
         key_hashes,
         transport,
+        panel,
     });
     Ok(Router::new()
         .route(
@@ -50,6 +57,8 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
             }),
         )
         .route("/v1/chat/completions", post(gateway::relay))
+        .route("/api/v1/auth/me", get(panel::read_profile))
+        .route("/api/v1/user/profile", get(panel::read_profile))
         .with_state(state))
 }
 
@@ -191,4 +200,26 @@ mod tests {
 }
 
 #[cfg(test)]
+mod send_diagnostics {
+    use super::*;
+    fn assert_send<T: Send>(_: &T) {}
+    fn assert_sync<T: Sync>() {}
+    #[test]
+    fn panel_state_and_handler_future_are_send() {
+        assert_sync::<AppState>();
+        let state = Arc::new(AppState {
+            config: config::RuntimeConfig::default(),
+            key_hashes: Vec::new(),
+            transport: None,
+            panel: None,
+        });
+        let request = axum::extract::Request::new(axum::body::Body::empty());
+        let future = panel::read_profile(axum::extract::State(state), request);
+        assert_send(&future);
+    }
+}
+
+#[cfg(test)]
 mod gateway_tests;
+
+pub mod profile;

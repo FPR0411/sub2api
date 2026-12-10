@@ -10,6 +10,7 @@ pub struct RuntimeConfig {
     pub upstream_base_url: Option<String>,
     pub upstream_api_key: Option<String>,
     pub limits: Limits,
+    pub panel: Option<PanelConfig>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -45,6 +46,7 @@ impl Default for RuntimeConfig {
             upstream_base_url: None,
             upstream_api_key: None,
             limits: Limits::default(),
+            panel: None,
         }
     }
 }
@@ -85,6 +87,12 @@ impl RuntimeConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(panel) = &self.panel {
+            if !self.listen.ip().is_loopback() {
+                return Err(ConfigError("experimental panel listener must be loopback"));
+            }
+            panel.open_store()?;
+        }
         let l = &self.limits;
         if l.max_concurrent_requests == 0 || l.max_concurrent_requests > 65536 {
             return Err(ConfigError("max_concurrent_requests must be in 1..=65536"));
@@ -320,5 +328,47 @@ mod transport_configuration_tests {
         c.limits.request_body_timeout_seconds = 30;
         c.limits.total_timeout_seconds = u64::MAX;
         assert!(c.validate().is_err());
+    }
+}
+
+/// Explicit local experiment only. Secrets have no Debug/Serialize implementation.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PanelConfig {
+    pub database_url: String,
+    pub jwt_secret: String,
+    #[serde(default = "standard_run_mode")]
+    pub run_mode: String,
+}
+fn standard_run_mode() -> String {
+    "standard".into()
+}
+impl PanelConfig {
+    pub(crate) fn open_store(&self) -> Result<sub2api_store::LocalStore, ConfigError> {
+        if self.database_url.is_empty()
+            || self.database_url.len() > 16384
+            || self.jwt_secret.len() < 32
+            || self.jwt_secret.len() > 4096
+        {
+            return Err(ConfigError("invalid panel database or JWT secret bounds"));
+        }
+        if self.run_mode != "standard" && self.run_mode != "simple" {
+            return Err(ConfigError("invalid panel run mode"));
+        }
+        if self
+            .jwt_secret
+            .chars()
+            .any(|c| c.is_control() || c == '\u{7f}')
+        {
+            return Err(ConfigError("invalid panel JWT secret text"));
+        }
+        let pg = self
+            .database_url
+            .parse::<tokio_postgres::Config>()
+            .map_err(|_| ConfigError("invalid panel database configuration"))?;
+        // Store's loopback-only numeric host policy is enforced on construction;
+        // a malformed or remote DSN must fail here before any listener serves it.
+        sub2api_store::LocalStore::new_local(pg, sub2api_store::StoreLimits::default())
+            .map_err(|_| ConfigError("invalid local panel database policy"))
     }
 }

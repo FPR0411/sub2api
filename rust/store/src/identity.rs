@@ -15,6 +15,10 @@ pub const MAX_ALLOWED_GROUPS: usize = 1024;
 #[derive(Clone, Eq, PartialEq)]
 pub struct SecretString(String);
 impl SecretString {
+    /// Own an internal secret without adding logging or serialization support.
+    pub fn new(value: String) -> Self {
+        Self(value)
+    }
     pub fn expose_secret(&self) -> &str {
         &self.0
     }

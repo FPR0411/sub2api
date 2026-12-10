@@ -1,0 +1,321 @@
+//! Staged Vue-panel transport backed by the real user/profile repositories.
+//! Authorization failures use the original middleware's string envelopes, while
+//! handler successes/errors use the original numeric envelopes. A missing or
+//! unsupported dependency is always an explicit failure, never a synthetic user.
+use crate::{AppState, config::PanelConfig};
+use axum::{
+    Json,
+    extract::{ConnectInfo, Request, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use sub2api_auth::{
+    JwtError, JwtSecret, derived_token_version, session_binding_hash, validate_jwt,
+};
+use sub2api_store::{
+    LocalStore,
+    identity::{Identity, IdentityError},
+    profile::ProfileExtras,
+    settings::SettingsError,
+};
+
+pub(super) struct Panel {
+    store: LocalStore,
+    secret: JwtSecret,
+    run_mode: String,
+}
+
+impl Panel {
+    pub(super) fn open(config: &PanelConfig) -> Result<Self, crate::config::ConfigError> {
+        Ok(Self {
+            store: config.open_store()?,
+            secret: JwtSecret::new(config.jwt_secret.as_bytes()),
+            run_mode: config.run_mode.clone(),
+        })
+    }
+}
+
+pub(super) fn error(status: StatusCode, code: &'static str, message: &'static str) -> Response {
+    (
+        status,
+        Json(serde_json::json!({"code":code,"message":message})),
+    )
+        .into_response()
+}
+
+fn handler_error(status: StatusCode, code: i64, message: &'static str) -> Response {
+    (
+        status,
+        Json(serde_json::json!({"code":code,"message":message})),
+    )
+        .into_response()
+}
+
+fn bearer(headers: &HeaderMap) -> Result<&str, Response> {
+    let missing = || {
+        error(
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            "Authorization header is required",
+        )
+    };
+    let invalid = || {
+        error(
+            StatusCode::UNAUTHORIZED,
+            "INVALID_AUTH_HEADER",
+            "Authorization header format must be 'Bearer {token}'",
+        )
+    };
+    let header = headers.get("authorization").ok_or_else(missing)?;
+    if header.as_bytes().is_empty() {
+        return Err(missing());
+    }
+    let value = std::str::from_utf8(header.as_bytes()).map_err(|_| invalid())?;
+    let (scheme, token) = value.split_once(' ').ok_or_else(invalid)?;
+    if !scheme.eq_ignore_ascii_case("Bearer") {
+        return Err(invalid());
+    }
+    // Go's strings.TrimSpace: Unicode White_Space only.
+    let token = token.trim_matches(char::is_whitespace);
+    if token.is_empty() {
+        return Err(error(
+            StatusCode::UNAUTHORIZED,
+            "EMPTY_TOKEN",
+            "Token cannot be empty",
+        ));
+    }
+    Ok(token)
+}
+
+fn peer_ip(request: &Request) -> String {
+    request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip().to_string())
+        .unwrap_or_default()
+}
+
+fn user_agent(headers: &HeaderMap) -> String {
+    headers
+        .get("user-agent")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .chars()
+        .take(512)
+        .collect()
+}
+
+struct Authenticated {
+    user: Identity,
+    settings: BTreeMap<String, String>,
+}
+
+async fn authenticate(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: &str,
+    user_agent: &str,
+) -> Result<Authenticated, Response> {
+    let token = bearer(headers)?;
+    let Some(panel) = state.panel.as_ref() else {
+        return Err(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "Panel backend is not configured",
+        ));
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(i64::MAX);
+    let claims = match validate_jwt(token, &panel.secret, now) {
+        Ok(claims) => claims,
+        Err(JwtError::Expired { .. }) => {
+            return Err(error(
+                StatusCode::UNAUTHORIZED,
+                "TOKEN_EXPIRED",
+                "Token has expired",
+            ));
+        }
+        Err(JwtError::InvalidToken | JwtError::TokenTooLarge) => {
+            return Err(error(
+                StatusCode::UNAUTHORIZED,
+                "INVALID_TOKEN",
+                "Invalid token",
+            ));
+        }
+    };
+    let user = match panel.store.identity_by_id(claims.user_id).await {
+        Ok(user) => user,
+        Err(IdentityError::Missing) => {
+            return Err(error(
+                StatusCode::UNAUTHORIZED,
+                "USER_NOT_FOUND",
+                "User not found",
+            ));
+        }
+        Err(_) => {
+            return Err(error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR",
+                "Failed to load user",
+            ));
+        }
+    };
+    if user.status != "active" {
+        return Err(error(
+            StatusCode::UNAUTHORIZED,
+            "USER_INACTIVE",
+            "User account is not active",
+        ));
+    }
+    let version = derived_token_version(&user.email, user.password_hash.expose_secret(), 0);
+    if version != claims.token_version {
+        return Err(error(
+            StatusCode::UNAUTHORIZED,
+            "TOKEN_REVOKED",
+            "Token has been revoked (password changed)",
+        ));
+    }
+    let mut keys: Vec<&str> = vec![
+        "session_binding_enabled",
+        "backend_mode_enabled",
+        "panel_rate_limit_settings",
+    ];
+    keys.extend_from_slice(sub2api_server_profile_keys());
+    let repository = panel
+        .store
+        .settings(sub2api_store::settings::SettingsLimits::default())
+        .map_err(|_| {
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR",
+                "Failed to load settings",
+            )
+        })?;
+    let values = match repository.get_many(&keys).await {
+        Ok(values) => values,
+        // The original binding switch fails open to false on a settings read
+        // error, but profile binding flags would be fabricated. Refuse instead.
+        Err(_) => {
+            return Err(error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                "Panel settings are unavailable",
+            ));
+        }
+    };
+    let settings: BTreeMap<String, String> = values
+        .iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    if settings
+        .get("panel_rate_limit_settings")
+        .is_some_and(|raw| {
+            serde_json::from_str::<serde_json::Value>(raw)
+                .ok()
+                .and_then(|v| v.get("enabled").and_then(serde_json::Value::as_bool))
+                .unwrap_or(false)
+        })
+    {
+        // Enforcing this needs shared counters (Redis) that this milestone does
+        // not have; silently ignoring an enabled limiter would be unsafe.
+        return Err(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "Panel rate limiting is not available in this build",
+        ));
+    }
+    if settings
+        .get("backend_mode_enabled")
+        .is_some_and(|raw| raw == "true")
+        && user.role != "admin"
+    {
+        return Err(handler_error(
+            StatusCode::FORBIDDEN,
+            403,
+            "Backend mode is active. User self-service is disabled.",
+        ));
+    }
+    if settings
+        .get("session_binding_enabled")
+        .is_some_and(|raw| raw == "true")
+    {
+        let current = session_binding_hash(peer, user_agent);
+        if !claims.bnd.is_empty() && !current.is_empty() && current != claims.bnd {
+            return Err(error(
+                StatusCode::UNAUTHORIZED,
+                "SESSION_BINDING_MISMATCH",
+                "Session network fingerprint changed, please login again",
+            ));
+        }
+    }
+    Ok(Authenticated { user, settings })
+}
+
+/// Headers are checked before any database work so an unauthenticated request
+/// never reveals whether a database is reachable.
+pub(super) async fn read_profile(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    // Copy only the small, Send-safe request facts before the first await: the
+    // body type is not Sync, so borrowing the request across an await would make
+    // the handler future non-Send.
+    let headers = request.headers().clone();
+    let peer = peer_ip(&request);
+    let agent = user_agent(&headers);
+    let is_me = request.uri().path().ends_with("/auth/me");
+    let Authenticated { user, settings } = match authenticate(&state, &headers, &peer, &agent).await
+    {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let Some(panel) = state.panel.as_ref() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "Panel backend is not configured",
+        );
+    };
+    let extras: ProfileExtras = match panel.store.profile_extras_by_id(user.id).await {
+        Ok(extras) => extras,
+        Err(_) => {
+            return handler_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                500,
+                "Failed to load user profile",
+            );
+        }
+    };
+    let run_mode = is_me.then_some(panel.run_mode.as_str());
+    let data = match crate::profile::project(&user, &extras, &settings, run_mode) {
+        Ok(data) => data,
+        Err(_) => {
+            return handler_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                500,
+                "Failed to build user profile",
+            );
+        }
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({"code":0,"message":"success","data":data})),
+    )
+        .into_response()
+}
+
+fn sub2api_server_profile_keys() -> &'static [&'static str] {
+    crate::profile::BINDING_SETTING_KEYS
+}
+
+#[allow(dead_code)]
+fn settings_error_is_fatal(error: &SettingsError) -> bool {
+    // Every settings read failure is fatal here; this documents that defaults
+    // must never be invented for an authenticated profile.
+    !matches!(error, SettingsError::NotFound)
+}
