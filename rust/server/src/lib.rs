@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
+mod auth_http;
 pub mod cli;
 pub mod config;
-mod auth_http;
 mod gateway;
 mod panel;
+mod public_settings;
 mod refresh;
 
 use axum::{
@@ -65,6 +66,7 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
         .route("/api/v1/auth/refresh", post(auth_http::refresh))
         .route("/api/v1/auth/logout", post(auth_http::logout))
         .route("/api/v1/auth/register", post(auth_http::register))
+        .route("/api/v1/settings/public", get(public_settings::read_public))
         .with_state(state))
 }
 

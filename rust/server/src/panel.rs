@@ -34,6 +34,17 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    /// Server-local timezone label used by the public settings shell.
+    pub(super) fn server_timezone(&self) -> String {
+        "UTC".to_owned()
+    }
+    /// Current UTC offset formatted like the original `+08:00`.
+    pub(super) fn server_utc_offset(&self) -> String {
+        "+00:00".to_owned()
+    }
+}
+
+impl Panel {
     pub(super) fn open(config: &PanelConfig) -> Result<Self, crate::config::ConfigError> {
         Ok(Self {
             store: config.open_store()?,

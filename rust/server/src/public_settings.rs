@@ -1,0 +1,319 @@
+#![allow(clippy::too_many_lines)]
+//! Public settings projection for the login/home shell. Reads the real `settings`
+//! table and never invents defaults for a value the original does not default.
+//! Captcha/notify secrets are never included; only the original public site keys.
+use crate::{AppState, panel::Panel};
+use axum::{
+    Json,
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use std::sync::Arc;
+use sub2api_store::settings::SettingsLimits;
+
+const KEYS: &[&str] = &[
+    "registration_enabled",
+    "email_verify_enabled",
+    "force_email_on_third_party_signup",
+    "registration_email_suffix_whitelist",
+    "registration_email_domain_quota_enabled",
+    "promo_code_enabled",
+    "password_reset_enabled",
+    "invitation_code_enabled",
+    "totp_enabled",
+    "passkey_enabled",
+    "login_agreement_enabled",
+    "login_agreement_mode",
+    "login_agreement_updated_at",
+    "login_agreement_revision",
+    "login_agreement_documents",
+    "turnstile_enabled",
+    "turnstile_site_key",
+    "tencent_captcha_enabled",
+    "tencent_captcha_app_id",
+    "tencent_captcha_region",
+    "aliyun_captcha_enabled",
+    "aliyun_captcha_scene_id",
+    "aliyun_captcha_prefix",
+    "aliyun_captcha_region",
+    "site_name",
+    "site_logo",
+    "site_subtitle",
+    "api_base_url",
+    "contact_info",
+    "doc_url",
+    "home_content",
+    "compact_home_enabled",
+    "hide_ccs_import_button",
+    "purchase_subscription_enabled",
+    "purchase_subscription_url",
+    "table_default_page_size",
+    "table_page_size_options",
+    "custom_menu_items",
+    "custom_endpoints",
+    "dingtalk_oauth_enabled",
+    "linuxdo_oauth_enabled",
+    "wechat_oauth_enabled",
+    "wechat_oauth_open_enabled",
+    "wechat_oauth_mp_enabled",
+    "wechat_oauth_mobile_enabled",
+    "oidc_oauth_enabled",
+    "oidc_oauth_provider_name",
+    "github_oauth_enabled",
+    "google_oauth_enabled",
+    "backend_mode_enabled",
+    "mcp_enabled",
+    "payment_enabled",
+    "payment_balance_disabled",
+    "balance_low_notify_enabled",
+    "account_quota_notify_enabled",
+    "balance_low_notify_threshold",
+    "balance_low_notify_recharge_url",
+    "channel_monitor_enabled",
+    "channel_monitor_mode",
+    "channel_monitor_default_interval_seconds",
+    "channel_monitor_hide_throughput",
+    "channel_monitor_show_quota",
+    "channel_monitor_hide_user_ranking",
+    "available_channels_enabled",
+    "subscription_enabled",
+    "model_plaza_enabled",
+    "model_plaza_require_auth",
+    "plugin_management_enabled",
+    "affiliate_enabled",
+    "risk_control_enabled",
+    "allow_user_view_error_requests",
+];
+
+fn unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({
+            "code": 503,
+            "reason": "SERVICE_UNAVAILABLE",
+            "message": "service temporarily unavailable"
+        })),
+    )
+        .into_response()
+}
+
+/// Original helpers: `isTrueSettingValue` is a strict equality to "true";
+/// `isFalseSettingValue` treats missing/empty/anything-not-"false" history per
+/// source. Only the two forms used by the public projection are reproduced.
+fn is_false(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "false" | "0" | "no" | "off"
+        )
+    })
+}
+fn is_true(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| raw.trim() == "true")
+}
+/// Go returns the raw stored string for most public fields (no trimming).
+fn text(values: &sub2api_store::settings::SettingsValues, key: &str) -> String {
+    values.get(key).unwrap_or_default().to_owned()
+}
+/// Only `purchase_subscription_url` is TrimSpace-d in the original service.
+fn trimmed_text(values: &sub2api_store::settings::SettingsValues, key: &str) -> String {
+    values.get(key).unwrap_or_default().trim().to_owned()
+}
+fn json_array(values: &sub2api_store::settings::SettingsValues, key: &str) -> serde_json::Value {
+    values
+        .get(key)
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.trim()).ok())
+        .filter(serde_json::Value::is_array)
+        .unwrap_or_else(|| serde_json::json!([]))
+}
+fn integer(values: &sub2api_store::settings::SettingsValues, key: &str, fallback: i64) -> i64 {
+    values
+        .get(key)
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .unwrap_or(fallback)
+}
+fn number(values: &sub2api_store::settings::SettingsValues, key: &str) -> f64 {
+    values
+        .get(key)
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0)
+}
+
+fn project(panel: &Panel, values: &sub2api_store::settings::SettingsValues) -> serde_json::Value {
+    // Go `getStringOrDefault`: any non-empty stored value wins verbatim.
+    let site_name = match values.get("site_name") {
+        Some(raw) if !raw.is_empty() => raw.to_owned(),
+        _ => "Sub2API".to_owned(),
+    };
+    let site_subtitle = match values.get("site_subtitle") {
+        Some(raw) if !raw.is_empty() => raw.to_owned(),
+        _ => "Subscription to API Conversion Platform".to_owned(),
+    };
+    let threshold = number(values, "balance_low_notify_threshold");
+    let mut out = serde_json::Map::new();
+    macro_rules! bool_field {
+        ($key:literal) => {
+            out.insert(
+                $key.into(),
+                serde_json::Value::Bool(is_true(values.get($key))),
+            );
+        };
+        ($key:literal, $expr:expr) => {
+            out.insert($key.into(), serde_json::Value::Bool($expr));
+        };
+    }
+    macro_rules! text_field {
+        ($key:literal) => {
+            out.insert($key.into(), serde_json::Value::String(text(values, $key)));
+        };
+        ($key:literal, $value:expr) => {
+            out.insert($key.into(), serde_json::Value::String($value));
+        };
+    }
+    bool_field!("registration_enabled");
+    bool_field!("email_verify_enabled");
+    bool_field!("force_email_on_third_party_signup");
+    out.insert(
+        "registration_email_suffix_whitelist".into(),
+        json_array(values, "registration_email_suffix_whitelist"),
+    );
+    bool_field!("registration_email_domain_quota_enabled");
+    bool_field!(
+        "promo_code_enabled",
+        !is_false(values.get("promo_code_enabled"))
+    );
+    bool_field!("password_reset_enabled");
+    bool_field!("invitation_code_enabled");
+    bool_field!("totp_enabled");
+    bool_field!("passkey_enabled");
+    bool_field!("login_agreement_enabled");
+    text_field!("login_agreement_mode");
+    text_field!("login_agreement_updated_at");
+    text_field!("login_agreement_revision");
+    out.insert(
+        "login_agreement_documents".into(),
+        json_array(values, "login_agreement_documents"),
+    );
+    bool_field!("turnstile_enabled");
+    text_field!("turnstile_site_key");
+    bool_field!("tencent_captcha_enabled");
+    text_field!("tencent_captcha_app_id");
+    text_field!("tencent_captcha_region");
+    bool_field!("aliyun_captcha_enabled");
+    text_field!("aliyun_captcha_scene_id");
+    text_field!("aliyun_captcha_prefix");
+    text_field!("aliyun_captcha_region");
+    text_field!("site_name", site_name);
+    text_field!("site_logo");
+    text_field!("site_subtitle", site_subtitle);
+    text_field!("api_base_url");
+    text_field!("contact_info");
+    text_field!("doc_url");
+    out.insert(
+        "home_content".into(),
+        serde_json::Value::String(values.get("home_content").unwrap_or_default().to_owned()),
+    );
+    bool_field!("compact_home_enabled");
+    bool_field!("hide_ccs_import_button");
+    bool_field!("purchase_subscription_enabled");
+    text_field!(
+        "purchase_subscription_url",
+        trimmed_text(values, "purchase_subscription_url")
+    );
+    out.insert(
+        "table_default_page_size".into(),
+        serde_json::Value::from(integer(values, "table_default_page_size", 20)),
+    );
+    out.insert(
+        "table_page_size_options".into(),
+        json_array(values, "table_page_size_options"),
+    );
+    out.insert(
+        "custom_menu_items".into(),
+        json_array(values, "custom_menu_items"),
+    );
+    out.insert(
+        "custom_endpoints".into(),
+        json_array(values, "custom_endpoints"),
+    );
+    bool_field!("dingtalk_oauth_enabled");
+    bool_field!("linuxdo_oauth_enabled");
+    bool_field!("wechat_oauth_enabled");
+    bool_field!("wechat_oauth_open_enabled");
+    bool_field!("wechat_oauth_mp_enabled");
+    bool_field!("wechat_oauth_mobile_enabled");
+    bool_field!("oidc_oauth_enabled");
+    text_field!("oidc_oauth_provider_name");
+    bool_field!("github_oauth_enabled");
+    bool_field!("google_oauth_enabled");
+    bool_field!("backend_mode_enabled");
+    bool_field!("mcp_enabled", false);
+    bool_field!("payment_enabled");
+    bool_field!("payment_balance_disabled");
+    text_field!("version", env!("CARGO_PKG_VERSION").to_owned());
+    text_field!("server_timezone", panel.server_timezone());
+    text_field!("server_utc_offset", panel.server_utc_offset());
+    bool_field!("balance_low_notify_enabled");
+    bool_field!("account_quota_notify_enabled");
+    out.insert(
+        "balance_low_notify_threshold".into(),
+        serde_json::Value::from(threshold),
+    );
+    text_field!("balance_low_notify_recharge_url");
+    bool_field!(
+        "channel_monitor_enabled",
+        !is_false(values.get("channel_monitor_enabled"))
+    );
+    text_field!("channel_monitor_mode");
+    out.insert(
+        "channel_monitor_default_interval_seconds".into(),
+        serde_json::Value::from(integer(
+            values,
+            "channel_monitor_default_interval_seconds",
+            60,
+        )),
+    );
+    bool_field!(
+        "channel_monitor_hide_throughput",
+        !is_false(values.get("channel_monitor_hide_throughput"))
+    );
+    bool_field!("channel_monitor_show_quota");
+    bool_field!("channel_monitor_hide_user_ranking");
+    bool_field!("available_channels_enabled");
+    bool_field!(
+        "subscription_enabled",
+        !is_false(values.get("subscription_enabled"))
+    );
+    bool_field!("model_plaza_enabled");
+    bool_field!("model_plaza_require_auth");
+    bool_field!("plugin_management_enabled");
+    bool_field!("affiliate_enabled");
+    bool_field!("risk_control_enabled");
+    bool_field!("allow_user_view_error_requests");
+    serde_json::Value::Object(out)
+}
+pub(super) async fn read_public(State(state): State<Arc<AppState>>) -> Response {
+    let Some(panel) = state.panel.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"code":503,"reason":"SERVICE_UNAVAILABLE","message":"service temporarily unavailable"})),
+        )
+            .into_response();
+    };
+    let repository = match panel.store.settings(SettingsLimits::default()) {
+        Ok(repository) => repository,
+        Err(_) => return unavailable(),
+    };
+    let values = match repository.get_many(KEYS).await {
+        Ok(values) => values,
+        Err(_) => return unavailable(),
+    };
+    let data = project(panel, &values);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({"code":0,"message":"success","data":data})),
+    )
+        .into_response()
+}
