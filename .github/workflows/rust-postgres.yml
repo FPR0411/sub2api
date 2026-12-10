@@ -30,19 +30,6 @@ jobs:
   postgres:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          # Disposable CI service only. Never a deployment configuration.
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports:
-          - '127.0.0.1:55432:5432'
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 20
     env:
       SUB2API_LOCAL_DB_TESTS: '1'
     steps:
@@ -52,11 +39,20 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust compiler
         run: rustup toolchain install 1.100.1 --profile minimal
-      - name: Locate PostgreSQL client and create isolated databases
+      - name: Start disposable native PostgreSQL 16 and create isolated databases
         shell: bash
         run: |
           set -euo pipefail
-          command -v psql
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends postgresql-16 postgresql-client-16
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          echo '/usr/lib/postgresql/16/bin' >> "$GITHUB_PATH"
+          # A Docker port mapping reports the bridge address and container port
+          # to inet_server_addr()/inet_server_port(). Keep the fixture's strict
+          # loopback:55432 identity checks by running this ephemeral cluster here.
+          initdb -D "$RUNNER_TEMP/sub2api-postgres" --username=postgres --auth-local=trust --auth-host=trust --encoding=UTF8 --no-locale
+          pg_ctl -D "$RUNNER_TEMP/sub2api-postgres" -l "$RUNNER_TEMP/sub2api-postgres.log" -o "-h 127.0.0.1 -p 55432 -k $RUNNER_TEMP -c max_connections=32 -c shared_buffers=64MB" -w start
+          test "$(psql -X -h 127.0.0.1 -p 55432 -U postgres -d postgres -At -v ON_ERROR_STOP=1 -c "SELECT host(inet_server_addr()) || ':' || inet_server_port()")" = '127.0.0.1:55432'
           psql --version
           psql -X -h 127.0.0.1 -p 55432 -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE sub2api_rust_test TEMPLATE template0'
           psql -X -h 127.0.0.1 -p 55432 -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE sub2api_rust_migration_test TEMPLATE template0'
@@ -80,3 +76,11 @@ jobs:
         env:
           SUB2API_SETTINGS_DB_TESTS: '1'
         run: cargo +1.100.1 test -p sub2api-store --test settings_postgres --locked -- --ignored --test-threads=1
+      - name: Stop disposable PostgreSQL cluster
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "$RUNNER_TEMP/sub2api-postgres/postmaster.pid" ]; then
+            /usr/lib/postgresql/16/bin/pg_ctl -D "$RUNNER_TEMP/sub2api-postgres" -m fast -w stop
+          fi
