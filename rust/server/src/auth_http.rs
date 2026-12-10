@@ -1,0 +1,129 @@
+//! Real database/password login with explicitly process-local refresh sessions.
+//! This transport is experimental: no Redis, captcha verifier, MFA or registration.
+use crate::{AppState, panel::Panel, refresh::{AuthState, SessionError}};
+use axum::{Json, body::to_bytes, extract::{ConnectInfo, Request, State}, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
+use sub2api_auth::{access_claims, derived_token_version, session_binding_hash, sign_hs256};
+use sub2api_store::{identity::{Identity, IdentityError}, profile::ProfileExtras, settings::SettingsLimits};
+const BODY_LIMIT: usize = 16 * 1024;
+const ACCESS_SECONDS: i64 = 24 * 3600;
+const SETTINGS: &[&str] = &["turnstile_enabled", "tencent_captcha_enabled", "aliyun_captcha_enabled", "totp_enabled", "backend_mode_enabled", "session_binding_enabled"];
+fn failure(status: StatusCode, reason: &'static str, message: &'static str) -> Response {
+    (status, Json(json!({"code":status.as_u16(),"reason":reason,"message":message}))).into_response()
+}
+fn unavailable() -> Response { failure(StatusCode::SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE", "service temporarily unavailable") }
+fn invalid_credentials() -> Response { failure(StatusCode::UNAUTHORIZED, "INVALID_CREDENTIALS", "invalid email or password") }
+fn success(data: Value) -> Response { Json(json!({"code":0,"message":"success","data":data})).into_response() }
+fn bad_request(message: &'static str) -> Response { (StatusCode::BAD_REQUEST, Json(json!({"code":400,"message":message}))).into_response() }
+fn clock() -> Result<u64, Response> { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).map_err(|_| unavailable()) }
+fn peer(request: &Request) -> String { request.extensions().get::<ConnectInfo<SocketAddr>>().map(|ConnectInfo(addr)| addr.ip().to_string()).unwrap_or_default() }
+fn binding(peer: &str, headers: &HeaderMap) -> String {
+    let agent = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or_default().chars().take(512).collect::<String>();
+    session_binding_hash(peer, &agent)
+}
+fn rate(state: &AuthState, kind: &str, peer: &str, limit: usize, now: u64) -> Result<(), Response> {
+    if state.allow(kind, peer, limit, now) { return Ok(()); }
+    let mut response = (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":"rate limit exceeded","message":"Too many requests, please try again later"}))).into_response();
+    response.headers_mut().insert("retry-after", axum::http::HeaderValue::from_static("60"));
+    Err(response)
+}
+async fn body<T: for<'de> Deserialize<'de>>(request: Request) -> Result<T, Response> {
+    let bytes = tokio::time::timeout(Duration::from_secs(2), to_bytes(request.into_body(), BODY_LIMIT)).await.map_err(|_| bad_request("Invalid request: body timed out"))?.map_err(|_| failure(StatusCode::PAYLOAD_TOO_LARGE, "REQUEST_TOO_LARGE", "request body exceeds limit"))?;
+    serde_json::from_slice(&bytes).map_err(|_| bad_request("Invalid request: malformed JSON body"))
+}
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct LoginRequest {
+    email: Option<String>, password: Option<String>,
+    turnstile_token: Option<String>, tencent_captcha_ticket: Option<String>, tencent_captcha_randstr: Option<String>,
+}
+fn valid_email(email: &str) -> bool {
+    // Bounded conservative common-address subset of go-playground/validator's
+    // email regex; quoted local-parts and unusual Unicode forms are unsupported.
+    let Some((local, domain)) = email.rsplit_once('@') else { return false; };
+    !local.is_empty() && !local.contains('@') && !local.starts_with('.') && !local.ends_with('.') && !local.contains("..") && !email.chars().any(char::is_whitespace) && !email.chars().any(char::is_control)
+        && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.') && domain.split('.').all(|s| !s.is_empty() && !s.starts_with('-') && !s.ends_with('-') && s.chars().all(|c| c.is_alphanumeric() || c == '-'))
+}
+async fn settings(panel: &Panel) -> Result<BTreeMap<String, String>, Response> {
+    let repo = panel.store.settings(SettingsLimits::default()).map_err(|_| unavailable())?;
+    let settings = repo.get_many(SETTINGS).await.map_err(|_| unavailable())?;
+    Ok(settings.iter().map(|(k,v)| (k.to_owned(), v.to_owned())).collect())
+}
+fn enabled(settings: &BTreeMap<String, String>, key: &str) -> bool { settings.get(key).is_some_and(|v| v == "true") }
+fn gates(user: &Identity, settings: &BTreeMap<String, String>) -> Result<(), Response> {
+    if user.status != "active" { return Err(failure(StatusCode::FORBIDDEN, "USER_NOT_ACTIVE", "user is not active")); }
+    if enabled(settings, "backend_mode_enabled") && user.role != "admin" { return Err(failure(StatusCode::FORBIDDEN, "BACKEND_MODE_ADMIN_ONLY", "Backend mode is active. Only admin login is allowed.")); }
+    if user.totp_enabled && enabled(settings, "totp_enabled") { return Err(failure(StatusCode::NOT_IMPLEMENTED, "MFA_UNSUPPORTED", "two-factor authentication is unsupported in this build")); }
+    Ok(())
+}
+fn token_pair(panel: &Panel, user: &Identity, version: i64, bound: &str, family: Option<&str>, now: u64) -> Result<Value, Response> {
+    let (refresh, session) = panel.auth_state.issue(user.id, version, bound, family, now).map_err(|_| unavailable())?;
+    let access = i64::try_from(now).map_err(|_| unavailable()).and_then(|now| access_claims(user.id, &user.email, &user.role, version, &session.family, &session.binding, now, ACCESS_SECONDS).map_err(|_| unavailable())).and_then(|claims| sign_hs256(&claims, &panel.secret).map_err(|_| unavailable()));
+    match access { Ok(access) => Ok(json!({"access_token":access,"refresh_token":refresh,"expires_in":ACCESS_SECONDS,"token_type":"Bearer"})), Err(error) => { let _ = panel.auth_state.revoke(&refresh); Err(error) } }
+}
+fn user_dto(user: &Identity) -> Result<Value, Response> {
+    let mut value = crate::profile::project(user, &ProfileExtras::default(), &BTreeMap::new(), None).map_err(|_| unavailable())?;
+    let fields = ["id","email","username","role","balance","frozen_balance","concurrency","status","allowed_groups","last_active_at","created_at","updated_at","deleted_at","balance_notify_enabled","balance_notify_threshold_type","balance_notify_threshold","balance_notify_extra_emails","total_recharged","rpm_limit"];
+    value.as_object_mut().ok_or_else(unavailable)?.retain(|k,_| fields.contains(&k.as_str()));
+    Ok(value)
+}
+pub(super) async fn login(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let peer = peer(&request); let bound = binding(&peer, request.headers());
+    let now = match clock() { Ok(v) => v, Err(e) => return e };
+    if let Some(panel) = state.panel.as_ref() { if let Err(e) = rate(&panel.auth_state, "auth-login", &peer, 20, now) { return e; } }
+    let req: LoginRequest = match body(request).await { Ok(v) => v, Err(e) => return e };
+    let email = req.email.unwrap_or_default(); let password = req.password.unwrap_or_default();
+    if !valid_email(&email) || password.is_empty() { return bad_request("Invalid request: email and password are required and email must be valid"); }
+    // Parse supported proof fields but never treat a client proof as verification.
+    let _proof = (req.turnstile_token, req.tencent_captcha_ticket, req.tencent_captcha_randstr);
+    let Some(panel) = state.panel.as_ref() else { return unavailable(); };
+    let settings = match settings(panel).await { Ok(v) => v, Err(e) => return e };
+    if ["turnstile_enabled","tencent_captcha_enabled","aliyun_captcha_enabled"].iter().any(|k| enabled(&settings, k)) { return failure(StatusCode::NOT_IMPLEMENTED, "CAPTCHA_UNSUPPORTED", "captcha verification is unsupported in this build"); }
+    let user = match panel.store.identity_by_email(&email).await { Ok(v) => v, Err(IdentityError::Missing) => return invalid_credentials(), Err(_) => return unavailable() };
+    match panel.passwords.verify(password.as_bytes(), user.password_hash.expose_secret()).await { Ok(true) => (), Ok(false) => return invalid_credentials(), Err(_) => return unavailable() }
+    if let Err(e) = gates(&user, &settings) { return e; }
+    let user_json = match user_dto(&user) { Ok(v) => v, Err(e) => return e };
+    let version = derived_token_version(&user.email, user.password_hash.expose_secret(), 0);
+    let bound = if enabled(&settings, "session_binding_enabled") { bound.as_str() } else { "" };
+    match token_pair(panel, &user, version, bound, None, now) { Ok(mut pair) => { pair["user"] = user_json; success(pair) }, Err(e) => e }
+}
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RefreshRequest { refresh_token: Option<String> }
+fn refresh_error(error: SessionError) -> Response {
+    match error {
+        SessionError::Invalid => failure(StatusCode::UNAUTHORIZED,"REFRESH_TOKEN_INVALID","invalid refresh token"),
+        SessionError::Expired => failure(StatusCode::UNAUTHORIZED,"REFRESH_TOKEN_EXPIRED","refresh token has expired"),
+        SessionError::Capacity | SessionError::Unavailable => unavailable(),
+    }
+}
+pub(super) async fn refresh(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let peer = peer(&request); let bound = binding(&peer, request.headers());
+    let now = match clock() { Ok(v) => v, Err(e) => return e };
+    if let Some(panel) = state.panel.as_ref() { if let Err(e) = rate(&panel.auth_state, "refresh-token", &peer, 30, now) { return e; } }
+    let req: RefreshRequest = match body(request).await { Ok(v) => v, Err(e) => return e };
+    let token = req.refresh_token.unwrap_or_default();
+    if token.is_empty() { return bad_request("Invalid request: refresh_token is required"); }
+    let Some(panel) = state.panel.as_ref() else { return unavailable(); };
+    let session = match panel.auth_state.consume(&token, now) { Ok(v) => v, Err(e) => return refresh_error(e) };
+    let user = match panel.store.identity_by_id(session.user_id).await { Ok(v) => v, Err(IdentityError::Missing) => return refresh_error(SessionError::Invalid), Err(_) => return unavailable() };
+    let settings = match settings(panel).await { Ok(v) => v, Err(e) => return e };
+    if let Err(e) = gates(&user, &settings) { return e; }
+    let version = derived_token_version(&user.email, user.password_hash.expose_secret(), 0);
+    if version != session.token_version { let _ = panel.auth_state.revoke_family(&session.family); return failure(StatusCode::UNAUTHORIZED,"TOKEN_REVOKED","token has been revoked"); }
+    if enabled(&settings,"session_binding_enabled") && !session.binding.is_empty() && !bound.is_empty() && session.binding != bound { let _ = panel.auth_state.revoke_family(&session.family); return failure(StatusCode::UNAUTHORIZED,"SESSION_BINDING_MISMATCH","Session network fingerprint changed, please login again"); }
+    let bound = if enabled(&settings,"session_binding_enabled") { bound.as_str() } else { "" };
+    match token_pair(panel, &user, version, bound, Some(&session.family), now) { Ok(pair) => success(pair), Err(e) => e }
+}
+pub(super) async fn logout(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    // OAuth pending-session consumption/cookie cleanup is not implemented. Do not
+    // silently claim those sessions were revoked when a browser presents them.
+    if request.headers().contains_key("cookie") { return failure(StatusCode::NOT_IMPLEMENTED,"OAUTH_LOGOUT_UNSUPPORTED","OAuth logout is unsupported in this build"); }
+    let req: RefreshRequest = body(request).await.unwrap_or_default();
+    let Some(panel) = state.panel.as_ref() else { return unavailable(); };
+    if let Some(token) = req.refresh_token.filter(|s| !s.is_empty()) { if matches!(panel.auth_state.revoke(&token), Err(SessionError::Unavailable)) { return unavailable(); } }
+    success(json!({"message":"Logged out successfully"}))
+}
+pub(super) async fn register(State(_state): State<Arc<AppState>>, _request: Request) -> Response { failure(StatusCode::NOT_IMPLEMENTED,"REGISTRATION_UNSUPPORTED","registration is unsupported in this build") }

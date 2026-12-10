@@ -2,8 +2,10 @@
 
 pub mod cli;
 pub mod config;
+mod auth_http;
 mod gateway;
 mod panel;
+mod refresh;
 
 use axum::{
     Json, Router,
@@ -59,6 +61,10 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
         .route("/v1/chat/completions", post(gateway::relay))
         .route("/api/v1/auth/me", get(panel::read_profile))
         .route("/api/v1/user/profile", get(panel::read_profile))
+        .route("/api/v1/auth/login", post(auth_http::login))
+        .route("/api/v1/auth/refresh", post(auth_http::refresh))
+        .route("/api/v1/auth/logout", post(auth_http::logout))
+        .route("/api/v1/auth/register", post(auth_http::register))
         .with_state(state))
 }
 

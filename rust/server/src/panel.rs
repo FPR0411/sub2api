@@ -26,9 +26,11 @@ use sub2api_store::{
 };
 
 pub(super) struct Panel {
-    store: LocalStore,
-    secret: JwtSecret,
-    run_mode: String,
+    pub(super) store: LocalStore,
+    pub(super) secret: JwtSecret,
+    pub(super) run_mode: String,
+    pub(super) passwords: sub2api_auth::password::PasswordWorker,
+    pub(super) auth_state: crate::refresh::AuthState,
 }
 
 impl Panel {
@@ -37,6 +39,9 @@ impl Panel {
             store: config.open_store()?,
             secret: JwtSecret::new(config.jwt_secret.as_bytes()),
             run_mode: config.run_mode.clone(),
+            passwords: sub2api_auth::password::PasswordWorker::new(Default::default())
+                .expect("default password limits are valid"),
+            auth_state: crate::refresh::AuthState::default(),
         })
     }
 }
