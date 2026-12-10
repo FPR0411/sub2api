@@ -3,6 +3,7 @@
 mod api_key_gate;
 mod auth_http;
 pub mod cli;
+mod common;
 pub mod config;
 mod gateway;
 mod panel;
@@ -59,6 +60,11 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
                     "Experimental backend is not yet ready for production traffic",
                 )
             }),
+        )
+        .route("/setup/status", get(common::setup_status))
+        .route(
+            "/api/event_logging/batch",
+            post(common::event_logging_batch),
         )
         .route("/v1/chat/completions", post(gateway::relay))
         .route("/api/v1/auth/me", get(panel::read_profile))
