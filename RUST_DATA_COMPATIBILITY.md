@@ -2,9 +2,9 @@
 
 ## 0. 范围、证据与验收状态
 
-基线为 `aa5d53fe81509314f371d53e3b3aa6495ac88b00`（v0.2.28）。本次只读核对本地 `backend/`；执行 `git diff --quiet aa5d53fe81509314f371d53e3b3aa6495ac88b00 -- backend` 返回 0，`git status --short -- backend` 无输出。以下路径与行号均针对这份基线，不是网上其他版本。
+基线为 `aa5d53fe81509314f371d53e3b3aa6495ac88b00`（v0.2.28）。初稿只读核对本地 `backend/`；执行 `git diff --quiet aa5d53fe81509314f371d53e3b3aa6495ac88b00 -- backend` 返回 0，`git status --short -- backend` 无输出。以下路径与行号均针对这份基线，不是网上其他版本。
 
-本文件覆盖 API-key 鉴权、账户候选、usage 扣费/日志、历史迁移器的首条 PostgreSQL 接入契约，不是全库字典或完整功能等价声明。SQL 是**实现设计与待测试模板**：本轮没有连接数据库，没有执行 SQL、迁移或数据库测试，也没有修改 backend/Rust 代码。不要将源码核对视为已通过 PostgreSQL 集成验收。
+本文件覆盖 API-key 鉴权、账户候选、usage 扣费/日志和历史迁移器的首条 PostgreSQL 接入契约，不是完整功能等价声明。初稿是只读源代码审计。2026-12-10 已在 PostgreSQL 16.16 的全量 306 迁移合成库上实现局部 Rust 账务边界，并实际通过 15 项数据库测试；细节及真实 RED/GREEN 见 `RUST_DB_VALIDATION.md`。这里其余 SQL/鉴权/迁移部分仍是设计契约，不得据此声称已通过全库、生产迁移器或 HTTP 整栈验收。
 
 证据优先级：实际 repository SQL/服务分支 + 已排序迁移链，高于初始化 DDL 注释或单份 Ent schema。特别注意：
 
@@ -103,6 +103,8 @@ key 的当前删除同时写 `key=__deleted__<id>__<nonce>` 与 `deleted_at`，`
 
 `usage_billing_repo.Apply`：Normalize → 必须有非空 request_id → BeginTx → claim dedup → 更新订阅/余额/key/账户额度 → Commit。任一步失败 rollback；重复键不更新任何金额，返回 Applied=false。见 `backend/internal/repository/usage_billing_repo.go:22-63,174-215`。
 
+仓储对同时非零的 SubscriptionCost 与 BalanceCost 会同时应用，并不互斥；通常由上层构造命令选择其中一种。不能在 Rust 仓储中擅自丢掉一个维度。
+
 claim 的细节不能合并掉（同文件 `69-109`）：
 
 1. INSERT 热 dedup `ON CONFLICT (request_id,api_key_id) DO NOTHING RETURNING id`。
@@ -127,7 +129,7 @@ request ID 选择为强制 money-event ID 优先，然后 `client:<id>`、`local
 3. `*.sql` 按完整文件名字典序执行；Go `strings.TrimSpace` 后空文件跳过；checksum 是 **trim 后文本字节的 SHA256 小写 hex**，不是原文件 SHA256，也不做内部 CRLF→LF 规范化。见 `176-199`。Rust 若实现 trim，需要与 Go Unicode TrimSpace 语义对齐。
 4. 已记录文件：checksum 相同跳过，不同默认启动失败；不自动更新历史 checksum。例外只允许文件名和 DB/file 两个 checksum 都在该文件的已知集合内；是双向已知版本集合比较，不是“旧值任意可用”。完整白名单见 `76-101`；判定见 `482-500`。移植时按原表逐条复制，并用 golden fixtures 验证，不能省略成全局 ignore。
 5. 普通 migration：同一事务执行内容并 INSERT schema_migrations，任一步失败 rollback（`260-282`）。
-6. `*_notx.sql`：仅支持独立执行 CREATE/DROP INDEX CONCURRENTLY，CREATE 要 IF NOT EXISTS，DROP 要 IF EXISTS；禁止 BEGIN/COMMIT/ROLLBACK、禁止混入普通 SQL；普通文件出现 CONCURRENTLY 也拒绝。见 `503-545`。每条语句执行成功后才单独记录迁移；中途崩溃须可重跑，见 `229-257`。其 splitter 只是按分号分割（`547-556`），不要假装它支持任意 procedural SQL。
+6. `*_notx.sql`：仅支持独立执行 CREATE/DROP INDEX CONCURRENTLY，CREATE 要 IF NOT EXISTS，DROP 要 IF EXISTS；禁止 BEGIN/COMMIT/ROLLBACK、禁止混入普通 SQL；普通文件出现 CONCURRENTLY 也拒绝。见 `503-545`。一个文件的全部语句执行成功后才单独记录该文件迁移；中途崩溃须可重跑，见 `229-257`。其 splitter 只是按分号分割（`547-556`），不要假装它支持任意 procedural SQL。
 7. 某些 notx migration 重试前要删除 invalid index；支付 out_trade_no 唯一索引还做重复检查。已知迁移分支见 `295-318`，invalid 判定必须 `NOT pg_index.indisvalid`（`384-397`）。不要无条件重建所有索引。
 8. 创建/对齐 `atlas_schema_revisions` 是独立历史兼容行为：检测 legacy 记录表后，Atlas 表不存在则创建，表空才插一条 baseline；baseline 来自文件名排序最后一份 migration 及其 trim 后 checksum，type=1、applied=total=0；不是每个文件各建一条 Atlas revision。见 `31-46,165-174,400-438,453-471`。
 9. `035_usage_logs_partitioning.sql:1-4,13-28` 不自动把普通 usage_logs 转分区表；只在本来已分区时补月份。Rust 启动不能自行转换或假设所有安装都分区。
@@ -286,7 +288,7 @@ RETURNING id, created_at;
 
 与上游完全同序时该 INSERT 在扣费 COMMIT 之后独立执行，因而需要日志失败的可观测告警和受界重试。若 Rust 决定把 usage INSERT 放进同一事务以消除崩溃窗口，这是**有意加强原子边界的设计变更**，需测试 FK/日志字段失败是否阻断已发生调用的记债，不能悄悄宣称与上游一模一样。首条链路发布前必须明确选择和验证持久重试方案；仅内存队列不能提供进程崩溃后的账务恢复保证。
 
-## 7. 待执行的本地数据库测试场景（本轮没有执行）
+## 7. 原始本地验收清单（当前执行证据见 RUST_DB_VALIDATION.md）
 
 所有测试使用一次性本地 PostgreSQL 和匿名合成 fixture；不访问生产库，不下载镜像/安装组件。已有可用环境才能运行。测试数据库应由基线完整 migration 链初始化，fixture 不得重造一个与真实表不同的“简易 schema”。
 

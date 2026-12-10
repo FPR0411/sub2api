@@ -1,0 +1,822 @@
+# Sub2API Rust feature-parity audit
+
+Root integration update: 2026-12-10. The initial audit below was read-only; later local execution evidence is recorded separately in `RUST_DB_VALIDATION.md`. Route-level status counts are unchanged. Shortened server/handler/service/repository/setup/pkg/domain/config paths refer to `backend/internal/`; `ent/schema/` refers to `backend/ent/schema/`.
+
+## Scope, evidence and decision
+
+- Compatibility target: **v0.2.28, `aa5d53fe81509314f371d53e3b3aa6495ac88b00`**, as specified by `AGENTS.md:4`. Preserve the Vue application unchanged; replace **all** backend/core business behavior with Rust. An indefinitely retained Go proxy is not completion.
+- Audit date: 2026-12-10. This is a **read-only source audit**, not a test run, production certification, benchmark, security certification or deployment. Only this document is owned/changed by this audit. No networking, CLI, migrations or application execution was used.
+- The original backend files in this checkout are the inspected compatibility reference. Their identity against the pinned commit was **not independently checked with Git** in this audit; lead must verify that before freezing the contract. Counts describe these inspected sources, not an independently downloaded tag. Other agents can change Rust concurrently, so this is a source snapshot and must be refreshed after integration.
+- Router assembly: `backend/internal/server/router.go:116-136`. All ten production registration sources, setup registration and page registration were read. Handler/service wiring: `backend/internal/handler/wire.go:12-235`, `backend/internal/service/wire.go:21-1106`. Endpoint enumeration below is exhaustive for these registration sources; implementation review is grouped, not a claim to have line-reviewed every Go service/test.
+
+### Status meanings
+
+| Status | Meaning |
+|---|---|
+| **VERIFIED Rust** | Corresponding reachable Rust behavior is directly present in inspected source, with a focused assertion in source. **Source-verified only**; no assertions were executed in this audit. |
+| **partial** | Some relevant code exists, but essential behavior, integration, persistence, variants or acceptance evidence is missing. A helper, mock relay, DTO, route returning an error or unexecuted test does not establish production parity. |
+| **not implemented** | No corresponding reachable Rust implementation was found in inspected router/modules. Normal framework 404/405 is not feature implementation. |
+
+### Endpoint counts (method + registered path pattern)
+
+| Registration source | Normal-mode endpoint patterns | VERIFIED Rust | partial | not implemented |
+|---|---:|---:|---:|---:|
+| `server/routes/common.go` | 3 | 1 | 0 | 2 |
+| `server/routes/auth.go` | 59 | 0 | 0 | 59 |
+| `server/routes/user.go` | 66 | 0 | 0 | 66 |
+| `server/routes/admin.go` | 432 | 0 | 0 | 432 |
+| `server/routes/custom_admin_keys.go` | 6 | 0 | 0 | 6 |
+| `server/routes/mcp.go` | 9 | 0 | 0 | 9 |
+| `server/routes/model_plaza.go` | 1 | 0 | 0 | 1 |
+| `server/routes/gateway.go` | 125 | 0 | 1 | 124 |
+| `server/routes/payment.go` | 36 | 0 | 0 | 36 |
+| `handler/page_handler.go` | 3 | 0 | 0 | 3 |
+| **Normal-mode total** | **740** | **1** | **1** | **738** |
+| Setup-only additional unique patterns | 3 | 0 | 0 | 3 |
+| **Union across normal/setup modes** | **743** | **1** | **1** | **741** |
+
+Counting rules: one wildcard registration is one pattern, not every concrete ID/action/subpath. Different verbs and aliases count separately. Gateway has 116 explicit registration statements; the three Seedance statements expand over four prefixes, adding nine patterns: **125**. MCP's one `Handle` statement expands to three methods. User MCP's five conditional routes are included in the available-feature contract. The private MCP dispatch router reuses routes and is **not** double-counted. CORS-generated OPTIONS, static frontend paths and internal provider URLs are not in these counts. `GET /setup/status` exists in both modes and is counted once in the union. Rust-only `GET /readyz` is additional, not baseline parity.
+
+**Bottom line:** only the health contract is source-verified end-to-end at route level. The one chat route is an explicitly gated, local-mock transport, **not** a usable production replacement. Authentication, durable accounting and the entire Vue management API remain release blockers.
+
+## 1. What Rust actually exposes
+
+Evidence: `rust/server/src/lib.rs:18-84,96-190`; `rust/server/src/gateway.rs:1-415`; `rust/server/src/config.rs:6-185`.
+
+| Endpoint | Status | Concrete evidence / limits |
+|---|---|---|
+| `GET /health` | **VERIFIED Rust** | Returns `200 {"status":"ok"}` matching `common.go:12-14`; assertion `health_has_original_sub2api_contract_without_database_or_credentials` in `lib.rs:96-114`. No DB readiness is implied. |
+| `POST /v1/chat/completions` | **partial** | Static configured bearer-key hashes, bounded body/admission, JSON-object syntax check, numeric-loopback-only `local_mock` upstream, buffered JSON or raw SSE relay. No database user/key/group/account, scheduler, provider conversion, production settlement, pricing or moderation. With no upstream it returns 503; a configured production relay remains disabled/501. `gateway.rs:188-209`. |
+| `GET /readyz` (Rust addition) | **VERIFIED Rust**, intentionally unready | Always 503 `not_ready`, including when mock transport exists; assertion in `lib.rs:177-190`. Not a claim of readiness and not part of baseline endpoint counts. |
+
+Reusable code is not routed business parity:
+
+- `rust/resource/src/lib.rs:40-140`: atomic shared byte budget + non-cloneable RAII reservation. A protected-capacity accounting primitive, **not measured RSS**, distributed concurrency or total allocator control.
+- `rust/protocol/src/lib.rs:51-168,170-223`: bounded incremental LF/CRLF SSE decoder and narrow chat/Responses usage extraction; `[DONE]`, null/absent usage and malformed counters distinguished. **Not called by the inspected HTTP relay**, not a full protocol bridge, tokenizer or billing extractor for all providers/media.
+- `rust/billing/src/lib.rs:4-146,180-249`: command validation, Go-compatible trimming, fingerprint and 8-decimal quantization helpers with golden assertions. **No route calls, SQL settlement or pricing engine** were present in the inspected snapshot.
+- `rust/store/`: tested local-only PostgreSQL billing boundary: bounded pool/admission, hot/archive dedup, balance/subscription/key/account effects and transactional scheduler outbox. Still no HTTP settlement or usage-row/recovery integration. See `RUST_DB_VALIDATION.md`.
+- `rust/server/src/cli.rs:11-34`, `config.rs:75-185`: strict JSON config/CLI parsing with redacted errors and mock safety gates; **not** original config/setup/settings compatibility.
+
+## 2. Exhaustive grouped endpoint ledger
+
+Unless individually marked otherwise, **every endpoint in sections 2A-2J is `not implemented` in Rust**. Each heading gives the source lines that establish verbs, paths and final handler binding. The original route names in those lines resolve through `handler/wire.go` to the corresponding handler/service. Existing Go tests describe intended behaviors but do not prove Rust implements them.
+
+Notation: paths in a block are suffixes appended to that block's stated prefix; `""` means exactly the prefix, without adding a trailing slash. `GET,POST /x` means two endpoints. Braces enumerate **all** alternatives and expand one-for-one; they are not literal URL syntax. No unspecified `etc.` routes are implied.
+
+### 2A. Common, setup and pages
+
+Source: `server/routes/common.go:9-31`; `setup/handler.go:22-63`; `handler/page_handler.go:260-283`.
+
+```text
+GET  /health                         VERIFIED Rust (section 1)
+POST /api/event_logging/batch         Claude telemetry sink, empty 200
+GET  /setup/status                    normal: code=0, needs_setup=false, step=completed;
+                                     setup: dynamic needs_setup, step=welcome
+POST /setup/test-db                   setup-only, guarded after installation
+POST /setup/test-redis                setup-only, guarded after installation
+POST /setup/install                   setup-only, serialized install/config/admin initialization
+GET  /api/v1/pages                    admin + compliance, list markdown slugs
+GET  /api/v1/pages/:slug              JWT + menu visibility, raw markdown
+GET  /api/v1/pages/:slug/images/*filename  public image visibility, traversal/symlink protection
+```
+
+Frontend delivery/injected settings/CSP are separate non-counted features: `server/router.go:40-90`; page content/1 MiB limit/visibility/symlink checks `page_handler.go:18-258`.
+
+### 2B. Auth and public configuration — 59
+
+Source: `server/routes/auth.go:29-260`. Prefix `/api/v1/auth` except settings paths explicitly shown. Backend-mode auth guard and audit wrap auth; high-risk entrypoints fail closed on Redis rate-limit failure. Authenticated final three routes require JWT/user-mode guard/global panel limit.
+
+```text
+POST /{register,login,login/2fa,passkey/login/begin,passkey/login/finish,
+       send-verify-code,refresh,logout,validate-promo-code,validate-invitation-code,
+       forgot-password,reset-password}
+GET,POST /oauth/linuxdo/start
+GET /oauth/linuxdo/{bind/start,callback}
+POST /oauth/linuxdo/{complete-registration,bind-login,create-account}
+GET,POST /oauth/github/start
+GET /oauth/github/callback
+POST /oauth/github/complete-registration
+GET,POST /oauth/google/start
+GET /oauth/google/callback
+POST /oauth/google/complete-registration
+GET,POST /oauth/wechat/start
+GET /oauth/wechat/{bind/start,callback,payment/start,payment/callback}
+POST /oauth/wechat/{complete-registration,bind-login,create-account}
+GET,POST /oauth/oidc/start
+GET /oauth/oidc/{bind/start,callback}
+POST /oauth/oidc/{complete-registration,bind-login,create-account}
+GET,POST /oauth/dingtalk/start
+GET /oauth/dingtalk/{bind/start,callback}
+POST /oauth/dingtalk/{complete-registration,bind-login,create-account}
+POST /oauth/pending/{exchange,send-verify-code,create-account,bind-login}
+GET /me
+POST /{revoke-all-sessions,oauth/bind-token}
+```
+
+Additionally, prefix `/api/v1/settings` (`auth.go:243-248`):
+
+```text
+GET /{public,email-unsubscribe}
+```
+
+Implementation references: `handler/auth_handler.go`; `handler/auth_{linuxdo,wechat,oidc,dingtalk}_oauth.go`, `auth_email_oauth.go`, `auth_oauth_pending_flow.go`; `service/auth_service.go:26-113,167-1983` (bcrypt, access/refresh token families, revocation/binding, registration grants, captcha, invitation/promo/default quota/subscription); `handler/passkey_handler.go`; `service/passkey_service.go`. Must preserve all OAuth providers and bind/registration states, not only login passwords.
+
+### 2C. JWT user APIs — 66
+
+Source: `server/routes/user.go:20-163`. All use JWT + backend-mode user guard + global panel rate limit + mutation/security audit. Heavy usage and V2 monitor reads have additional limits/gates. Five `/user/mcp/*` routes are registered when `h.MCPOAuth != nil`.
+
+Prefix `/api/v1/user`:
+
+```text
+GET /{profile,aff,platform-quotas,api-keys/:id/usage/daily}
+PUT ""
+PUT /password
+POST /aff/transfer
+POST /account-bindings/email/{send-code,}  (send-code and exact /account-bindings/email)
+DELETE /account-bindings/:provider
+POST /auth-identities/bind/start
+POST /notify-email/{send-code,verify}
+PUT /notify-email/toggle
+DELETE /notify-email
+GET /totp/{status,verification-method}
+POST /totp/{send-code,setup,enable,disable,step-up}
+GET /passkeys
+POST /passkeys/register/{begin,finish}
+PATCH,DELETE /passkeys/:id
+GET /mcp/{config,grants,authorize}
+DELETE /mcp/grants/:id
+POST /mcp/authorize
+```
+
+Prefix `/api/v1`:
+
+```text
+GET,POST /keys
+GET,PUT,DELETE /keys/:id
+GET /groups/{available,rates}
+GET /channels/available
+GET /usage
+GET /usage/{errors,errors/:id,:id,stats,dashboard/stats,dashboard/trend,
+            dashboard/models,dashboard/snapshot-v2}
+POST /usage/dashboard/api-keys-usage
+GET /announcements
+POST /announcements/:id/read
+POST /redeem
+GET /redeem/history
+GET /subscriptions
+GET /subscriptions/{active,progress,summary}
+GET /channel-monitors
+GET /channel-monitors/:id/status
+GET /channel-monitor-v2/{dimensions,snapshot,models,matrix,errors,users}
+```
+
+Implementation references: `handler/user_handler.go`, `api_key_handler.go`, `usage_handler.go`, `totp_handler.go`, `passkey_handler.go`, `redeem_handler.go`, `subscription_handler.go`, `channel_monitor_v2_handler.go`. Key behavior/partial field updates/ownership/quota windows/cache invalidation: `service/api_key_service.go:29-202`; account-security/token lifecycle: `service/auth_service.go`; API-key syntax and validity are **not** equivalent to Rust's static 24-byte minimum config keys.
+
+### 2D. Admin APIs — 432 + scoped keys 6
+
+Common prefix **`/api/v1/admin`**. Source `server/routes/admin.go:26-135`: admin auth (session or constrained admin-key capabilities), global panel limit, audit, deployment compliance, scoped-account interception; additional handler ownership/scope checks remain mandatory. Every entry below is **not implemented** in Rust.
+
+#### Deployment compliance, audit and risk/prompt controls
+
+Sources: `admin.go:138-192`.
+
+```text
+GET /compliance
+POST /compliance/accept
+GET /audit-logs
+GET /audit-logs/:id
+POST /audit-logs/clear                 inline fresh TOTP; not merely a step-up window
+GET,PUT /risk-control/config
+GET /risk-control/{accounts/search,status,logs}
+POST /risk-control/api-keys/test
+POST /risk-control/users/:user_id/unban
+DELETE /risk-control/{hashes,hashes/all}
+GET,PUT /prompt-audit/config
+POST /prompt-audit/endpoints/probe
+GET /prompt-audit/{runtime,events,events/:id}
+DELETE /prompt-audit/events/:id
+POST /prompt-audit/events/{batch-delete,delete-preview,delete-by-filter}
+PUT /api-keys/:id
+```
+
+Handlers/services: `handler/admin/content_moderation_handler.go`, `audit_log_handler.go`, `compliance_handler.go`; `backend/internal/securityaudit/`; `service/content_moderation_service.go`, `audit_log_service.go`, `admin_compliance.go`. Risk controls and independent prompt audit are distinct features; neither can be replaced by request logging.
+
+#### Ops and dashboards
+
+Sources: `admin.go:194-301`. Prefix `/api/v1/admin/ops`:
+
+```text
+GET /{concurrency,user-concurrency,account-availability,realtime-traffic}
+GET,POST /alert-rules
+PUT,DELETE /alert-rules/:id
+GET /alert-events
+GET /alert-events/:id
+PUT /alert-events/:id/status
+POST /alert-silences
+GET,PUT /email-notification/config
+GET,PUT /runtime/alert
+GET,PUT /runtime/logging
+POST /runtime/logging/reset
+GET,PUT /advanced-settings
+GET,PUT /settings/metric-thresholds
+GET /ws/qps                          WebSocket, not a plain JSON endpoint
+GET /errors
+GET /errors/:id
+PUT /errors/:id/resolve
+GET /request-errors
+GET /request-errors/:id
+GET /request-errors/:id/upstream-errors
+PUT /request-errors/:id/resolve
+GET /{ingress-rejections,ingress-rejections/health,auth-cache-invalidation/health}
+GET /upstream-errors
+GET /upstream-errors/:id
+PUT /upstream-errors/:id/resolve
+GET /requests
+GET /system-logs
+POST /system-logs/cleanup
+GET /system-logs/health
+GET /dashboard/{snapshot-v2,overview,throughput-trend,latency-histogram,error-trend,
+                error-distribution,openai-token-stats}
+```
+
+Prefix `/api/v1/admin/dashboard`:
+
+```text
+GET /{snapshot-v2,stats,realtime,trend,models,groups,api-keys-trend,users-trend,
+      users-ranking,user-breakdown}
+POST /{users-usage,api-keys-usage,aggregation/backfill}
+```
+
+Implementation: `handler/admin/ops_handler.go`, `dashboard_handler.go`; `service/wire.go:393-407,534-604,680-691,748-801` (aggregation, metrics, alerts, cleanup, system-log sink, scheduled reports, ingress rejection aggregation). Persisted history, resolution state and data scope are required, not empty arrays/zero dashboards.
+
+#### Users and groups
+
+Sources: `admin.go:303-361`. Prefix `/api/v1/admin/users`:
+
+```text
+GET,POST ""
+GET,PUT,DELETE /:id
+POST /:id/auth-identities
+POST /:id/balance
+GET /:id/{api-keys,usage,balance-history,rpm-status,platform-quotas,attributes}
+POST /:id/replace-group
+POST /{batch-concurrency,batch-limits,batch-disable,blacklist-matches}
+PUT /:id/{platform-quotas,attributes}
+POST /:id/platform-quotas/reset
+```
+
+Prefix `/api/v1/admin/groups`:
+
+```text
+GET,POST ""
+GET /{all,usage-summary,capacity-summary,live-capability}
+PUT /sort-order
+GET /:id/model-allowlist-candidates
+GET,POST /:id/composite-routes
+POST /:id/composite-routes/preview
+PUT,DELETE /:id/composite-routes/:route_id
+GET,PUT,DELETE /:id
+POST /:id/duplicate
+GET /:id/{stats,rate-multipliers,api-keys}
+PUT,DELETE /:id/rate-multipliers
+PUT,DELETE /:id/rpm-overrides
+```
+
+Implementation: `handler/admin/user_handler.go`, `group_handler.go`; `service/admin_service.go`, `admin_group.go`, `admin_group_duplicate.go`, `group_capacity_service.go`, `composite_route_resolver.go`; schema `ent/schema/{user,group,composite_model_route,user_platform_quota}.go`. Model allowlists, fallback/composite scheduling, per-user group pricing/RPM, group visibility, user quotas and atomic balance history are separate business obligations.
+
+#### Upstream accounts, operational state and Claude OAuth
+
+Source `admin.go:363-445`. Prefix `/api/v1/admin/accounts`:
+
+```text
+GET,POST ""
+GET /upstream-billing-rates
+GET,PUT /upstream-billing-probe/settings
+POST /upstream-billing-probe/{batch,group-preview}
+GET,PUT /ollama-cloud-usage/settings
+GET,PUT /opencode-go-usage/settings
+GET,PUT,DELETE /:id
+GET /:id/claude/reset-credits
+POST /:id/claude/reset-credits/redeem
+POST /:id/duplicate
+POST /{check-mixed-channel,import/codex-session,sync/crs,sync/crs/preview}
+GET,PUT /:id/grok-media-eligibility
+PUT,POST /:id/upstream-billing-probe
+GET /:id/ollama-cloud-usage
+PUT,DELETE /:id/ollama-cloud-usage/session
+PUT /:id/ollama-cloud-usage/auto-refresh
+POST /:id/ollama-cloud-usage/refresh
+GET /:id/opencode-go-usage
+PUT /:id/opencode-go-usage/auto-refresh
+POST /:id/opencode-go-usage/refresh
+POST /:id/{test,recover-state,refresh,apply-oauth-credentials,set-privacy,refresh-tier,
+           clear-error,revert-proxy-fallback,clear-rate-limit,reset-quota,schedulable}
+GET /:id/{stats,usage,today-stats,temp-unschedulable,models}
+DELETE /:id/temp-unschedulable
+POST /{usage/batch,today-stats/batch,models/sync-upstream-preview}
+POST /:id/models/sync-upstream
+POST /batch
+GET,POST /data                       GET requires step-up (raw upstream credentials)
+POST /{batch-update-credentials,batch-refresh-tier,bulk-update,batch-delete,
+       batch-clear-error,batch-refresh}
+GET /antigravity/default-model-mapping
+POST /:id/shadow
+POST /{generate-auth-url,generate-setup-token-url,exchange-code,
+       exchange-setup-token-code,cookie-auth,setup-token-cookie-auth}
+```
+
+Implementation: `handler/admin/account_handler.go` plus account data/quota/provider extension files; `service/account_service.go`, `account_usage_service.go`, `account_test_service.go`, `oauth_service.go`, `upstream_billing_probe.go`, `wire.go:125-343`. Must retain account types (`oauth`, `setup-token`, `apikey`, `upstream`, `bedrock`, `service_account`), encryption/redaction, import/export formats, session import/CRS sync, shadow accounts, tier/privacy refresh, recoverability, quota/rate-limit windows and all model-mapping semantics. `managementmcp/catalog.go:123-127` explicitly enumerates account auth types.
+
+#### Provider OAuth/quota/referral operations
+
+Sources: `admin.go:460-523`. Prefix `/api/v1/admin`:
+
+```text
+POST /openai/{generate-auth-url,exchange-code,refresh-token,create-from-oauth,
+              create-from-codex-pat}
+POST /openai/accounts/:id/refresh
+GET /openai/accounts/:id/quota
+POST /openai/accounts/:id/{quota/refresh,reset-quota,referrals/refresh,referrals/invite}
+POST /gemini/oauth/{auth-url,exchange-code}
+GET /gemini/oauth/capabilities
+POST /antigravity/oauth/{auth-url,exchange-code,refresh-token}
+GET /grok/oauth/capabilities
+POST /grok/oauth/{auth-url,exchange-code,refresh-token,sso-token,password,
+                  create-from-oauth,reconcile}
+POST /grok/sso-to-oauth
+POST /grok/accounts/:id/{refresh,reset-quota}
+GET /grok/accounts/:id/quota
+GET /grok/runtime-sanity
+GET /cn-providers/accounts/:id/{quota,balance}
+```
+
+Provider parity includes supported auth flows, capability gates and quota variants, not one generic API-key relay. Service/provider wiring `service/wire.go:21-27,99-225,293-389`.
+
+#### Proxies, redemption, promotions and announcements
+
+Sources: `admin.go:448-458,525-572`. Prefix `/api/v1/admin`:
+
+```text
+GET,POST /proxies
+GET /proxies/all
+GET,POST /proxies/data               GET requires step-up (proxy passwords)
+GET,PUT,DELETE /proxies/:id
+POST /proxies/:id/{test,quality-check}
+GET /proxies/:id/{stats,accounts}
+POST /proxies/{batch-delete,batch}
+GET /redeem-codes
+GET /redeem-codes/{stats,export,:id}
+POST /redeem-codes/{create-and-redeem,generate,batch-delete,batch-update}
+DELETE /redeem-codes/:id
+POST /redeem-codes/:id/expire
+GET,POST /promo-codes
+GET,PUT,DELETE /promo-codes/:id
+GET /promo-codes/:id/usages
+GET,POST /announcements
+GET,PUT,DELETE /announcements/:id
+GET /announcements/:id/read-status
+```
+
+Implementation: `handler/admin/{proxy,redeem,promo,announcement}_handler.go`; `service/admin_proxy.go`, `redeem_service.go`, `promo_service.go`, `announcement_service.go`. Redemption must retain one-use/concurrent safety and entitlement variants, not just add balance.
+
+#### Settings and privileged admin-key lifecycle
+
+Sources `admin.go:574-620`, `custom_admin_keys.go:9-17`. Prefix `/api/v1/admin/settings`:
+
+```text
+GET,PUT ""
+POST /{test-smtp,send-test-email,email-template-preview}
+GET /email-templates
+GET,PUT /email-templates/:event/:locale
+POST /email-templates/:event/:locale/restore-official
+GET /admin-api-key
+POST /admin-api-key/regenerate        step-up
+DELETE /admin-api-key                 step-up
+GET,PUT /{overload-cooldown,rate-limit-429-cooldown,
+          openai-images-oauth-unavailable-cooldown,registration-email-blacklist,
+          panel-rate-limit,stream-timeout,rectifier,beta-policy,web-search-emulation}
+POST /web-search-emulation/{test,reset-usage}
+GET,POST /admin-api-keys              POST step-up
+PUT /admin-api-keys/:id               step-up
+POST /admin-api-keys/:id/rotate       step-up
+DELETE /admin-api-keys/:id            step-up
+DELETE /admin-api-keys/:id/record     step-up
+```
+
+Implementation: `handler/admin/setting_handler.go`, scoped-key handler files; `service/setting_service.go`, `custom_admin_key*` service files; middleware `admin_auth.go`, `admin_only.go`, `step_up.go`. Main settings payload includes many fields not represented by distinct routes: registration/captcha/email/OAuth, branding/menu/pages/frame CSP, modes, provider/client identity, scheduling, pricing, subscription/affiliate, feature visibility, logging/audit, quota and transport policy. Preserve the **entire DTO**, defaults, nullable/secret-mask/update semantics and effects, not merely the GET/PUT URL.
+
+#### Data management, database backup and image object storage
+
+Sources `admin.go:623-677`. Prefix `/api/v1/admin`:
+
+```text
+GET /data-management/{agent/health,config}
+PUT /data-management/config
+GET,POST /data-management/sources/:source_type/profiles
+PUT,DELETE /data-management/sources/:source_type/profiles/:profile_id
+POST /data-management/sources/:source_type/profiles/:profile_id/activate
+POST /data-management/s3/test
+GET,POST /data-management/s3/profiles
+PUT,DELETE /data-management/s3/profiles/:profile_id
+POST /data-management/s3/profiles/:profile_id/activate
+GET,POST /data-management/backups
+GET /data-management/backups/:job_id
+GET,PUT /backups/s3-config
+POST /backups/s3-config/test
+GET,PUT /backups/image-storage
+POST /backups/image-storage/test
+GET,PUT /backups/schedule
+GET,POST /backups
+GET,DELETE /backups/:id
+GET /backups/:id/download-url
+POST /backups/:id/restore
+```
+
+Step-up applies to data-management S3 create/update/activate and backup creation; backup S3/image-storage PUT, create, download URL and restore. Source exact gates at `admin.go:636-675`. Implementation: `handler/admin/{data_management,backup}_handler.go`; `service/data_management_service.go`, `backup_service.go`, `image_storage_settings.go`; `service/wire.go:703-746`. Restore/agent/source-profile jobs and generated-image storage are not interchangeable.
+
+#### System, subscription, usage cleanup, attributes, scheduling and extension rules
+
+Sources `admin.go:679-788`. Prefix `/api/v1/admin`:
+
+```text
+GET /system/{version,check-updates,rollback-versions}
+POST /system/{update,rollback,restart}
+GET /subscriptions
+GET /subscriptions/:id
+GET /subscriptions/:id/progress
+POST /subscriptions/{assign,bulk-assign,bulk-action}
+POST /subscriptions/:id/{extend,reset-quota,revoke,restore}
+DELETE /subscriptions/:id             alias of revoke, not a new delete behavior
+GET /groups/:id/subscriptions
+GET /users/:id/subscriptions
+GET /usage
+GET /usage/{stats,search-users,search-api-keys,cleanup-tasks}
+POST /usage/cleanup-tasks
+POST /usage/cleanup-tasks/:id/cancel
+GET,POST /user-attributes
+POST /user-attributes/batch
+PUT /user-attributes/reorder
+PUT,DELETE /user-attributes/:id
+POST /scheduled-test-plans
+PUT,DELETE /scheduled-test-plans/:id
+GET /scheduled-test-plans/:id/results
+GET /accounts/:id/scheduled-test-plans
+GET,POST /error-passthrough-rules
+GET,PUT,DELETE /error-passthrough-rules/:id
+GET,POST /tls-fingerprint-profiles
+GET,PUT,DELETE /tls-fingerprint-profiles/:id
+GET /plugins
+GET /plugins/:id
+POST /plugins/upload                 step-up
+POST /plugins/:id/{enable,disable}    step-up
+DELETE /plugins/:id                  step-up
+GET,PUT /plugins/:id/config           PUT step-up
+GET /plugins/:id/status
+POST /plugins/:id/test                step-up
+POST /plugins/:id/ui-session
+```
+
+One route is **outside admin prefix** but counted in `admin.go:24`:
+
+```text
+GET /api/v1/plugin-ui/:token/*path    short-lived capability, validated installed UI assets
+```
+
+Implementation: `handler/admin/{system,subscription,usage,user_attribute,scheduled_test,error_passthrough,tls_fingerprint_profile,plugin}_handler.go`; `service/wire.go:46-49,182-187,393-415,635-678,948-998`. Plugin upload/process lifecycle/config/secret handling/IPC/tool effects/UI capabilities require Rust implementation or explicit approved external-plugin compatibility; keeping a Go manager permanently is not parity.
+
+#### Channels, active/passive monitor versions and affiliates
+
+Sources `admin.go:790-877`. Prefix `/api/v1/admin`:
+
+```text
+GET,POST /channels
+GET /channels/{model-pricing,pricing/sync-models}
+GET,PUT,DELETE /channels/:id
+GET,POST /channel-monitors
+GET,PUT,DELETE /channel-monitors/:id
+POST /channel-monitors/:id/{duplicate,run}
+GET /channel-monitors/:id/history
+GET,POST /channel-monitor-templates
+GET,PUT,DELETE /channel-monitor-templates/:id
+GET /channel-monitor-templates/:id/monitors
+POST /channel-monitor-templates/:id/apply
+GET,PUT /channel-monitor-v2/config
+GET /channel-monitor-v2/{dimensions,snapshot,models,matrix,errors,users}
+GET /affiliates/{invites,rebates,transfers}
+GET /affiliates/users
+GET /affiliates/users/lookup
+POST /affiliates/users/batch-rate
+GET /affiliates/users/:user_id/overview
+POST /affiliates/users/:user_id/withdraw
+PUT,DELETE /affiliates/users/:user_id
+```
+
+V1/template administration requires monitor feature enabled; V2 config requires enabled; V2 reads additionally require mode `v2` (`admin.go:879-911`). Retain quota windows, template application, active probes/history, passive aggregation/matrices and user/admin data differences. Affiliate rebates/transfers/withdrawals and user-facing transfer must be atomic and auditable. Implementation `service/wire.go:982-999,1047-1100`; `handler/channel_monitor_v2_handler.go`; `service/affiliate_service.go`.
+
+### 2E. Payments — 36
+
+Source `server/routes/payment.go:39-133`. All **not implemented**. Prefix `/api/v1/payment`:
+
+```text
+GET /{config,checkout-info,plans,limits}      JWT + user guard + panel limit
+POST /orders
+POST /orders/verify
+GET /orders/my
+GET /orders/:id
+POST /orders/:id/{cancel,refund-request}
+GET /orders/refund-eligible-providers
+POST /public/orders/{verify,resolve}         anonymous; legacy verify IP-limited/fail-open
+GET,POST /webhook/easypay
+POST /webhook/{alipay,wxpay,stripe,airwallex}  signed provider callbacks, no JWT
+```
+
+Prefix `/api/v1/admin/payment` (admin auth, audit, compliance, panel limit):
+
+```text
+GET /dashboard
+GET,PUT /config
+GET /orders
+GET /orders/:id
+POST /orders/:id/{cancel,retry,refund,refund/query}
+GET,POST /plans
+PUT,DELETE /plans/:id
+GET,POST /providers
+PUT,DELETE /providers/:id
+```
+
+Implementation: `handler/payment_handler.go`, `payment_webhook_handler.go`, `handler/admin/payment_handler.go`; `service/payment_service.go:21-180` and split payment service files; `backend/internal/payment/`; schema `ent/schema/payment_{order,provider_instance,audit_log}.go`, `subscription_plan.go`. Cover recharge/subscription orders; provider instances/load balancing and encrypted configuration; amount/currency separation; resume-token recovery/legacy persisted state; fulfillment retries; expiry; refund requested/pending/partial/failure states; provider signature/replay/idempotency and exact-once financial effects. A webhook 200 with no fulfillment is not implementation.
+
+### 2F. Model plaza — 1
+
+`GET /api/v1/model-plaza` — **not implemented**. Source `server/routes/model_plaza.go:23-28`; handler/service `model_plaza_handler.go`, `model_plaza_service.go`. Public-IP limit + optional JWT + backend-mode guard; disabled/require-auth gates fail closed; visible groups/models and personal rates vary by identity. It is not the same contract as `/v1/models`.
+
+### 2G. MCP management transport/OAuth — 9
+
+Sources `server/routes/mcp.go:19-55`; consent/grants in section 2C. All **not implemented**.
+
+```text
+POST,GET,DELETE /api/v1/mcp
+GET /.well-known/oauth-protected-resource/api/v1/mcp
+GET /.well-known/oauth-protected-resource
+GET /.well-known/oauth-authorization-server
+POST /api/v1/mcp/oauth/{register,token,revoke}
+```
+
+Implementations: `backend/internal/managementmcp/{catalog,server}.go`, `handler/mcp_oauth_handler.go`, `service/mcp_oauth_service.go`. Preserve Streamable HTTP protocol/session handling, authenticated filtered tool catalogue and allowed origins; OAuth public-client registration, discovery/resource/audience validation, browser consent, PKCE, access/refresh/revoke/grant lifecycle; transport and OAuth rate limits fail closed and aggregate IPv6 /64 (`mcp.go:15-17`). Dispatch uses the same ownership, audit, compliance and step-up policies as normal API routes, never a permission bypass.
+
+Catalogue source `managementmcp/catalog.go:85-150` currently names 37 tools (14 user + 23 admin), not 37 extra HTTP routes:
+
+```text
+user_{get_profile,get_platform_quotas,list_groups,list_channels,list_api_keys,
+      get_api_key,create_api_key,update_api_key,delete_api_key,list_usage,
+      get_usage_stats,get_dashboard,list_subscriptions,get_subscription_summary}
+admin_{get_dashboard,list_users,get_user,update_user,update_user_balance,
+       list_groups,get_group,create_group,update_group,delete_group,list_accounts,
+       get_account,update_account,set_account_schedulable,clear_account_error,
+       list_usage,get_usage_stats,list_subscriptions,get_subscription,
+       assign_subscription,extend_subscription,revoke_subscription,get_ops_overview}
+```
+
+Keep schema restrictions, omitted existing key secrets/one-time created key disclosure, destructive annotations and required idempotency keys (`catalog.go:152-192`).
+
+### 2H. Core gateway and protocol aliases — part of gateway total 125
+
+Source `server/routes/gateway.go:32-85,202-261,370-409,492-527`. Prefix `/v1`:
+
+```text
+GET /sub2api/billing
+POST /messages
+POST /systemone
+POST /messages/count_tokens
+GET /models
+GET /models/:model
+GET /usage
+POST /live
+GET /live/:call_id
+POST /responses
+POST /responses/*subpath
+GET /responses                        WebSocket
+POST /alpha/search
+POST /chat/completions                partial ONLY at this /v1 path (section 1)
+POST /embeddings
+```
+
+Explicit aliases, root and Codex paths:
+
+```text
+POST /responses
+POST /responses/*subpath
+GET /responses                        WebSocket
+POST /alpha/search
+GET /models
+GET /models/:model
+POST /messages/count_tokens
+POST /chat/completions                not implemented (root alias)
+POST /embeddings
+POST /backend-api/codex/realtime/calls
+GET /backend-api/codex/:call_id
+POST /backend-api/codex/responses
+POST /backend-api/codex/responses/*subpath
+GET /backend-api/codex/responses       WebSocket
+POST /backend-api/codex/alpha/search
+GET /backend-api/codex/models
+GET /antigravity/models
+POST /antigravity/v1/messages
+POST /antigravity/v1/messages/count_tokens
+GET /antigravity/v1/models
+GET /antigravity/v1/usage
+```
+
+All except the marked partial `/v1/chat/completions` are **not implemented**. Important concrete behavior:
+
+- Messages/Responses/chat dispatch by group/platform and composite resolution, not a single fixed upstream. Original chat validates model/stream, policy, group/fallback restrictions, moderation, user concurrency, billing eligibility and inflight reservations before forwarding: `handler/gateway_handler_chat_completions.go:19-174`.
+- Responses wildcard is guarded; only explicitly forwardable subpaths and input-token paths accepted (`gateway.go:169-200`, `service/upstream_path_guard.go`). A wildcard does not authorize arbitrary upstream path injection. Cover `/responses/compact` and `/responses/input_tokens` against exact policy.
+- `/models` distinguishes ordinary OpenAI listing from Codex `format=codex` / `client_version`; retrieve-one does not select a manifest (`gateway.go:74-85,228-230`). Preserve pinned models, account/group visibility, allowlist and client identity refresh.
+- `/sub2api/billing` is intentionally registered before model allowlist/composite/group-required middleware (`gateway.go:208-214`); preserve key-billing discovery even when inference admission differs. Handler `gateway_key_billing.go`.
+- API-key authentication supports original provider-specific shapes; forced Antigravity routes must only schedule that platform. All aliases must share guards/error envelopes/body limits, not bypass admission.
+- Embeddings has an explicit OpenAI-only platform gate; SystemOne is a separate protocol; Live and Responses WebSockets are not plain SSE.
+
+### 2I. Images, videos, voice, search and Seedance — remaining gateway routes
+
+Sources `gateway.go:89-168,262-344,379-383,423-490`. All **not implemented**.
+
+The following relative paths are registered at **both** prefixes `/v1` and `""` (empty/root), so each line expands twice:
+
+```text
+POST /images/generations
+POST /images/edits
+POST /images/generations/async
+POST /images/edits/async
+GET /images/tasks/:task_id
+POST /videos
+POST /videos/generations
+POST /videos/edits
+POST /videos/extensions
+GET /videos/generations/:request_id/content
+GET /videos/edits/:request_id/content
+GET /videos/extensions/:request_id/content
+GET /videos/generations/:request_id
+GET /videos/edits/:request_id
+GET /videos/extensions/:request_id
+GET /videos/:request_id
+GET /videos/:request_id/content
+POST /tts
+POST /stt
+POST /custom-voices
+GET /custom-voices
+GET /custom-voices/:voice_id/audio
+GET /custom-voices/:voice_id
+PATCH /custom-voices/:voice_id
+DELETE /custom-voices/:voice_id
+GET /realtime                         Grok voice WebSocket
+POST /web_search
+POST /x_search
+```
+
+Batch images exist at **`/v1` only** (`gateway.go:267-276`):
+
+```text
+POST /images/batches
+GET /images/batches
+GET /images/batches/models
+GET /images/batches/:id
+GET /images/batches/:id/items
+GET /images/batches/:id/items/:custom_id/content
+GET /images/batches/:id/download
+POST /images/batches/:id/cancel
+DELETE /images/batches/:id
+DELETE /images/batches/:id/outputs
+```
+
+Seedance tasks exist at **all four prefixes `/api/v3`, `/v3`, `/v1`, `""`** (`gateway.go:379-383`):
+
+```text
+POST /contents/generations/tasks
+GET /contents/generations/tasks/:task_id
+DELETE /contents/generations/tasks/:task_id
+```
+
+Business obligations: OpenAI/Grok image platform gates; multipart edits, actual image-count/size/output usage pricing; asynchronous task ownership, object-store output references and billing recovery; durable batch items/events, cancellation, downloads and cleanup; Grok generation/status/content ownership with composite behavior; edits/extensions have narrower platform gates than generation; media eligibility; binary/TTS/STT/custom voice CRUD/realtime; standalone search costs; Seedance platform/task path and response semantics. Sources `handler/{batch_image_handler,openai_gateway_handler}.go` and split media handlers; `service/wire.go:104-112,703-727`; `service/batch_image_billing_{hold,recovery}.go`; `service/{image_billing_count,video_billing,billing_service}.go`. Do not infer support merely because a provider speaks OpenAI JSON.
+
+### 2J. Native Gemini and explicit cache resources — remaining gateway routes
+
+Sources `gateway.go:346-368,513-527`. All **not implemented**. Prefix `/v1beta`:
+
+```text
+GET /models
+GET /models/:model
+POST /models/*modelAction
+POST /cachedContents
+GET /cachedContents
+GET /cachedContents/:cacheID
+PATCH /cachedContents/:cacheID
+DELETE /cachedContents/:cacheID
+```
+
+Prefix `/antigravity/v1beta`:
+
+```text
+GET /models
+GET /models/:model
+POST /models/*modelAction
+```
+
+Native wildcard covers provider actions parsed from `{model}:{action}` (including generation/streaming/counting as supported by handler policy), not arbitrary forwarding. Google-style auth/errors, model allowlist/conflicting fields, composite/forced-platform and body limits apply. Explicit cachedContents are gateway-managed IDs with account binding; local list/get, bound-account patch/delete, expiry and usage/billing must be preserved. `handler/{gemini_v1beta_handler,gemini_cached_contents_handler}.go`; `service/wire.go:652-656`; `service/gemini_cached_content.go`.
+
+## 3. Backend/core business feature matrix beyond route existence
+
+These are **feature families**, intentionally not added to endpoint counts. Source paths are relative to `backend/internal` unless beginning `rust/` or `ent/`. All are required by the no-cut-features target, even if the UI does not exercise every branch.
+
+| ID | Required behavior and reference | Rust status / missing evidence |
+|---|---|---|
+| F01 | Unchanged Vue contracts: response envelope, DTO field names/nullability, pagination/filter/sort/date formats, errors, cookies, security headers, static SPA/deep links, public settings injection/cache invalidation. `server/router.go:40-90`; `pkg/response/`; `web/`; `handler/page_handler.go`. | **not implemented** beyond health/OpenAI error helper. No Vue panel API or frontend delivery integration. |
+| F02 | Setup/config: install lock/guard, DB/Redis connectivity, migrations/initial admin, install completion/restart, original env/config defaults and operating modes. `setup/handler.go:19-63`; `config/`; `service/setting_service.go`. | **partial** only Rust-local JSON/CLI parsing. No original settings, persistence or wizard. |
+| F03 | Browser authentication: bcrypt compatibility; JWT issuer/claims/expiry/version; refresh rotation/reuse family revocation, logout/revoke all, binding and trusted proxy semantics; password reset/verification; safe audit. `service/auth_service.go:26-113`; `server/middleware/{jwt_auth,session_binding}.go`. | **not implemented**. Configured gateway bearer keys are not browser auth. |
+| F04 | Registration defaults, invite/promo/affiliate transactions, email domain/blacklist constraints, CAPTCHA providers and fail-closed feature settings. `service/auth_service.go:167-1983`; `service/wire.go:56-96,942-947`. | **not implemented**. |
+| F05 | LinuxDo/GitHub/Google/WeChat/OIDC/DingTalk login and identity-binding/pending flows; state/nonce/PKCE as applicable, redirect security, verified email/link collision, one-time completion, payment OAuth. Auth handlers listed in 2B; `ent/schema/{auth_identity,auth_identity_channel,pending_auth_session,identity_adoption_decision}.go`. | **not implemented**. |
+| F06 | TOTP enrollment/enable/disable, verification-method/email challenge, step-up session grants and fresh-TOTP clear audit, passkeys/WebAuthn challenge/sign counter/origin/RP ID/ownership. User routes + corresponding services/handlers. | **not implemented**. |
+| F07 | User/key CRUD and ownership; custom key syntax/non-oracle rejection; tombstone deletion; IP/CIDR rules, expiry/status, lifetime quota and 5h/1d/7d windows; atomic limited field updates; L1/L2/negative caches, invalidation pub/sub and health/failover. `service/api_key_service.go:29-202`; `server/middleware/api_key_auth*.go`. | **partial** only constant-time configured bearer-hash comparison. No persisted entities or original admission semantics. |
+| F08 | Admin scopes/capability keys, rotation/revoke/deleted-record state, scoped account/group-model/statistics behavior, fail-closed default deny, deployment compliance + audit + step-up. `server/routes/custom_admin_keys.go`; `server/middleware/{admin_auth,admin_compliance,step_up}.go`; `handler/admin/custom_admin_key*`. | **not implemented**. |
+| F09 | Full platform registry: Anthropic, OpenAI, Gemini, Antigravity, Grok, Kimi, Zhipu, DeepSeek, MiniMax, OpenCode, TypeSafe/Jev, Command Code, Cline, Ollama Cloud, plus Composite grouping. `domain/platforms.go:37-53,106-132`. | **not implemented**. Generic loopback JSON relay is not proof of any production provider. |
+| F10 | Protocols: Messages, Chat, Responses, native Gemini, SystemOne; streaming/nonstream/tool calls/multimodal/reasoning/cached usage, count_tokens/input_tokens, compatible transforms, client-specific Codex/Claude policies, responses path safety. `handler/gateway_handler*.go`; `service/{gateway_service,openai_gateway_service,gemini_messages_compat_service,antigravity_gateway_service}.go`. | **partial** raw chat local mock and standalone SSE/usage helpers only; no reachable cross-protocol conversion/accounting. |
+| F11 | Model discovery: public/assigned/account models, allowlists, alias/wildcard mappings, upstream sync preview, Codex manifests/version negotiation/pins/identity updates, response-vs-request billing-model choice. `server/routes/gateway.go:74-85`; `service/wire.go:417-438`; model listing handlers/tests. | **not implemented**. |
+| F12 | Scheduler: user/group/account concurrency, wait bounds, distributed slots/leases/cancellation; priorities/load factors, availability/threshold/quota/expiry, sticky sessions/digest/session caches, fallback/profit veto, retry/429/529 cooldowns, temporary unschedulable and snapshot invalidation. `service/wire.go:409-532`; `handler/{failover_loop,composite_pool_attempt_policy,gateway_inflight_reservation}.go`; scheduler services. | **partial** local request semaphore/byte admission only, no account scheduling or distributed state. |
+| F13 | Composite routes: single/pool, cross-platform dispatch/attempt policy, per-request platform pin, endpoint capability/model admission, fallback/continuation/sticky writeback, account scope and quota platform. `server/routes/gateway.go:531-935`; `handler/composite*.go`; `service/composite_route_resolver.go`. | **not implemented**. |
+| F14 | Upstream auth/lifecycle: OAuth/setup-token/API-key/upstream/Bedrock/service-account; token refresh locks/on-demand+background refresh, secrets encryption/redaction, providers' privacy/tier/quota/referral/reset/import/sync and proxy fallback. `service/wire.go:99-389`; account/token-provider/OAuth services. | **not implemented**. |
+| F15 | Transport/security: shared pools, proxy routing and expiry/fallback, TLS fingerprint profiles, headers/client identity, cancellation, first-byte/body/idle/total deadlines, bounded bodies/events, duplicate field rejection, ingress abuse protection, request ID/error formats. `server/middleware/`; `service/upstream_path_guard.go`; `handler/endpoint.go`. | **partial** bounded local transport/deadlines/RAII/pool/error redaction. No full original security/middleware/provider proxy policy. |
+| F16 | Pricing: default/remote/fallback catalogue, channels/model mapping, user/group/account multipliers; service tiers fast/flex/ultrafast, reasoning multipliers, cache durations, image input/output, long context, token/per-request/image/video/audio/search pricing and response model selection. `service/billing_service.go:97-220` and cost functions; `model_pricing_resolver.go`, `image_billing*`, `video_billing*`. | **not implemented** as pricing engine. Numeric normalization is not pricing. |
+| F17 | Durable settlement: reported usage extraction; one atomic/idempotent billing command effects on user balance/subscription/key lifetime/key windows/account quota, usage log + fingerprint conflicts/replay protection, inflight hold release, worker backpressure/retry/recovery and no silent lost billing, platform quota cache/flusher. `service/gateway_usage_billing.go:39-200`; `usage_billing.go`, `usage_billing_lane.go`, `usage_record_worker_pool.go`, repository settlement code. | **partial** tested local-only transaction effects now cover balance/subscription/key/account quotas and scheduler outbox. No HTTP-to-SQL settlement, usage-row insertion or crash-recoverable billing journal yet. **Blocks all production relay.** |
+| F18 | Subscription/redeem/promo: assign/extend/revoke/restore/bulk, quota windows/progress/expiry, default signup grants, plan purchases and concurrent one-use redemption with transactionality. Routes 2B-2E; relevant services; `service/wire.go:447-455`. | **not implemented**. |
+| F19 | User/platform quotas and modes: daily/weekly/monthly windows, per-group user RPM, group rates, public/exclusive visibility; simple-mode key-window-only accounting vs standard/subscription behavior; forced/composite platform billing. `service/billing_cache_service.go`; `gateway_usage_billing.go:87-135`; `user_platform_quota_flusher.go`; backend-mode middleware. | **not implemented**. |
+| F20 | Usage/history/dashboard: ownership, tokens/cost breakdown, error drilldown, filters/date/timezone/pagination, batch lookups/rankings, aggregate backfill and safe cleanup cancellation. Usage/dashboard handlers; `service/wire.go:393-407`. | **not implemented**. |
+| F21 | Async/batch image and generated media lifecycle: durable holds/jobs/items/events/output store, restart recovery, cancellation/delete distinctions, ownership, binary/download streaming, TTL cleanup and all media pricing. Section 2I; batch/image/video services. | **not implemented**. |
+| F22 | Grok voice/realtime/search/Live/Responses WebSockets; bidirectional flow control, session affinity, auth, cancellation, usage and platform capability gates. Section 2H/2I; relevant openai/grok handlers/services. | **not implemented**. |
+| F23 | Gemini explicit caches: gateway ID/account binding/TTL, CRUD ownership and replay/retry/billing behavior, native action errors, Antigravity forced routes. Section 2J; cached-content/native handlers/services. | **not implemented**. |
+| F24 | Payments: every configured provider, signatures, encryption, provider selection, signed resume, webhook replays, exact-once fulfillment/refund/partial pending and currency separation, background order expiry. Section 2E; payment services; `service/wire.go:1018-1044`. | **not implemented**. |
+| F25 | Moderation + independent prompt audit: endpoint/model/user policy, dedupe/flag hashes, API-key moderation tests, bans/unban, fail modes, bounded recording and retention, immutable audit context/redaction. Section 2D; `securityaudit/`; moderation/audit services. | **not implemented**. |
+| F26 | Ops: metrics, concurrency/QPS WebSocket, availability, errors/upstream/request correlation/resolution, alerts/silences/email, log ingestion/health/cleanup and dashboards/retention. Section 2D; ops services and `service/wire.go:534-604,680-691,748-801`. | **not implemented**. |
+| F27 | Channel monitor V1 active probes/templates/schedules/history/quota + V2 passive dimension aggregation/visibility/errors/users with feature and mode gates. Section 2C/2D; `service/wire.go:1047-1100`. | **not implemented**. |
+| F28 | Local-process plugins: package validation/upload/encrypted config/process supervision/status/test, account directory/hooks/IPC/KV, ephemeral UI assets/sessions. Section 2D; `service/wire.go:182-187`; plugin services. | **not implemented**. |
+| F29 | Email and notifications: SMTP, localized template overrides/preview/restore, bounded queue, verification/binding/notify toggles/unsubscribe, low-balance/subscription/ops scheduled reports and deduplication. `service/wire.go:51-54,447-455,680-691,1023-1028`; notification services. | **not implemented**. |
+| F30 | Backup/data management: source profiles/agent jobs/S3 encryption/tests/schedules/restore locks/download security; shared image storage config, cleanup and failure recovery. Section 2D; backup/data services. | **not implemented**. |
+| F31 | System update/check/rollback/restart/version and operation locks; scheduled account tests/provider version sync; account/proxy/subscription expiry; timing wheel/leader election/idempotency cleanup. `service/wire.go:393-532,635-691`; system handler. | **partial** Rust CLI version/config check only. No baseline admin lifecycle or worker system. |
+| F32 | Affiliates/attributes/announcements/custom pages: invitations/rates/rebates/transfers/withdrawals, attribute definitions/ordering/values, visibility/read status, markdown/images and custom-menu/CSP settings. Sections 2A-2D; corresponding schemas/services. | **not implemented**. |
+| F33 | PostgreSQL/Redis compatibility: migrations/schema versions/secrets, original IDs/nullable fields/soft deletes/history, atomic finance constraints, bounded pools, cache invalidation/reconnect, startup/shutdown drains and persisted upgrade/rollback safety. `ent/schema/`; repositories/migrations; `server/http.go`; service wiring. | **partial** isolated PostgreSQL boundary: 306 unchanged SQL files bootstrapped into a synthetic fresh baseline; 15 real billing tests passed. No production migration runner, existing-data import, Redis integration or complete lifecycle recovery acceptance yet. |
+| F34 | Operational CLI and startup compatibility: original -setup/-version/AUTO_SETUP and wizard; DB-backed admin token utility, offline profit/admission preview and bounded ingress-log cleanup. `backend/cmd/server/main.go:59-90`; `cmd/{jwtgen,profit-preview,cleanup-ingress-reject-logs}/main.go`. Preserve H2C/header/body/deadline configuration from `server/http.go:113-165`. | **not implemented** beyond the limited Rust CLI. |
+
+## 4. Must-cover integration acceptance plan
+
+**All tests below are required work, not passing results.** Existing Rust test source was read but no test suite was executed by this audit. Do not upgrade a feature to VERIFIED merely because a newly written test name exists. Record exact invocation, behavioral RED (when implementing), GREEN, fixtures, backend SHA, Rust SHA, platform, dependency versions and captured assertions. Use only local synthetic fixtures/mocks and disposable databases/caches; never production credentials or deployment.
+
+### Global gates applying to every ledger endpoint
+
+1. **A00 — Baseline lock/count reconciliation.** Verify original checkout identity against pinned commit. Generate/inspect original router method/path list including loop expansions and conditional modes; compare against the 740 normal / 743 union inventory. Reconcile differences explicitly, never silently drop endpoints. Also compare the MCP catalogue (37 tools) and every settings DTO field. Pin fixtures to the verified baseline.
+2. **A01 — Route and Vue-contract conformance.** For **each** method/path pattern above, instantiate representative IDs/wildcards and test allowed method, content type, status, body envelope/field/nullability/defaults, validation error and not-found/deleted state; add query/filter/sort/pagination/timezone cases where supported. Replay real **synthetic** Vue API requests against original Go and Rust with equivalent fixtures; compare canonical response semantics, excluding explicitly documented nondeterministic fields. Unchanged Vue build must login, navigate and perform operations without frontend shims.
+3. **A02 — Authorization matrix for every route.** Anonymous, expired/malformed/revoked JWT, user A, user B, admin, root admin key, restricted/scoped admin keys and revoked keys. Assert ownership/row filters and forbidden side effects, not just HTTP status. Include public endpoints, plugin capability URLs, MCP dispatch, media downloads, page visibility and payment resume tokens. No wildcard, alias, GET mutation, binary route or conditional registration may bypass policy.
+4. **A03 — Validation and mutation invariants.** Absent vs null vs zero vs false vs empty/unknown fields; bounded arrays/IDs/text and oversize bodies; malformed JSON/multipart; duplicate conflicting model/stream fields; Unicode and decimal boundaries. For mutations assert intended persisted fields changed **and unrelated concurrently updated balances/usage remained unchanged**. Fault-inject commit/connection failure and assert atomic rollback.
+5. **A04 — No-Go closure gate.** Run Rust with no Go listener/process/binary dependency and no forwarding fallback. Every accepted business call must execute Rust core; denied unsupported paths must be explicit and may not return fake successful empty data. In production-mode readiness assert DB/Redis/migrations/settlement/workers/required services health; mock-only mode must remain unready. Preserve health liveness separately.
+
+### Domain scenarios
+
+| Test ID | Integration acceptance assertions / coverage |
+|---|---|
+| A05 Setup/config | Fresh DB/Redis install, invalid connection fields, existing install forbids mutation, concurrent install exactly one initial admin, interrupted install retry, status transition and unchanged Vue wizard; env/config precedence, modes and secret-redacted errors. F02/F33. |
+| A06 Browser auth | bcrypt passwords imported from Go; register/email verify/invite/promo/captcha success/failure; default grants exactly once; login/2FA; access expiry/version; refresh rotation, replay family revocation, logout and revoke-all; password change/reset invalidates old sessions; trusted-proxy/IP+UA binding compatibility; Redis outage fail-closed auth rate limits. F03/F04. |
+| A07 OAuth identities | Local fixture for **each of six providers**, GET/POST start, valid callback, invalid/replayed state/nonce/code, denied consent, existing/new email collision, pending exchange/send-code/create/bind, wrong-user binding and unbind-last-credential safeguards; provider disabled/backend mode/captcha policy; WeChat payment OAuth. Persist/restart mid-flow. F05. |
+| A08 2FA/passkeys/admin sudo | TOTP clock windows, wrong/expired challenge, concurrent enable/disable, email verification-method fallback, per-session step-up expiry/revocation; audit clear requires fresh TOTP even with existing sudo grant. WebAuthn RP/origin/challenge/signature/counter and other-user rename/delete rejection. F06/F08. |
+| A09 Key lifecycle/caches | Create/list/get/update/delete/custom-key collision oracle; owner isolation; no secret in metadata/MCP/logs; IP allow/deny and IPv6/CIDR; active/inactive/expired/quota exhausted; 5h/1d/7d boundaries and reset; concurrent edit+settlement does not lose counters; deletion tombstone disallows immediate stale-cache use; two instances pub/sub invalidation, disconnect/reconnect and auth-lookup overload/negative-cache bounds. F07. |
+| A10 Admin capabilities/compliance | Constrained-key allowed account/group-model/statistics operations and **deny every other route/method**; resource scope on batch/import/nested IDs; rotate/revoke/record-delete; session-only lifecycle, step-up sensitive exports and backups; unaccepted deployment compliance gates and audited acceptance. Secret exports/downloads require exact privileges. F08. |
+| A11 Groups/users/quotas | CRUD/duplicate/sort/public/exclusive/custom groups; user group replacement migrates only intended keys; per-user rate/RPM overrides, quotas reset and platform/day/week/month boundaries; balance history and financial mutations idempotent; user attributes reorder/types/required values. F12/F13/F19/F32. |
+| A12 Provider matrix | For **each registered platform** and each supported auth/account type, mock provider transcripts for success, refresh, expired/revoked credentials, scope/capability denial and no capacity. Verify exact path/headers/body, proxy/TLS/client identity, secret redaction and persisted account state. Include Bedrock/service account, Claude setup-token, Codex session/PAT, Grok SSO/password, Chinese coding/payg, Ollama and OpenCode usage probes. F09/F14/F15. |
+| A13 Text protocols | For every supported Messages/Chat/Responses/Gemini/SystemOne dispatch pairing: stream/nonstream text, tools/tool results, reasoning, multimodal and cache details; fragmented UTF-8/SSE, LF/CRLF/multiline events, usage absent/null/invalid/late, truncation/error after first byte; count_tokens and input_tokens. Assert protocol fields/errors/finish reasons **and real usage recorded**, no invented usage. Preserve unknown pass-through fields only per baseline policy. F10. |
+| A14 Models/aliases | Model list vs retrieve, Codex format/client_version negotiation/pins, missing/unknown/hidden models; allowlist applied before mapping/composite; model aliases/wildcards/catalogue sync/preview and client identity refresh; all root/Codex/Antigravity aliases share authentication/policy; forbidden Responses subpaths rejected without provider call. F10/F11. |
+| A15 Scheduler/failover | Multi-account priorities/load/rate limits/quota/expiry; per-user/account concurrency on two instances; wait timeout/cancel before and after headers; sticky affinity/fallback/composite pool single and cross-family continuation; no duplicate selection/settlement; 429/529 cooldown/recovery/temp-unschedulable/profit-veto cases; slot release on client disconnect and dropped body. F12/F13. |
+| A16 Pricing golden matrix | Cross-check exact baseline costs for token, per-request, image, video, audio/search; cached input/write duration splits, image input/output, service fast/flex/ultrafast, reasoning, long-context thresholds, response model choice, explicit zero override, user/group/account multipliers and channel mappings. Compare DB decimal values/fingerprints, NaN/overflow refusal; no float epsilon hiding wrong 8-decimal settlement. F16. |
+| A17 Exact-once finance | Parallel identical request IDs/fingerprint: one usage row and one deduction; reused ID with changed payload/cost: conflict; DB rollback leaves all counters unchanged; retry after timeout/crash commits once. Check balance/subscription/key lifetime/key windows/account quota/platform quota and history jointly. Test inflight holds prevent overspend and always release; worker full/DB outage/shutdown/restart recover without silent lost billing; simple mode updates **only** intended key windows. This gates any remote billable relay. F17/F19/F33. |
+| A18 Subs/redeem/promo | Single/bulk assign/extend/reset/revoke/restore/delete-alias, active/expired/revoked progress/summary; daily/weekly/monthly windows/timezones; concurrent code redemption exactly once with balance/subscription/quota variants; promotion limits/expiry and invitation use; signup/purchase retries do not duplicate entitlements. F04/F18. |
+| A19 Usage/dashboard | Seed known successful/failed/upstream-failed/stream/media usage for two users/groups; every list/stat/trend/model/ranking/batch query agrees with DB and proper data scope; inclusive date/timezone boundaries, pagination/sort; snapshot aggregation/backfill idempotence and cleanup preview/cancel removes only intended data. F20/F26. |
+| A20 Async/batch images | Submit generation/edit multipart/JSON, invalid model/storage/size, owner isolation, restart before/after provider completion, hold recovery and exactly-once cost. Batch custom-ID uniqueness/item events/partial failures/cancel; item content/download bytes, delete record vs outputs, TTL cleanup and S3 errors; no cross-key result access. Both root and /v1 async aliases; batch only baseline-mounted /v1. F21. |
+| A21 Video/voice/search/live | All Grok videos creation aliases/status/content/edit/extension gate differences and composite behavior; media eligibility, retries/costs/content bytes; Seedance all four prefixes plus task get/delete/ownership. TTS/STT/custom voices full CRUD/audio, voice realtime and Responses WS + Live sideband bidirectional fragmentation/backpressure/cancel; search/X/alpha search usage/cost limits. F21/F22. |
+| A22 Gemini caches/native | Native list/get/model:action success/unknown action/errors/Google-key variants, streaming/counting; explicit cache create/list/get/patch/delete/TTL, wrong owner and account binding/retry, account expired/deleted, billing and local IDs across restart; forced Antigravity never spills to another platform. F23. |
+| A23 Payment providers | Fixture **EasyPay GET+POST, Alipay, Wxpay, Stripe, Airwallex** signatures and failure/replay/amount/currency checks. Multiple provider instances selection and encrypted masked config. Recharge/subscription fulfillment exactly once under webhook+verify race, resume-token tamper/expiry and legacy persisted-state lookup/rate-limit fail-open behavior; cancellation/expiry/retry/refund-request/full/partial/pending/failure/query convergence; refund deduction held/compensated once; no cross-currency aggregation. F24. |
+| A24 Risk/audit | Moderation config and provider-key test/search; blocked/passed/repeated hash/user thresholds, unban/hash clear, disabled/failure modes; prompt audit independent endpoint probe/events/filter delete preview and runtime state; audit actor/request/IP/user-agent/redaction, sensitive reads/mutations/auth failures. Storage failure never leaks secrets or pretends success. F25. |
+| A25 Ops/monitors | Known load -> metrics, QPS WS, alert rule/fire/silence/resolution/email and retention; request/upstream/system-log correlation, ingress/auth-cache health including degraded states. V1 active monitor templates/probes/history and scheduled results; V2 passive rollups/matrix/dimensions/model/user scope. Explicit enabled/disabled + v1/v2 gate matrix for user and admin endpoints. F26/F27. |
+| A26 MCP | Discovery/resource audience, public registration/PKCE/consent/token/refresh/revoke and grant list/revoke; invalid redirect/origin/scope, replay and IPv6 /64 fail-closed throttles. All 37 tools validate schema and dispatch equivalent ownership/audit/step-up/idempotency; no secret echo, no arbitrary URL/method injection, revoked grant immediately unusable; POST/GET/DELETE transport/session semantics. F08/F10/F17. |
+| A27 Plugins | Valid/invalid package/hash/path traversal rejection; upload/enable/disable/delete/process crash/restart/config test and secrets masking; bounded IPC/timeouts/KV/account-directory effects; UI token expiry/wrong plugin/path traversal and installation-state check. Verify no Go backend dependency. F28. |
+| A28 Settings/email/pages | Round-trip **every** main settings DTO field with unchanged Vue; secret-mask preservation, defaults and update effects/cache invalidation/CSP/frame origins. SMTP failure/success, locale/event template preview/override/restore, verification/notify toggles/remove/unsubscribe, low-balance/subscription/ops notifications and dedup; announcements visibility/read-status, menu markdown/image admin/user visibility, symlink/traversal/oversize. F01/F29/F32. |
+| A29 Backup/data/system | Local fake S3/agent: source/S3 profiles activate/test/jobs/schedule, credential encryption, backup list/delete/download expiry, restore interruption/locks/rollback safety and image-storage reuse/isolation; update/check/rollback/restart/version using local release fixtures and no real install/deployment. Scheduled tests/expiry/version sync/leader lock recovery on two instances. F30/F31. |
+| A30 Durability/resource/security | Import a synthetic Go v0.2.28 database and start Rust without losing IDs/history/secret decryptability; migrations idempotent and failed migration safe. DB/Redis disconnect/reconnect, bounded pools/queues, shutdown drain and restart recovery; body/chunk/SSE event limits, slowloris/header/idle/total deadlines, compression/redirect/proxy policy, client cancellation, no token/PII in logs. Run measured local CPU/RSS/latency only after correctness, label raw evidence and do not equate configured ceilings with RSS. F15/F17/F33. |
+| A31 Operational utilities | Local synthetic fixtures for server setup/auto-setup/version, admin-token issuance and revoked/deleted users, offline JSON profit preview and cleanup dry-run/cutoff/batch bounds. Wrong parameters must not start listeners or mutate data; preserve original H2C/header/deadline controls. F02/F15/F34. |
+
+### Completion rule
+
+A family is complete only when its full endpoint/variant set is reachable in Rust, persists and enforces the baseline business contract, passes the global and domain integration gates above with recorded evidence, and works with unchanged Vue **without Go**. Partial scaffolding and unsupported/fail-closed behavior are useful experimental progress, but must remain labelled partial/not implemented until those conditions are met.
+
+## 5. Audit caveats and handoff
+
+- Baseline commit identity, executable route enumeration and runtime behavior were **not** verified in this static audit. Normal 740 / mode union 743 are transparent registration-source counts with documented expansion rules, not generated runtime statistics.
+- Source-verified Rust health is one small endpoint, not a percentage claim of equivalent backend complexity. `/readyz` deliberately says unready. The partial chat transport must remain local-mock-only until durable eligibility/pricing/settlement exist.
+- Newly added Rust crates/modules in parallel work are not automatically covered; rerun source comparison and integration acceptance after lead integrates them. In particular, a future store implementation or admin handler must not retroactively make this snapshot look complete.
+- Biggest missing domains: **database-backed browser/admin auth and the Vue control plane; durable billing/pricing/quotas; account scheduling/provider token lifecycle; all non-chat gateway protocols/media/WebSockets; payments/MCP/plugins/monitoring/backup background systems**.
+- This audit did not modify Rust, original backend, Vue, manifests or lockfiles and made no network/CLI/test/deployment calls.
+- Deliverable: `RUST_FEATURE_MATRIX.md`. Source files and original Go tests remain the authoritative detail for every field/edge case; the integration plan is a minimum gate, not permission to trim unlisted payload fields or original behaviors.

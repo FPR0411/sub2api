@@ -1,0 +1,25 @@
+[package]
+name = "sub2api-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "PostgreSQL persistence boundary for the Rust rewrite"
+
+[dependencies]
+sub2api-billing = { path = "../billing" }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres = "0.7"
+deadpool-postgres = "0.14"
+sha2 = "0.10"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"
+
+[lib]
+path = "src/lib.rs"
