@@ -5,10 +5,20 @@ use std::net::SocketAddr;
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeConfig {
     pub listen: SocketAddr,
+    pub relay_mode: RelayMode,
     pub api_keys: Vec<String>,
     pub upstream_base_url: Option<String>,
     pub upstream_api_key: Option<String>,
     pub limits: Limits,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayMode {
+    #[default]
+    Disabled,
+    /// Only connects local loopback mocks. Never use to bypass usage accounting.
+    LocalMock,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -18,8 +28,10 @@ pub struct Limits {
     pub max_request_bytes: usize,
     pub request_budget_bytes: usize,
     pub max_response_bytes: usize,
+    pub response_budget_bytes: usize,
     pub max_stream_chunk_bytes: usize,
     pub header_timeout_seconds: u64,
+    pub request_body_timeout_seconds: u64,
     pub stream_idle_timeout_seconds: u64,
     pub total_timeout_seconds: u64,
 }
@@ -28,6 +40,7 @@ impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
             listen: "127.0.0.1:8080".parse().unwrap(),
+            relay_mode: RelayMode::Disabled,
             api_keys: Vec::new(),
             upstream_base_url: None,
             upstream_api_key: None,
@@ -43,8 +56,10 @@ impl Default for Limits {
             max_request_bytes: 8 * 1024 * 1024,
             request_budget_bytes: 32 * 1024 * 1024,
             max_response_bytes: 8 * 1024 * 1024,
+            response_budget_bytes: 32 * 1024 * 1024,
             max_stream_chunk_bytes: 1024 * 1024,
             header_timeout_seconds: 30,
+            request_body_timeout_seconds: 30,
             stream_idle_timeout_seconds: 60,
             total_timeout_seconds: 1800,
         }
@@ -79,22 +94,39 @@ impl RuntimeConfig {
                 "request byte limit must be positive and fit the shared budget",
             ));
         }
-        if l.max_response_bytes == 0 || l.max_stream_chunk_bytes == 0 {
+        if l.max_response_bytes == 0
+            || l.max_stream_chunk_bytes == 0
+            || l.response_budget_bytes < l.max_response_bytes
+            || l.max_stream_chunk_bytes > l.max_response_bytes
+        {
             return Err(ConfigError(
                 "response and stream chunk limits must be positive",
             ));
         }
-        if l.header_timeout_seconds == 0
-            || l.stream_idle_timeout_seconds == 0
-            || l.total_timeout_seconds == 0
-        {
-            return Err(ConfigError("timeouts must be positive"));
+        let timeouts = [
+            l.header_timeout_seconds,
+            l.request_body_timeout_seconds,
+            l.stream_idle_timeout_seconds,
+            l.total_timeout_seconds,
+        ];
+        if timeouts.iter().any(|value| *value == 0 || *value > 86400) {
+            return Err(ConfigError("timeouts must be in 1..=86400 seconds"));
         }
-        if l.header_timeout_seconds > l.total_timeout_seconds
-            || l.stream_idle_timeout_seconds > l.total_timeout_seconds
+        if timeouts
+            .iter()
+            .any(|value| *value > l.total_timeout_seconds)
         {
             return Err(ConfigError(
-                "header and idle timeouts must not exceed the total timeout",
+                "header, body and idle timeouts must not exceed the total timeout",
+            ));
+        }
+        if self.relay_mode == RelayMode::LocalMock
+            && (!self.listen.ip().is_loopback()
+                || self.api_keys.is_empty()
+                || self.upstream_base_url.is_none())
+        {
+            return Err(ConfigError(
+                "local_mock requires a loopback listener, an API key and a loopback upstream",
             ));
         }
         for key in &self.api_keys {
@@ -124,6 +156,16 @@ impl RuntimeConfig {
                     .trim_matches(['[', ']'])
                     .parse::<std::net::IpAddr>()
                     .is_ok_and(|ip| ip.is_loopback());
+            if self.relay_mode == RelayMode::LocalMock
+                && !host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+            {
+                return Err(ConfigError(
+                    "local_mock requires a numeric loopback upstream; remote billable providers are disabled",
+                ));
+            }
             if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
                 return Err(ConfigError(
                     "upstream must use HTTPS, except for local loopback tests",
@@ -230,5 +272,53 @@ mod tests {
         };
         c.api_keys.push("sk-local-test-0000000000000000".into());
         assert!(c.validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod transport_configuration_tests {
+    use super::*;
+    fn mock_config() -> RuntimeConfig {
+        RuntimeConfig {
+            relay_mode: RelayMode::LocalMock,
+            upstream_base_url: Some("http://127.0.0.1:12345/v1".into()),
+            api_keys: vec!["sk-local-test-0000000000000000".into()],
+            ..RuntimeConfig::default()
+        }
+    }
+    #[test]
+    fn mock_mode_is_explicit_and_accepts_local_fixtures() {
+        assert_eq!(RuntimeConfig::default().relay_mode, RelayMode::Disabled);
+        assert!(mock_config().validate().is_ok());
+    }
+    #[test]
+    fn mock_mode_cannot_forward_to_paid_remote_provider_or_bind_publicly() {
+        let mut c = mock_config();
+        c.upstream_base_url = Some("https://api.openai.com/v1".into());
+        assert!(
+            c.validate().is_err(),
+            "unmetered transport must not contact paid providers"
+        );
+        c.upstream_base_url = Some("http://127.0.0.1:12345/v1".into());
+        c.listen = "0.0.0.0:8080".parse().unwrap();
+        assert!(
+            c.validate().is_err(),
+            "mock transport must not be a public unmetered service"
+        );
+    }
+    #[test]
+    fn response_reservation_must_fit_shared_response_budget() {
+        let mut c = mock_config();
+        c.limits.response_budget_bytes = c.limits.max_response_bytes - 1;
+        assert!(c.validate().is_err());
+    }
+    #[test]
+    fn body_timeout_and_extreme_timeouts_cannot_disable_or_overflow_deadline() {
+        let mut c = mock_config();
+        c.limits.request_body_timeout_seconds = 0;
+        assert!(c.validate().is_err());
+        c.limits.request_body_timeout_seconds = 30;
+        c.limits.total_timeout_seconds = u64::MAX;
+        assert!(c.validate().is_err());
     }
 }

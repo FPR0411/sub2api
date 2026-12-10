@@ -2,23 +2,32 @@
 
 开发分支：[`rust-rewrite`](https://github.com/FPR0411/sub2api/tree/rust-rewrite)。上游兼容基线：官方 `v0.2.28`（`aa5d53fe81509314f371d53e3b3aa6495ac88b00`）。
 
-**现在是基础层开发阶段，不是可替换生产环境的网关，也还没有对外测试 Release。** 目标是完整替换 Go 后端，保留现有前端与业务兼容性；不会把“Rust 转发壳 + Go 后台”作为完成状态。
+**仍是基础层开发阶段，不是可替换生产环境的网关，还没有对外测试 Release。** 目标是完整替换 Go 后端，保留现有前端与业务兼容性；不会把“Rust 转发壳 + Go 后台”作为完成状态。
 
-## 当前能验证什么
+## 当前范围
 
-- 独立的 Rust HTTP 程序；默认仅监听 `127.0.0.1:8080`。
-- `/health` 返回原版的 `{"status":"ok"}`；`/readyz` 明确返回未就绪，不将基础健康冒充业务就绪。
-- 配置文件限制为 1 MiB，拒绝未知字段、非法限额、过短密钥以及非本机明文 HTTP 上游地址；错误不回显密钥，兼容 Windows UTF-8 BOM。
-- API Key 使用 SHA-256 后的固定长度值做常量时间比较。缺失或错误密钥在读取请求体和联系上游之前拒绝。**这还不是原版数据库鉴权的替代品。**
-- `rust/resource` 提供跨线程共享的字节预留与 RAII 归还，覆盖超额、溢出、异常展开和并发竞争。**预留值不等于应用 RSS，模块通过不代表整个进程已受同一预算约束。**
+- 独立 Rust HTTP 程序，默认只监听 `127.0.0.1:8080`，不启动 Go 后端。
+- `/health` 返回 `{"status":"ok"}`；`/readyz` 明确返回未就绪，不将基础健康冒充业务就绪。
+- 配置文件限 1 MiB，拒绝未知字段、非法预算/超时、过短密钥和非本机明文 HTTP 上游；错误不回显密钥，兼容 Windows UTF-8 BOM。
+- 静态开发密钥先做 SHA-256，再做常量时间比较。缺失或错误密钥在读取请求体和联系上游前拒绝。**这不是原版数据库鉴权的替代品。**
+- `rust/resource`：共享字节预留、溢出检查与 RAII 归还；`rust/protocol`：有界 LF/CRLF SSE 增量解析及 OpenAI Chat/Responses usage 只读提取，不估算缺失用量或价格。
+- `rust/server`：真实 HTTP JSON/SSE 传输测试，保留正文原始字节，限制请求/非流式响应/上游数据块，预算耗尽立即拒绝，不建无界等待队列。下游取消会关闭上游，网络帧仍持有字节时不会提前归还预算。共享连接池、禁用重试/重定向、隔离入站凭据，提供请求体、上游头部和流式读取超时。
 
-当前转发、原版数据库接入、账户调度、用量结算、用户/管理接口、支付、备份和插件仍在迁移。已鉴权请求在没有上游时返回 `503`，配置了上游时仍返回明确的 `501`；不偷偷转发给 Go，也不把未计费转发冒充完整链路。不要接入生产数据库或付费上游凭据。
+### 未计费传输只允许本机模拟上游
 
-完整验收清单见 [RUST_REWRITE.md](RUST_REWRITE.md)。
+`relay_mode` 默认 `disabled`：鉴权通过后，没有上游返回 `503`，即使配置了真实上游也返回明确的 `501`，不会暗中发起付费请求。
 
-## 本地构建
+测试使用显式 `local_mock` 模式：必须绑定本机回环地址，设置开发密钥，并且上游必须是**数字形式的回环 IP**。不能以此模式连接远程付费供应商或向公网提供未计费转发。可重复的真实网络测试在 `rust/server/src/gateway_tests.rs`，通过下方 Cargo 命令运行。
 
-已验证工具链是 Rust `1.100.1`（MSVC），CI 使用相同编译器。Windows 需 Visual Studio C++ Build Tools；Linux 需常规 C 编译工具。尚未验证声明的最低 Rust 版本。
+预算按每个请求的最大正文容量保守预留，字节凭证跟随请求及响应 `Bytes` 的所有权，而不只跟随 handler。默认请求/非流式响应上限各 8 MiB、共享预算各 32 MiB，实际接纳量还受这些预算约束；`max_concurrent_requests=16` 不表示保证接纳 16 路最大容量请求。**预留值不是 RSS，也不是预先分配的内存。**
+
+尚未完成连接总数/慢速读取者的全服务保护；流式 deadline 在响应被轮询读取时生效，不能将它宣传成已解决所有未读取响应的连接生命周期问题。协议 usage 解析也还没有接到持久化结算链路。
+
+数据库鉴权、账户调度、可靠结算、用户/管理接口、支付、备份和插件仍在迁移。不要接入生产数据库或付费上游凭据。已核对的固定版本数据契约见 [RUST_DATA_COMPATIBILITY.md](RUST_DATA_COMPATIBILITY.md)，其中 SQL 是待数据库验收的设计模板，不是已运行结果。完整门槛见 [RUST_REWRITE.md](RUST_REWRITE.md)。
+
+## 本地构建与测试
+
+已验证工具链为 Rust `1.100.1`（MSVC），CI 使用相同编译器。Windows 需 Visual Studio C++ Build Tools；Linux 需常规 C 编译工具。尚未验证声明的最低 Rust 版本。
 
 ```sh
 cargo test --workspace --locked
@@ -27,7 +36,7 @@ cargo fmt --all --check
 cargo build --release --locked -p sub2api-server
 ```
 
-运行基础层（不是正式转发服务）：
+运行默认基础层（不是正式转发服务）：
 
 ```sh
 cargo run --release -p sub2api-server -- --version
@@ -35,21 +44,22 @@ cargo run --release -p sub2api-server -- --config rust/config.example.json --che
 cargo run --release -p sub2api-server -- --config rust/config.example.json
 ```
 
-示例配置没有任何可用密钥。个人配置放到根目录 `rust-config.json`，该文件已被 Git 忽略。不要提交真实密钥、数据库备份、用户日志或带凭据的 URL。
+示例没有可用密钥且传输默认关闭。个人配置放到根目录 `rust-config.json`，该文件已被 Git 忽略。不要提交真实凭据、数据库备份、用户日志或带凭据 URL。
 
 ## 已执行的验证
 
 2026-12-10，本机 Windows 原生环境：
 
-- `cargo test --workspace --locked`：资源模块 13 项、服务模块 18 项、不可复制预留凭证的编译失败文档测试 1 项通过；这些是测试项数，不是覆盖率或功能兼容比例。
-- `cargo clippy --workspace --all-targets --locked -- -D warnings`：通过。协议模块还未接入时，Cargo 有 `bytes` workspace 依赖暂未使用的 manifest 提示，不是 RSS 或运行时分配。
-- `cargo build --release --locked -p sub2api-server`：通过；优化二进制的 `--version`、`--check-config` 已运行。
-- 真正启动 Windows 优化二进制的本机临时端口冒烟通过：`GET /health` → `200`、`GET /readyz` → `503`、无密钥 `POST /v1/chat/completions` → `401`；测试进程已关闭。跨平台 CI 已核实通过：Windows 2025 与 Ubuntu 24.04 的格式、Clippy、单元/文档测试和优化构建均通过（[运行记录](https://github.com/FPR0411/sub2api/actions/runs/48483308857)）。这不是 Linux 运行占用或整栈性能验证。
+- 当前 `cargo test --workspace --locked`：资源 13 项、协议 18 项、服务 36 项单元测试及 2 项文档测试通过。这是测试项数，不是覆盖率或功能兼容比例。
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`、格式检查、优化构建通过；已去除当前不使用的 WebSocket 等依赖特性。
+- 本机真实 HTTP 上游测试覆盖 JSON/SSE 正文字节、凭据隔离、未知长度的大小限制、三类接纳预算的拒绝/恢复、持有网络帧时不可提前归还预算、真实断开向上游传播、请求体/上游头部/流式超时、禁用重试和重定向。
+- 实际观察的 RED→GREEN 包括：最初 7 项转发断言因 `501` 占位失败后通过；额外复现了“Body 已丢弃、HTTP 字节帧仍被持有却提前接纳新请求”的失败，改为字节所有权绑定后通过。
+- 优化二进制已在本机启动完成基础 HTTP 冒烟：health `200`、ready `503`、无密钥 gateway `401`；测试进程已关闭。第一批基础提交的 Windows/Ubuntu CI [已通过](https://github.com/FPR0411/sub2api/actions/runs/48483308857)，当前新增传输的远端检查另行记录。
 
-还没有本机 Linux/容器全栈数据，也没有发布任何“比 Go 节省多少内存”的数字。后续测试会分别记录应用、PostgreSQL、Redis及整栈，并对齐功能、数据和负载后再和原版 Sub2API、调优 Go、New API 做比较。
+**还没有整栈资源数据，也没有“比 Go 节省多少内存”的数字。** CI 编译不是 Linux 运行占用验证；模拟上游不是模拟数据库，也不能代替真实 PostgreSQL/Redis。后续分别记录应用与整栈，功能、数据、实际接纳负载和失败率对齐后再比较原版 Sub2API、调优 Go 与 New API。
 
 ## 发布约定
 
-先完成有鉴权、有资源预算、有可靠用量处理的实际请求链路，再制作可供外部测试的预发行包。每次预发行必须列出支持范围、未支持项、已执行测试、运行方法和校验和。标签使用 `rust-v...`，与原仓库 Go 版的 `v...` 区分。达到兼容与迁移门槛前不发稳定版。
+先完成有鉴权、有预算、有可靠用量处理的实际请求链路，再制作外部预发行包。每次列出支持范围、未支持项、已执行测试、运行方法和校验和。标签使用 `rust-v...`，与原仓库 Go 版 `v...` 区分。达到完整兼容与迁移门槛前不发稳定版。
 
-保留上游的 LGPL v3 或更高版本许可证和版权声明。下方的原始 Go 源码及原版 README 用于行为对照，不是 Rust 版的运行依赖或安装入口。
+保留上游 LGPL v3 或更高版本许可证及版权声明。原始 Go 源码和原版 README 用于行为对照，不是 Rust 运行依赖或安装入口。

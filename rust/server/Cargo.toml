@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "sub2api-server"
 version.workspace = true
 edition.workspace = true
@@ -11,6 +11,10 @@ name = "sub2api-rust"
 path = "src/main.rs"
 
 [dependencies]
+bytes.workspace = true
+futures-util = "0.3"
+async-stream = "0.3"
+sub2api-resource = { path = "../resource" }
 tokio.workspace = true
 axum.workspace = true
 serde.workspace = true
@@ -21,5 +25,5 @@ sha2 = "0.10"
 subtle = "2"
 
 [dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }

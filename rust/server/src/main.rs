@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::{fs::File, io::Read};
 use sub2api_server::{
     cli::Args,

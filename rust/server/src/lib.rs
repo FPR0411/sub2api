@@ -1,10 +1,12 @@
+#![forbid(unsafe_code)]
+
 pub mod cli;
 pub mod config;
+mod gateway;
 
 use axum::{
     Json, Router,
     body::Body,
-    extract::State,
     http::{Request, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -16,16 +18,22 @@ use subtle::ConstantTimeEq;
 struct AppState {
     config: config::RuntimeConfig,
     key_hashes: Vec<[u8; 32]>,
+    transport: Option<gateway::Transport>,
 }
 
 pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::ConfigError> {
     config.validate()?;
+    let transport = gateway::Transport::new(&mut config)?;
     let key_hashes = config
         .api_keys
         .drain(..)
         .map(|key| Sha256::digest(key.as_bytes()).into())
         .collect();
-    let state = Arc::new(AppState { config, key_hashes });
+    let state = Arc::new(AppState {
+        config,
+        key_hashes,
+        transport,
+    });
     Ok(Router::new()
         .route(
             "/health",
@@ -41,7 +49,7 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
                 )
             }),
         )
-        .route("/v1/chat/completions", post(relay))
+        .route("/v1/chat/completions", post(gateway::relay))
         .with_state(state))
 }
 
@@ -73,28 +81,6 @@ fn authorized(request: &Request<Body>, state: &AppState) -> bool {
         matched |= hash.ct_eq(expected).unwrap_u8();
     }
     matched == 1
-}
-
-async fn relay(State(state): State<Arc<AppState>>, request: Request<Body>) -> Response {
-    if !authorized(&request, &state) {
-        return api_error(
-            StatusCode::UNAUTHORIZED,
-            "invalid_api_key",
-            "Invalid or missing API key",
-        );
-    }
-    if state.config.upstream_base_url.is_none() {
-        return api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "no_upstream",
-            "No upstream is configured",
-        );
-    }
-    api_error(
-        StatusCode::NOT_IMPLEMENTED,
-        "not_implemented",
-        "Relay and usage settlement are under development",
-    )
 }
 
 #[cfg(test)]
@@ -203,3 +189,6 @@ mod tests {
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }
+
+#[cfg(test)]
+mod gateway_tests;

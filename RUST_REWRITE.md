@@ -43,10 +43,10 @@ Single-process modular Rust service is the default; do not create extra services
 ### G1 — bounded first request path
 
 - [x] Resource reservation has zero/overflow/concurrency/cancellation tests (13 unit tests and a non-Clone compile-fail doctest passed locally).
-- [ ] Incremental SSE handles chunk boundaries, CRLF, multiline data and oversized events.
+- [x] Incremental SSE handles chunk boundaries, CRLF, multiline data and oversized events (protocol 18 unit tests plus documentation test).
 - [x] Config rejects insecure URLs, invalid auth settings and impossible limits.
-- [ ] HTTP gateway authentication and admission work before contacting upstream.
-- [ ] JSON and SSE preserve payload semantics; cancelled clients release capacity.
+- [x] Development-key authentication and admission precede upstream contact in explicit local_mock mode; DB auth remains G2.
+- [x] Local-mock JSON/SSE preserve raw bytes and cancelled clients release capacity; yielded HTTP byte frames retain leases until actually freed.
 - [ ] Timeouts, overload and unsupported capabilities fail explicitly.
 - [ ] A full path includes safe usage persistence/reconciliation, not only forwarding.
 
@@ -93,4 +93,4 @@ The local host is Windows. A portable Rust MSVC toolchain and existing Visual St
 
 ## Current verification
 
-Repository establishment and baseline commit are verified. Unit tests and the first Rust modules are being implemented test-first. See subsequent commits for actual test outcomes; checklist items are not performance claims.
+Local Windows checks passed: 67 unit tests, 2 documentation tests, formatting, strict Clippy and release build. Real local upstream tests cover raw JSON/SSE, admission, unknown-length caps, cancellation propagation and polled read deadlines. Full connection/slow-peer protection, usage persistence and production parity are still pending. The focused source-level data contract is in RUST_DATA_COMPATIBILITY.md; its SQL has not been run. See README_RUST.md and subsequent CI runs for outcomes; none are whole-stack resource measurements.
