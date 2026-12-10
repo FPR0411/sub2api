@@ -186,12 +186,20 @@ where
 }
 
 pub(super) async fn relay(State(state): State<Arc<AppState>>, request: Request<Body>) -> Response {
-    if !authorized(&request, &state) {
-        return api_error(
-            StatusCode::UNAUTHORIZED,
-            "invalid_api_key",
-            "Invalid or missing API key",
-        );
+    let query_owned = request.uri().query().map(str::to_owned);
+    let headers = request.headers().clone();
+    match super::api_key_gate::check(&state, &headers, query_owned.as_deref()).await {
+        super::api_key_gate::Gate::NoPanel => {
+            if !authorized(&request, &state) {
+                return api_error(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_api_key",
+                    "Invalid or missing API key",
+                );
+            }
+        }
+        super::api_key_gate::Gate::Allowed => {}
+        super::api_key_gate::Gate::Denied(response) => return *response,
     }
     if state.config.upstream_base_url.is_none() {
         return api_error(

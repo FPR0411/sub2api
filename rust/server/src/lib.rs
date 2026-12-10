@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod api_key_gate;
 mod auth_http;
 pub mod cli;
 pub mod config;
