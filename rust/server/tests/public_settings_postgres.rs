@@ -62,7 +62,7 @@ impl Fixture {
         self.keys.push(key.clone());
         self.db
             .execute(
-                "INSERT INTO public.settings(key,value,updated_at) VALUES($1,$2,NOW()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=EXCLUDED.updated_at",
+                "INSERT INTO public.settings(key,value,updated_at) VALUES($1,$2,NOW())",
                 &[&key, &value],
             )
             .await
@@ -114,11 +114,22 @@ async fn public_settings_are_read_from_the_real_table_with_original_defaults() {
     let mut f = Fixture::new().await;
     f.set("site_name", "  Synthetic Site  ").await;
     f.set("promo_code_enabled", "true").await;
-    f.set("table_page_size_options", "[10,20,50]").await;
-    f.set("payment_balance_disabled", "true").await;
+    f.set("table_default_page_size", "10000").await;
+    f.set("table_page_size_options", "[50,10,10,2,1001]").await;
+    f.set("balance_low_notify_threshold", "-1").await;
+    // Original payment storage uses this uppercase key, not the DTO field name.
+    f.set("BALANCE_PAYMENT_DISABLED", "true").await;
+    f.set("password_reset_enabled", "true").await;
+    f.set("email_verify_enabled", "false").await;
+    f.set("channel_monitor_enabled", "disabled").await;
+    f.set("channel_monitor_hide_user_ranking", "enabled").await;
     f.set("turnstile_site_key", "public-site-key-synthetic")
         .await;
+    f.set("custom_menu_items", r#"[{"id":"public","label":"Visible","visibility":"user","url":"/public","extra_secret":"must-not-leak"},{"id":"private-admin-menu","label":"Hidden","visibility":"admin","url":"/admin/private"}]"#).await;
+    f.set("custom_endpoints", r#"[{"name":"Example","endpoint":"https://example.invalid","description":"Example","extra_secret":"endpoint-secret"}]"#).await;
     let (status, body) = get_public().await;
+    // Clean up before assertions so a regression does not leave test fixtures behind.
+    f.cleanup().await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["code"], 0);
     assert_eq!(body["message"], "success");
@@ -152,12 +163,20 @@ async fn public_settings_are_read_from_the_real_table_with_original_defaults() {
         "Subscription to API Conversion Platform"
     );
     assert_eq!(data["table_default_page_size"], 20);
-    assert_eq!(
-        data["table_page_size_options"],
-        serde_json::json!([10, 20, 50])
-    );
+    assert_eq!(data["table_page_size_options"], serde_json::json!([10, 50]));
+    assert_eq!(data["balance_low_notify_threshold"], 0.0);
     assert_eq!(data["payment_balance_disabled"], true);
+    // Reset requires email verification. These monitor settings accept the
+    // original's broader false/true spellings rather than literal equality.
+    assert_eq!(data["password_reset_enabled"], false);
+    assert_eq!(data["channel_monitor_enabled"], false);
+    assert_eq!(data["channel_monitor_hide_user_ranking"], true);
     assert_eq!(data["turnstile_site_key"], "public-site-key-synthetic");
+    // The public DTO omits admin-only items and unknown stored properties.
+    assert_eq!(data["custom_menu_items"].as_array().unwrap().len(), 1);
+    assert_eq!(data["custom_menu_items"][0]["id"], "public");
+    assert!(data["custom_menu_items"][0].get("extra_secret").is_none());
+    assert!(data["custom_endpoints"][0].get("extra_secret").is_none());
     // Secrets that must never appear in the public shell.
     let text = body.to_string();
     for forbidden in [

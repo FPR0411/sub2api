@@ -65,7 +65,7 @@ const KEYS: &[&str] = &[
     "backend_mode_enabled",
     "mcp_enabled",
     "payment_enabled",
-    "payment_balance_disabled",
+    "BALANCE_PAYMENT_DISABLED",
     "balance_low_notify_enabled",
     "account_quota_notify_enabled",
     "balance_low_notify_threshold",
@@ -98,19 +98,26 @@ fn unavailable() -> Response {
         .into_response()
 }
 
-/// Original helpers: `isTrueSettingValue` is a strict equality to "true";
-/// `isFalseSettingValue` treats missing/empty/anything-not-"false" history per
-/// source. Only the two forms used by the public projection are reproduced.
+// Most settings use Go's exact `== "true"`. Only the monitor and
+// subscription fields explicitly use the source's relaxed helpers.
 fn is_false(value: Option<&str>) -> bool {
     value.is_some_and(|raw| {
         matches!(
             raw.trim().to_ascii_lowercase().as_str(),
-            "false" | "0" | "no" | "off"
+            "false" | "0" | "off" | "disabled"
         )
     })
 }
 fn is_true(value: Option<&str>) -> bool {
-    value.is_some_and(|raw| raw.trim() == "true")
+    value == Some("true")
+}
+fn is_relaxed_true(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "on" | "enabled"
+        )
+    })
 }
 /// Go returns the raw stored string for most public fields (no trimming).
 fn text(values: &sub2api_store::settings::SettingsValues, key: &str) -> String {
@@ -127,6 +134,47 @@ fn json_array(values: &sub2api_store::settings::SettingsValues, key: &str) -> se
         .filter(serde_json::Value::is_array)
         .unwrap_or_else(|| serde_json::json!([]))
 }
+// Decode into the original public DTOs rather than returning raw JSON from the
+// settings table. Unknown fields must not be exposed to unauthenticated users.
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+struct CustomMenuItem {
+    id: String,
+    label: String,
+    icon_svg: String,
+    url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    page_slug: String,
+    visibility: String,
+    sort_order: i64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    hide_open_button: bool,
+}
+
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+struct CustomEndpoint {
+    name: String,
+    endpoint: String,
+    description: String,
+}
+
+fn public_menu_items(raw: &str) -> serde_json::Value {
+    let items = serde_json::from_str::<Vec<CustomMenuItem>>(raw).unwrap_or_default();
+    serde_json::to_value(
+        items
+            .into_iter()
+            .filter(|item| item.visibility != "admin")
+            .collect::<Vec<_>>(),
+    )
+    .expect("custom menu DTO is serializable")
+}
+
+fn public_endpoints(raw: &str) -> serde_json::Value {
+    let items = serde_json::from_str::<Vec<CustomEndpoint>>(raw).unwrap_or_default();
+    serde_json::to_value(items).expect("custom endpoint DTO is serializable")
+}
+
 fn integer(values: &sub2api_store::settings::SettingsValues, key: &str, fallback: i64) -> i64 {
     values
         .get(key)
@@ -137,8 +185,24 @@ fn number(values: &sub2api_store::settings::SettingsValues, key: &str) -> f64 {
     values
         .get(key)
         .and_then(|raw| raw.trim().parse::<f64>().ok())
-        .filter(|value| value.is_finite())
+        .filter(|value| value.is_finite() && *value >= 0.0)
         .unwrap_or(0.0)
+}
+
+fn table_preferences(values: &sub2api_store::settings::SettingsValues) -> (i64, Vec<i64>) {
+    let size = integer(values, "table_default_page_size", 20);
+    let size = if (5..=1000).contains(&size) { size } else { 20 };
+    let mut options = values
+        .get("table_page_size_options")
+        .and_then(|raw| serde_json::from_str::<Vec<i64>>(raw).ok())
+        .unwrap_or_default();
+    options.retain(|option| (5..=1000).contains(option));
+    options.sort_unstable();
+    options.dedup();
+    if options.is_empty() {
+        options = vec![10, 20, 50];
+    }
+    (size, options)
 }
 
 fn project(panel: &Panel, values: &sub2api_store::settings::SettingsValues) -> serde_json::Value {
@@ -152,6 +216,7 @@ fn project(panel: &Panel, values: &sub2api_store::settings::SettingsValues) -> s
         _ => "Subscription to API Conversion Platform".to_owned(),
     };
     let threshold = number(values, "balance_low_notify_threshold");
+    let (page_size, page_size_options) = table_preferences(values);
     let mut out = serde_json::Map::new();
     macro_rules! bool_field {
         ($key:literal) => {
@@ -182,9 +247,13 @@ fn project(panel: &Panel, values: &sub2api_store::settings::SettingsValues) -> s
     bool_field!("registration_email_domain_quota_enabled");
     bool_field!(
         "promo_code_enabled",
-        !is_false(values.get("promo_code_enabled"))
+        values.get("promo_code_enabled") != Some("false")
     );
-    bool_field!("password_reset_enabled");
+    bool_field!(
+        "password_reset_enabled",
+        is_true(values.get("email_verify_enabled"))
+            && is_true(values.get("password_reset_enabled"))
+    );
     bool_field!("invitation_code_enabled");
     bool_field!("totp_enabled");
     bool_field!("passkey_enabled");
@@ -224,19 +293,19 @@ fn project(panel: &Panel, values: &sub2api_store::settings::SettingsValues) -> s
     );
     out.insert(
         "table_default_page_size".into(),
-        serde_json::Value::from(integer(values, "table_default_page_size", 20)),
+        serde_json::Value::from(page_size),
     );
     out.insert(
         "table_page_size_options".into(),
-        json_array(values, "table_page_size_options"),
+        serde_json::json!(page_size_options),
     );
     out.insert(
         "custom_menu_items".into(),
-        json_array(values, "custom_menu_items"),
+        public_menu_items(values.get("custom_menu_items").unwrap_or_default()),
     );
     out.insert(
         "custom_endpoints".into(),
-        json_array(values, "custom_endpoints"),
+        public_endpoints(values.get("custom_endpoints").unwrap_or_default()),
     );
     bool_field!("dingtalk_oauth_enabled");
     bool_field!("linuxdo_oauth_enabled");
@@ -251,7 +320,10 @@ fn project(panel: &Panel, values: &sub2api_store::settings::SettingsValues) -> s
     bool_field!("backend_mode_enabled");
     bool_field!("mcp_enabled", false);
     bool_field!("payment_enabled");
-    bool_field!("payment_balance_disabled");
+    bool_field!(
+        "payment_balance_disabled",
+        is_true(values.get("BALANCE_PAYMENT_DISABLED"))
+    );
     text_field!("version", env!("CARGO_PKG_VERSION").to_owned());
     text_field!("server_timezone", panel.server_timezone());
     text_field!("server_utc_offset", panel.server_utc_offset());
@@ -280,7 +352,10 @@ fn project(panel: &Panel, values: &sub2api_store::settings::SettingsValues) -> s
         !is_false(values.get("channel_monitor_hide_throughput"))
     );
     bool_field!("channel_monitor_show_quota");
-    bool_field!("channel_monitor_hide_user_ranking");
+    bool_field!(
+        "channel_monitor_hide_user_ranking",
+        is_relaxed_true(values.get("channel_monitor_hide_user_ranking"))
+    );
     bool_field!("available_channels_enabled");
     bool_field!(
         "subscription_enabled",
