@@ -237,3 +237,7 @@ With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_post
 ## User platform quota reads — P3.13
 
 With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked platform_quota_read_is_owner_scoped_and_expires_each_window_in_the_view -- --exact --ignored --test-threads=1` failed with HTTP 404 before implementation. `cargo test -p sub2api-server --test panel_postgres --offline --locked platform_quota_read -- --ignored --test-threads=1` passed after mounting the route. The fixture covers the Honolulu offset, owner and soft-delete scope, null and explicit zero limits, absent and expired windows, and preservation of stored usage. The serial panel suite passed **40/40**. Offline workspace tests, formatting, strict Clippy and the release build passed.
+
+## TOTP status and verification method — P3.14
+
+With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked totp_reads -- --ignored --test-threads=1` failed with HTTP 404 and passed after mounting the two authenticated routes. Exact response assertions cover the optional integer Unix timestamp, independent global and per-user flags, and the administrator password rule with email verification enabled. The serial panel suite passed **41/41**. Offline workspace tests, formatting, strict Clippy and the release build passed.

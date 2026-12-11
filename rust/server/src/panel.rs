@@ -29,6 +29,9 @@ use sub2api_store::{
     settings::SettingsError,
 };
 
+mod totp;
+pub(super) use totp::{read_totp_status, read_totp_verification_method};
+
 pub(super) struct Panel {
     pub(super) store: LocalStore,
     pub(super) secret: JwtSecret,
@@ -207,6 +210,8 @@ async fn authenticate(
         "session_binding_enabled",
         "backend_mode_enabled",
         "panel_rate_limit_settings",
+        "totp_enabled",
+        "email_verify_enabled",
     ];
     keys.extend_from_slice(sub2api_server_profile_keys());
     let repository = panel

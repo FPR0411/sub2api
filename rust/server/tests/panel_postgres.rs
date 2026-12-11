@@ -1301,6 +1301,79 @@ async fn platform_quota_read_is_owner_scoped_and_expires_each_window_in_the_view
 
 #[tokio::test]
 #[ignore = "requires opted-in disposable PostgreSQL"]
+async fn totp_reads_use_stored_enrollment_and_admin_verification_rule() {
+    let mut f = Fixture::new().await;
+    let (id, email, version) = f.user("user").await;
+    let user = signed_token(id, &email, "user", version);
+    let (admin_id, email, version) = f.user("admin").await;
+    let admin = signed_token(admin_id, &email, "admin", version);
+    f.db.execute(
+        "UPDATE public.users SET totp_enabled=true,totp_enabled_at=to_timestamp(1700000000.987654),totp_secret_encrypted='synthetic-hidden-totp' WHERE id=$1",
+        &[&id],
+    ).await.unwrap();
+    let keys = vec!["totp_enabled", "email_verify_enabled"];
+    let before =
+        f.db.query(
+            "SELECT key,value,updated_at FROM public.settings WHERE key=ANY($1)",
+            &[&keys],
+        )
+        .await
+        .unwrap();
+    let set = "INSERT INTO public.settings(key,value) VALUES('totp_enabled',$1),('email_verify_enabled',$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value";
+    f.db.execute(set, &[&"true", &"true"]).await.unwrap();
+    let status_path = "/api/v1/user/totp/status";
+    let method_path = "/api/v1/user/totp/verification-method";
+    let enrolled = get(status_path, &user).await;
+    let unenrolled = get(status_path, &admin).await;
+    let email_method = get(method_path, &user).await;
+    let admin_method = get(method_path, &admin).await;
+    f.db.execute(set, &[&"false", &"false"]).await.unwrap();
+    let feature_off = get(status_path, &user).await;
+    let password_method = get(method_path, &user).await;
+    f.db.execute("DELETE FROM public.settings WHERE key=ANY($1)", &[&keys])
+        .await
+        .unwrap();
+    for row in before {
+        let key: &str = row.get(0);
+        let value: &str = row.get(1);
+        let updated_at: SystemTime = row.get(2);
+        f.db.execute(
+            "INSERT INTO public.settings(key,value,updated_at) VALUES($1,$2,$3)",
+            &[&key, &value, &updated_at],
+        )
+        .await
+        .unwrap();
+    }
+    f.cleanup().await;
+    for (actual, data) in [
+        (
+            enrolled,
+            serde_json::json!({"enabled":true,"enabled_at":1700000000,"feature_enabled":true}),
+        ),
+        (
+            unenrolled,
+            serde_json::json!({"enabled":false,"feature_enabled":true}),
+        ),
+        (
+            feature_off,
+            serde_json::json!({"enabled":true,"enabled_at":1700000000,"feature_enabled":false}),
+        ),
+        (email_method, serde_json::json!({"method":"email"})),
+        (admin_method, serde_json::json!({"method":"password"})),
+        (password_method, serde_json::json!({"method":"password"})),
+    ] {
+        assert_eq!(
+            actual,
+            (
+                StatusCode::OK,
+                serde_json::json!({"code":0,"message":"success","data":data})
+            )
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
 async fn key_create_generates_an_owned_key_and_rejects_unsupported_controls() {
     let mut f = Fixture::new().await;
     let (id, email, version) = f.user("user").await;

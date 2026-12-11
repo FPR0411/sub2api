@@ -79,6 +79,11 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
             "/api/v1/user/platform-quotas",
             get(panel::read_platform_quotas),
         )
+        .route("/api/v1/user/totp/status", get(panel::read_totp_status))
+        .route(
+            "/api/v1/user/totp/verification-method",
+            get(panel::read_totp_verification_method),
+        )
         .route("/api/v1/usage", get(panel::read_usage_list))
         .route(
             "/api/v1/user/api-keys/{id}/usage/daily",
