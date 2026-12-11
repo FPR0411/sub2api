@@ -1494,7 +1494,7 @@ async fn usage_list_is_paginated_and_scoped_to_authenticated_user() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{malformed_key}");
     assert_eq!(malformed_key["message"], "Invalid api_key_id");
 
-    let (status, unsupported) = get("/api/v1/usage?request_type=sync", &token).await;
+    let (status, unsupported) = get("/api/v1/usage?start_date=2026-01-01", &token).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{unsupported}");
     assert_eq!(
         unsupported["message"],
@@ -1566,4 +1566,127 @@ async fn usage_group_filter_keeps_only_the_users_rows_in_a_shared_group() {
         invalid,
         serde_json::json!({"code":400,"message":"Invalid group_id"})
     );
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn usage_request_and_billing_filters_include_legacy_rows() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let (other, _, _) = f.user("user").await;
+    let token = signed_token(owner, &email, "user", version);
+    let (owner_key, owner_account) = usage_dependencies(&mut f, owner, 0).await;
+    let (other_key, other_account) = usage_dependencies(&mut f, other, 1).await;
+    let insert = r#"
+        INSERT INTO public.usage_logs(user_id, api_key_id, account_id, model, request_type,
+            stream, openai_ws_mode, native_compaction_v2, billing_type, billing_mode, image_count, image_size)
+        SELECT $1,$2,$3,model,request_type,stream,ws,compact,billing_type,mode,image_count,
+            CASE WHEN image_count > 0 AND mode IS DISTINCT FROM 'video' THEN '1K' END
+        FROM (VALUES
+            ('legacy-sync',0,false,false,false,0,NULL,NULL),
+            ('legacy-stream',0,true,false,true,1,'',0),
+            ('legacy-ws',0,true,true,false,0,NULL,2),
+            ('explicit-sync',1,true,false,false,1,'per_request',3),
+            ('explicit-stream',2,false,true,true,1,'token',4),
+            ('explicit-ws',3,false,false,false,0,'image',0),
+            ('blocked',4,true,false,false,0,'video',2),
+            ('live',5,true,false,false,-1,'video',0)
+        ) AS fixture(model, request_type,stream,ws,compact,billing_type,mode,image_count)"#;
+    f.db.execute(insert, &[&owner, &owner_key, &owner_account])
+        .await
+        .unwrap();
+    f.db.execute(insert, &[&other, &other_key, &other_account])
+        .await
+        .unwrap();
+
+    let matches: &[(&str, &[&str])] = &[
+        (
+            "request_type=%20SyNc%20&stream=bad",
+            &["explicit-sync", "legacy-sync"],
+        ),
+        ("request_type=stream", &["explicit-stream", "legacy-stream"]),
+        ("request_type=ws_v2", &["explicit-ws", "legacy-ws"]),
+        (
+            "request_type=unknown",
+            &["legacy-stream", "legacy-sync", "legacy-ws"],
+        ),
+        ("request_type=cyber", &["blocked"]),
+        ("request_type=live", &["live"]),
+        (
+            "stream=True",
+            &[
+                "blocked",
+                "explicit-sync",
+                "legacy-stream",
+                "legacy-ws",
+                "live",
+            ],
+        ),
+        (
+            "stream=0&request_type=%20",
+            &["explicit-stream", "explicit-ws", "legacy-sync"],
+        ),
+        (
+            "native_compaction_v2=T&billing_type=%2B1&billing_mode=token",
+            &["explicit-stream", "legacy-stream"],
+        ),
+        (
+            "native_compaction_v2=False&billing_mode=image",
+            &["explicit-ws", "legacy-ws"],
+        ),
+        ("billing_mode=per_request", &["explicit-sync"]),
+        ("billing_mode=%20video%20", &["blocked", "live"]),
+        ("billing_type=-1", &["live"]),
+        ("billing_mode=token&model=legacy-sync", &["legacy-sync"]),
+    ];
+    let errors = [
+        (
+            "request_type=websocket",
+            "invalid request_type, allowed values: unknown, sync, stream, ws_v2, cyber, live",
+        ),
+        ("stream=yes", "Invalid stream value, use true or false"),
+        (
+            "native_compaction_v2=TrUe",
+            "Invalid native_compaction_v2 value, use true or false",
+        ),
+        ("billing_type=128", "Invalid billing_type"),
+        ("billing_mode=TOKEN", "Invalid billing_mode"),
+    ];
+    let mut responses = Vec::new();
+    for &(query, models) in matches {
+        responses.push((
+            query,
+            models,
+            get(&format!("/api/v1/usage?{query}"), &token).await,
+        ));
+    }
+    let mut invalid_responses = Vec::new();
+    for (query, message) in errors {
+        invalid_responses.push((
+            query,
+            message,
+            get(&format!("/api/v1/usage?{query}"), &token).await,
+        ));
+    }
+    f.cleanup().await;
+
+    for (query, expected, (status, body)) in responses {
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        assert_eq!(body["data"]["total"], expected.len(), "{query}");
+        let mut models = Vec::new();
+        for row in body["data"]["items"].as_array().unwrap() {
+            assert_eq!(row["user_id"], owner, "{query}");
+            models.push(row["model"].as_str().unwrap());
+        }
+        models.sort_unstable();
+        assert_eq!(models, expected, "{query}");
+    }
+    for (query, message, (status, body)) in invalid_responses {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        assert_eq!(
+            body,
+            serde_json::json!({"code":400,"message":message}),
+            "{query}"
+        );
+    }
 }

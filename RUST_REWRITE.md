@@ -62,11 +62,15 @@ Added Go-compatible signed integer parsing, active-key lookup, `400` for malform
 
 `group_id` filters the historical usage row’s group. Positive IDs restrict the count and page, nonpositive IDs leave the group unrestricted, and malformed values return `400`. A PostgreSQL HTTP test verifies exact totals in a shared group, intersection with API key and model, and missing and invalid IDs. The complete panel PostgreSQL suite passed 18/18.
 
-### Active cursor — P3.2d request type, stream, compaction and billing filters
+### Closed cursor — P3.2d request type, stream, compaction and billing filters
 
-Match Go’s request-type precedence over `stream`, its legacy row fallbacks, native compaction semantics, and billing type and mode parsing and matching. Assert the returned rows and counts on disposable PostgreSQL before closing this cursor.
+Added `request_type`, `stream`, `native_compaction_v2`, `billing_type`, and `billing_mode` filters to both the count and page queries. `request_type` takes precedence over `stream`; historical request types and missing billing modes use the corresponding Go fallbacks. Real PostgreSQL HTTP tests verify rows, exact totals, owner isolation, filter intersections, and invalid input; the panel suite passed 19/19.
 
-Queued: P3.2e dates/timezone and Go-compatible sort rules, P3.3 full regular-user DTO, P3.4 usage detail and ownership.
+### Active cursor — P3.2e dates/timezone and Go-compatible sort rules
+
+Port the Go list’s date bounds and timezone handling, then its supported sort fields and tie-breaking rules. Verify date boundaries and page ordering on disposable PostgreSQL before closing this cursor.
+
+Queued: P3.3 full regular-user DTO, P3.4 usage detail and ownership.
 
 ## Delivery gates
 

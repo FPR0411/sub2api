@@ -14,6 +14,11 @@ pub struct UsagePageQuery {
     pub model: Option<String>,
     pub api_key_id: Option<i64>,
     pub group_id: Option<i64>,
+    pub request_type: Option<i16>,
+    pub stream: Option<bool>,
+    pub native_compaction_v2: Option<bool>,
+    pub billing_type: Option<i16>,
+    pub billing_mode: Option<String>,
 }
 
 #[derive(Debug)]
@@ -123,11 +128,31 @@ async fn list(
     const FILTERS: &str = "FROM public.usage_logs WHERE user_id=$1 \
         AND ($2::text IS NULL OR COALESCE(NULLIF(BTRIM(requested_model),''),model)=$2) \
         AND ($3::bigint IS NULL OR api_key_id=$3) \
-        AND ($4::bigint IS NULL OR group_id=$4)";
+        AND ($4::bigint IS NULL OR group_id=$4) \
+        AND ($5::smallint IS NULL OR request_type=$5 \
+            OR ($5=1 AND request_type=0 AND stream=FALSE AND openai_ws_mode=FALSE) \
+            OR ($5=2 AND request_type=0 AND stream=TRUE AND openai_ws_mode=FALSE) \
+            OR ($5=3 AND request_type=0 AND openai_ws_mode=TRUE)) \
+        AND ($6::boolean IS NULL OR stream=$6) \
+        AND ($7::boolean IS NULL OR native_compaction_v2=$7) \
+        AND ($8::smallint IS NULL OR billing_type=$8) \
+        AND ($9::text IS NULL OR billing_mode=$9 \
+            OR ($9='image' AND (billing_mode IS NULL OR billing_mode='') AND COALESCE(image_count,0)>0) \
+            OR ($9='token' AND (billing_mode IS NULL OR billing_mode='') AND COALESCE(image_count,0)<=0))";
     let total: i64 = tx
         .query_one(
             &format!("SELECT COUNT(*) {FILTERS}"),
-            &[&user_id, &query.model, &query.api_key_id, &query.group_id],
+            &[
+                &user_id,
+                &query.model,
+                &query.api_key_id,
+                &query.group_id,
+                &query.request_type,
+                &query.stream,
+                &query.native_compaction_v2,
+                &query.billing_type,
+                &query.billing_mode,
+            ],
         )
         .await
         .map_err(database_error)?
@@ -142,9 +167,21 @@ async fn list(
                     cache_read_cost::float8,total_cost::float8,actual_cost::float8,rate_multiplier::float8,
                     billing_type,stream,duration_ms,
                     RTRIM(RTRIM(to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US'),'0'),'.') || 'Z' AS created_at
-                    {FILTERS} ORDER BY public.usage_logs.created_at DESC,public.usage_logs.id DESC LIMIT $5 OFFSET $6"#
+                    {FILTERS} ORDER BY public.usage_logs.created_at DESC,public.usage_logs.id DESC LIMIT $10 OFFSET $11"#
             ),
-            &[&user_id, &query.model, &query.api_key_id, &query.group_id, &query.limit, &query.offset],
+            &[
+                &user_id,
+                &query.model,
+                &query.api_key_id,
+                &query.group_id,
+                &query.request_type,
+                &query.stream,
+                &query.native_compaction_v2,
+                &query.billing_type,
+                &query.billing_mode,
+                &query.limit,
+                &query.offset,
+            ],
         )
         .await
         .map_err(database_error)?;

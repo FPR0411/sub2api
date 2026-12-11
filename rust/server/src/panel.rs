@@ -325,8 +325,42 @@ pub(super) async fn read_profile(State(state): State<Arc<AppState>>, request: Re
         .into_response()
 }
 
-/// List a page of the authenticated user's usage rows. Filters outside this
-/// first compatibility slice are rejected, not silently ignored.
+fn usage_bool(value: &str, message: &'static str) -> Result<Option<bool>, &'static str> {
+    match value.trim() {
+        "" => Ok(None),
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => Ok(Some(true)),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => Ok(Some(false)),
+        _ => Err(message),
+    }
+}
+
+fn usage_request_type(value: &str) -> Result<Option<i16>, &'static str> {
+    let value = value.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "" => Ok(None),
+        "unknown" => Ok(Some(0)),
+        "sync" => Ok(Some(1)),
+        "stream" => Ok(Some(2)),
+        "ws_v2" => Ok(Some(3)),
+        "cyber" => Ok(Some(4)),
+        "live" => Ok(Some(5)),
+        _ => Err("invalid request_type, allowed values: unknown, sync, stream, ws_v2, cyber, live"),
+    }
+}
+
+fn usage_billing_mode(value: &str) -> Result<Option<String>, &'static str> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if matches!(value, "token" | "per_request" | "image" | "video") {
+        Ok(Some(value.to_owned()))
+    } else {
+        Err("Invalid billing_mode")
+    }
+}
+
+/// List a page of the authenticated user's usage rows.
 pub(super) async fn read_usage_list(
     State(state): State<Arc<AppState>>,
     request: Request,
@@ -352,7 +386,17 @@ pub(super) async fn read_usage_list(
     if args.keys().any(|key| {
         !matches!(
             key.as_str(),
-            "page" | "page_size" | "limit" | "model" | "api_key_id" | "group_id"
+            "page"
+                | "page_size"
+                | "limit"
+                | "model"
+                | "api_key_id"
+                | "group_id"
+                | "request_type"
+                | "stream"
+                | "native_compaction_v2"
+                | "billing_type"
+                | "billing_mode"
         )
     }) {
         return handler_error(
@@ -398,6 +442,36 @@ pub(super) async fn read_usage_list(
             Err(_) => return handler_error(StatusCode::BAD_REQUEST, 400, "Invalid group_id"),
         },
     };
+    let request_type = match usage_request_type(arg("request_type")) {
+        Ok(value) => value,
+        Err(message) => return handler_error(StatusCode::BAD_REQUEST, 400, message),
+    };
+    let stream = if request_type.is_some() {
+        None
+    } else {
+        match usage_bool(arg("stream"), "Invalid stream value, use true or false") {
+            Ok(value) => value,
+            Err(message) => return handler_error(StatusCode::BAD_REQUEST, 400, message),
+        }
+    };
+    let native_compaction_v2 = match usage_bool(
+        arg("native_compaction_v2"),
+        "Invalid native_compaction_v2 value, use true or false",
+    ) {
+        Ok(value) => value,
+        Err(message) => return handler_error(StatusCode::BAD_REQUEST, 400, message),
+    };
+    let billing_type = match arg("billing_type").trim() {
+        "" => None,
+        value => match value.parse::<i8>() {
+            Ok(value) => Some(i16::from(value)),
+            Err(_) => return handler_error(StatusCode::BAD_REQUEST, 400, "Invalid billing_type"),
+        },
+    };
+    let billing_mode = match usage_billing_mode(arg("billing_mode")) {
+        Ok(value) => value,
+        Err(message) => return handler_error(StatusCode::BAD_REQUEST, 400, message),
+    };
     let page = positive(arg("page")).unwrap_or(1).min(i64::MAX / size);
     let query = UsagePageQuery {
         limit: size,
@@ -405,6 +479,11 @@ pub(super) async fn read_usage_list(
         model: (!arg("model").trim().is_empty()).then(|| arg("model").trim().to_owned()),
         api_key_id,
         group_id,
+        request_type,
+        stream,
+        native_compaction_v2,
+        billing_type,
+        billing_mode,
     };
     match panel.store.user_usage_page(auth.user.id, query).await {
         Ok(page_data) => {
