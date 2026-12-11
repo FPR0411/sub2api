@@ -93,6 +93,10 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
             "/api/v1/usage/dashboard/api-keys-usage",
             post(panel::read_batch_key_costs),
         )
+        .route(
+            "/api/v1/usage/errors/{id}",
+            get(panel::read_usage_error_detail),
+        )
         .route("/api/v1/usage/{id}", get(panel::read_usage_detail))
         .route(
             "/api/v1/groups/available",

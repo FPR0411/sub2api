@@ -2693,6 +2693,124 @@ async fn usage_dashboard_overview_counts_live_keys_and_scoped_platform_totals() 
 
 #[tokio::test]
 #[ignore = "requires opted-in disposable PostgreSQL"]
+async fn usage_error_detail_obeys_visibility_and_owner_scope() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let (other, _, _) = f.user("user").await;
+    let token = signed_token(owner, &email, "user", version);
+    let (key, account) = usage_dependencies(&mut f, owner, 0).await;
+    let (foreign_key, _) = usage_dependencies(&mut f, other, 1).await;
+    let setting = "allow_user_view_error_requests";
+    let before: Option<(String, SystemTime)> =
+        f.db.query_opt(
+            "SELECT value, updated_at FROM public.settings WHERE key=$1",
+            &[&setting],
+        )
+        .await
+        .unwrap()
+        .map(|row| (row.get(0), row.get(1)));
+    let set = "INSERT INTO public.settings(key,value,updated_at) VALUES($1,$2,NOW()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=EXCLUDED.updated_at";
+    f.db.execute("DELETE FROM public.settings WHERE key=$1", &[&setting])
+        .await
+        .unwrap();
+    let root = "/api/v1/usage/errors";
+    let missing_switch = get(&format!("{root}/invalid"), &token).await;
+    f.db.execute(set, &[&setting, &"TRUE"]).await.unwrap();
+    let uppercase_switch = get(&format!("{root}/invalid"), &token).await;
+    f.db.execute(set, &[&setting, &"true"]).await.unwrap();
+    f.db.execute(
+        "UPDATE public.api_keys SET deleted_at=NOW() WHERE id=$1",
+        &[&key],
+    )
+    .await
+    .unwrap();
+    let owned: i64 = f.db.query_one(
+        "INSERT INTO public.ops_error_logs(user_id,api_key_id,account_id,created_at,model,requested_model,
+            inbound_endpoint,upstream_endpoint,platform,error_phase,error_type,status_code,upstream_status_code,
+            error_message,error_body,upstream_error_detail,upstream_error_message,client_ip,request_type,stream,user_agent)
+         VALUES($1,$2,$3,'2026-01-05 12:34:56.123400+00','internal-model','requested-model',
+            '/v1/responses','private-endpoint','openai','request','rate_limit_error',429,503,
+            'User-visible error','A sanitized error','private detail','private message',
+            '192.0.2.5/24',2,true,'synthetic-client') RETURNING id", &[&owner,&key,&account],
+    ).await.unwrap().get(0);
+    let mismatched: i64 = f.db.query_one(
+        "INSERT INTO public.ops_error_logs(user_id,api_key_id,error_phase,error_type) VALUES($1,$2,'network','error') RETURNING id",
+        &[&owner,&foreign_key],
+    ).await.unwrap().get(0);
+    let wrong_owner: i64 = f.db.query_one(
+        "INSERT INTO public.ops_error_logs(user_id,api_key_id,error_phase,error_type) VALUES($1,$2,'auth','error') RETURNING id",
+        &[&other,&key],
+    ).await.unwrap().get(0);
+    let own = get(&format!("{root}/{owned}"), &token).await;
+    let mismatched_key = get(&format!("{root}/{mismatched}"), &token).await;
+    let foreign = get(&format!("{root}/{wrong_owner}"), &token).await;
+    let missing = get(&format!("{root}/{}", i64::MAX), &token).await;
+    let malformed = get(&format!("{root}/0"), &token).await;
+    let unauthenticated = get(&format!("{root}/{owned}"), "invalid").await;
+    f.db.execute(
+        "DELETE FROM public.ops_error_logs WHERE id=ANY($1)",
+        &[&vec![owned, mismatched, wrong_owner]],
+    )
+    .await
+    .unwrap();
+    if let Some((value, updated)) = before {
+        f.db.execute(
+            "UPDATE public.settings SET value=$2,updated_at=$3 WHERE key=$1",
+            &[&setting, &value, &updated],
+        )
+        .await
+        .unwrap();
+    } else {
+        f.db.execute("DELETE FROM public.settings WHERE key=$1", &[&setting])
+            .await
+            .unwrap();
+    }
+    f.cleanup().await;
+
+    let disabled = (
+        StatusCode::FORBIDDEN,
+        serde_json::json!({"code":403,"message":"Error requests view is disabled"}),
+    );
+    assert_eq!(missing_switch, disabled);
+    assert_eq!(uppercase_switch, disabled);
+    assert_eq!(own.0, StatusCode::OK, "{}", own.1);
+    assert_eq!(
+        own.1,
+        serde_json::json!({"code":0,"message":"success","data":{
+            "id":owned,"created_at":"2026-01-05T12:34:56.1234Z","model":"requested-model",
+            "inbound_endpoint":"/v1/responses","status_code":503,"category":"rate_limit","platform":"openai",
+            "message":"User-visible error","key_name":"usage-key-0","key_deleted":true,
+            "client_ip":"192.0.2.5","request_type":2,"stream":true,"user_agent":"synthetic-client",
+            "error_body":"A sanitized error","upstream_status_code":503
+        }})
+    );
+    assert_eq!(mismatched_key.0, StatusCode::OK);
+    assert_eq!(mismatched_key.1["data"]["key_name"], "");
+    assert!(
+        mismatched_key.1["data"]
+            .get("upstream_status_code")
+            .is_none()
+    );
+    assert_eq!(foreign, missing);
+    assert_eq!(
+        missing,
+        (
+            StatusCode::NOT_FOUND,
+            serde_json::json!({"code":404,"message":"ops error log not found","reason":"OPS_ERROR_NOT_FOUND"})
+        )
+    );
+    assert_eq!(
+        malformed,
+        (
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"code":400,"message":"Invalid id"})
+        )
+    );
+    assert_eq!(unauthenticated.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
 async fn usage_request_and_billing_filters_include_legacy_rows() {
     let mut f = Fixture::new().await;
     let (owner, email, version) = f.user("user").await;

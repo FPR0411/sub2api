@@ -850,6 +850,68 @@ pub(super) async fn read_batch_key_costs(
     }
 }
 
+async fn authorize_user_error_view<'a>(
+    state: &'a AppState,
+    headers: &HeaderMap,
+    peer: &str,
+    agent: &str,
+) -> Result<(&'a Panel, i64), Response> {
+    let auth = authenticate(state, headers, peer, agent).await?;
+    let panel = state.panel.as_ref().ok_or_else(|| {
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "Panel backend is not configured",
+        )
+    })?;
+    let allowed = match panel.store.settings(Default::default()) {
+        Ok(repo) => repo
+            .get_value("allow_user_view_error_requests")
+            .await
+            .is_ok_and(|setting| setting.expose() == "true"),
+        Err(_) => false,
+    };
+    if !allowed {
+        return Err(handler_error(
+            StatusCode::FORBIDDEN,
+            403,
+            "Error requests view is disabled",
+        ));
+    }
+    Ok((panel, auth.user.id))
+}
+
+pub(super) async fn read_usage_error_detail(
+    State(state): State<Arc<AppState>>,
+    Path(path): Path<String>,
+    request: Request,
+) -> Response {
+    use sub2api_store::usage_list::UsageListError;
+
+    let headers = request.headers();
+    let (panel, user_id) =
+        match authorize_user_error_view(&state, headers, &peer_ip(&request), &user_agent(headers))
+            .await
+        {
+            Ok(authorized) => authorized,
+            Err(response) => return response,
+        };
+    let Some(id) = path.trim().parse::<i64>().ok().filter(|id| *id > 0) else {
+        return handler_error(StatusCode::BAD_REQUEST, 400, "Invalid id");
+    };
+    match panel.store.user_error_detail(user_id, id).await {
+        Ok(data) => Json(serde_json::json!({"code":0,"message":"success","data":data})).into_response(),
+        Err(UsageListError::MissingRecord) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"code":404,"message":"ops error log not found","reason":"OPS_ERROR_NOT_FOUND"})),
+        ).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"code":500,"message":"Failed to load ops error log","reason":"OPS_ERROR_LOAD_FAILED"})),
+        ).into_response(),
+    }
+}
+
 /// Read a single usage log after checking that it belongs to the signed-in user.
 pub(super) async fn read_usage_detail(
     State(state): State<Arc<AppState>>,

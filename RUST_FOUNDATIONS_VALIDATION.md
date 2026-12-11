@@ -205,3 +205,7 @@ With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_post
 ## Dashboard overview — P3.6e
 
 With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked usage_dashboard_overview_counts -- --ignored --test-threads=1` failed with HTTP 404 and passed after implementation. The test verifies live and active key counts, cumulative and current-day tokens and costs, duration averaging, five-minute RPM/TPM, owner isolation, group precedence and composite account fallback, zero-cost exclusion from platform totals, and omission of the empty platform breakdown. The serial panel suite passed **30/30**.
+
+## User error detail — P3.7a
+
+With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked usage_error_detail_obeys_visibility -- --ignored --test-threads=1` failed with HTTP 404 instead of the expected 403 before implementation and passed after implementation. It verifies the exact visibility switch, identical responses for missing and foreign records, the user-field whitelist, and suppression of metadata from an inconsistent foreign key reference. The serial panel suite passed **31/31**.
