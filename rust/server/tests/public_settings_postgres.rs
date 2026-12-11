@@ -123,6 +123,10 @@ async fn public_settings_are_read_from_the_real_table_with_original_defaults() {
     f.set("email_verify_enabled", "false").await;
     f.set("channel_monitor_enabled", "disabled").await;
     f.set("channel_monitor_hide_user_ranking", "enabled").await;
+    f.set("linuxdo_connect_enabled", "true").await;
+    f.set("dingtalk_connect_enabled", "true").await;
+    f.set("oidc_connect_enabled", "true").await;
+    f.set("oidc_connect_provider_name", "  Example SSO  ").await;
     f.set("turnstile_site_key", "public-site-key-synthetic")
         .await;
     f.set("custom_menu_items", r#"[{"id":"public","label":"Visible","visibility":"user","url":"/public","extra_secret":"must-not-leak"},{"id":"private-admin-menu","label":"Hidden","visibility":"admin","url":"/admin/private"}]"#).await;
@@ -172,6 +176,10 @@ async fn public_settings_are_read_from_the_real_table_with_original_defaults() {
     assert_eq!(data["password_reset_enabled"], false);
     assert_eq!(data["channel_monitor_enabled"], false);
     assert_eq!(data["channel_monitor_hide_user_ranking"], true);
+    assert_eq!(data["linuxdo_oauth_enabled"], true);
+    assert_eq!(data["dingtalk_oauth_enabled"], true);
+    assert_eq!(data["oidc_oauth_enabled"], true);
+    assert_eq!(data["oidc_oauth_provider_name"], "Example SSO");
     assert_eq!(data["turnstile_site_key"], "public-site-key-synthetic");
     // The public DTO omits admin-only items and unknown stored properties.
     assert_eq!(data["custom_menu_items"].as_array().unwrap().len(), 1);

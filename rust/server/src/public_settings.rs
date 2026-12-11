@@ -53,14 +53,14 @@ const KEYS: &[&str] = &[
     "table_page_size_options",
     "custom_menu_items",
     "custom_endpoints",
-    "dingtalk_oauth_enabled",
-    "linuxdo_oauth_enabled",
+    "dingtalk_connect_enabled",
+    "linuxdo_connect_enabled",
     "wechat_oauth_enabled",
     "wechat_oauth_open_enabled",
     "wechat_oauth_mp_enabled",
     "wechat_oauth_mobile_enabled",
-    "oidc_oauth_enabled",
-    "oidc_oauth_provider_name",
+    "oidc_connect_enabled",
+    "oidc_connect_provider_name",
     "github_oauth_enabled",
     "google_oauth_enabled",
     "backend_mode_enabled",
@@ -333,14 +333,34 @@ fn project(panel: &Panel, values: &sub2api_store::settings::SettingsValues) -> s
         "custom_endpoints".into(),
         public_endpoints(values.get("custom_endpoints").unwrap_or_default()),
     );
-    bool_field!("dingtalk_oauth_enabled");
-    bool_field!("linuxdo_oauth_enabled");
+    bool_field!(
+        "dingtalk_oauth_enabled",
+        is_true(values.get("dingtalk_connect_enabled"))
+    );
+    bool_field!(
+        "linuxdo_oauth_enabled",
+        is_true(values.get("linuxdo_connect_enabled"))
+    );
     bool_field!("wechat_oauth_enabled");
     bool_field!("wechat_oauth_open_enabled");
     bool_field!("wechat_oauth_mp_enabled");
     bool_field!("wechat_oauth_mobile_enabled");
-    bool_field!("oidc_oauth_enabled");
-    text_field!("oidc_oauth_provider_name");
+    bool_field!(
+        "oidc_oauth_enabled",
+        is_true(values.get("oidc_connect_enabled"))
+    );
+    let provider = values
+        .get("oidc_connect_provider_name")
+        .unwrap_or_default()
+        .trim();
+    text_field!(
+        "oidc_oauth_provider_name",
+        if provider.is_empty() {
+            "OIDC".to_owned()
+        } else {
+            provider.to_owned()
+        }
+    );
     bool_field!("github_oauth_enabled");
     bool_field!("google_oauth_enabled");
     bool_field!("backend_mode_enabled");
