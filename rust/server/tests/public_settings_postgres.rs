@@ -127,6 +127,7 @@ async fn public_settings_are_read_from_the_real_table_with_original_defaults() {
         .await;
     f.set("custom_menu_items", r#"[{"id":"public","label":"Visible","visibility":"user","url":"/public","extra_secret":"must-not-leak"},{"id":"private-admin-menu","label":"Hidden","visibility":"admin","url":"/admin/private"}]"#).await;
     f.set("custom_endpoints", r#"[{"name":"Example","endpoint":"https://example.invalid","description":"Example","extra_secret":"endpoint-secret"}]"#).await;
+    f.set("login_agreement_documents", r#"[{"id":" TERMS ","title":"  Terms  ","content_md":"  Hello  ","extra_secret":"agreement-secret"},{"id":"terms","title":"Second","content_md":""}]"#).await;
     let (status, body) = get_public().await;
     // Clean up before assertions so a regression does not leave test fixtures behind.
     f.cleanup().await;
@@ -177,6 +178,15 @@ async fn public_settings_are_read_from_the_real_table_with_original_defaults() {
     assert_eq!(data["custom_menu_items"][0]["id"], "public");
     assert!(data["custom_menu_items"][0].get("extra_secret").is_none());
     assert!(data["custom_endpoints"][0].get("extra_secret").is_none());
+    assert_eq!(
+        data["login_agreement_documents"][0],
+        serde_json::json!({"id":"terms","title":"Terms","content_md":"Hello"})
+    );
+    assert_eq!(data["login_agreement_documents"][1]["id"], "terms-2");
+    // Golden from Go encoding/json and SHA-256, independent of the Rust implementation.
+    assert_eq!(data["login_agreement_updated_at"], "2026-03-31");
+    assert_eq!(data["login_agreement_mode"], "modal");
+    assert_eq!(data["login_agreement_revision"], "d63c86cf310cea0f");
     // Secrets that must never appear in the public shell.
     let text = body.to_string();
     for forbidden in [

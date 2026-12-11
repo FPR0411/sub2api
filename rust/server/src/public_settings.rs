@@ -2,6 +2,8 @@
 //! Public settings projection for the login/home shell. Reads the real `settings`
 //! table and never invents defaults for a value the original does not default.
 //! Captcha/notify secrets are never included; only the original public site keys.
+mod login_agreement;
+
 use crate::{AppState, panel::Panel};
 use axum::{
     Json,
@@ -26,7 +28,6 @@ const KEYS: &[&str] = &[
     "login_agreement_enabled",
     "login_agreement_mode",
     "login_agreement_updated_at",
-    "login_agreement_revision",
     "login_agreement_documents",
     "turnstile_enabled",
     "turnstile_site_key",
@@ -217,6 +218,18 @@ fn project(panel: &Panel, values: &sub2api_store::settings::SettingsValues) -> s
     };
     let threshold = number(values, "balance_low_notify_threshold");
     let (page_size, page_size_options) = table_preferences(values);
+    let documents =
+        login_agreement::parse(values.get("login_agreement_documents").unwrap_or_default());
+    let updated_at = values
+        .get("login_agreement_updated_at")
+        .unwrap_or_default()
+        .trim();
+    let updated_at = if updated_at.is_empty() {
+        "2026-03-31"
+    } else {
+        updated_at
+    };
+    let revision = login_agreement::revision(updated_at, &documents);
     let mut out = serde_json::Map::new();
     macro_rules! bool_field {
         ($key:literal) => {
@@ -257,13 +270,26 @@ fn project(panel: &Panel, values: &sub2api_store::settings::SettingsValues) -> s
     bool_field!("invitation_code_enabled");
     bool_field!("totp_enabled");
     bool_field!("passkey_enabled");
-    bool_field!("login_agreement_enabled");
-    text_field!("login_agreement_mode");
-    text_field!("login_agreement_updated_at");
-    text_field!("login_agreement_revision");
+    bool_field!(
+        "login_agreement_enabled",
+        is_true(values.get("login_agreement_enabled")) && !documents.is_empty()
+    );
+    let mode = if values
+        .get("login_agreement_mode")
+        .unwrap_or_default()
+        .trim()
+        .eq_ignore_ascii_case("checkbox")
+    {
+        "checkbox"
+    } else {
+        "modal"
+    };
+    text_field!("login_agreement_mode", mode.to_owned());
+    text_field!("login_agreement_updated_at", updated_at.to_owned());
+    text_field!("login_agreement_revision", revision);
     out.insert(
         "login_agreement_documents".into(),
-        json_array(values, "login_agreement_documents"),
+        serde_json::to_value(documents).expect("agreement documents are serializable"),
     );
     bool_field!("turnstile_enabled");
     text_field!("turnstile_site_key");
