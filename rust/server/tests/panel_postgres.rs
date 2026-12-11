@@ -790,3 +790,182 @@ async fn key_delete_rolls_back_when_audit_is_unavailable() {
     assert_eq!(audit_count, 0);
     assert_eq!(enqueued, 0);
 }
+
+async fn post_key(token: &str, payload: serde_json::Value) -> (StatusCode, serde_json::Value) {
+    let response = application(panel_config())
+        .unwrap()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/keys")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn key_create_generates_an_owned_key_and_rejects_unsupported_controls() {
+    let mut f = Fixture::new().await;
+    let (id, email, version) = f.user("user").await;
+    let token = signed_token(id, &email, "user", version);
+    let group: i64 =
+        f.db.query_one(
+            "INSERT INTO public.groups(name,is_exclusive) VALUES($1,true) RETURNING id",
+            &[&f.prefix],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let (denied, denied_body) = post_key(
+        &token,
+        serde_json::json!({"name":"no access","group_id":group}),
+    )
+    .await;
+    let (unsupported, _) = post_key(
+        &token,
+        serde_json::json!({"name":"unsupported","ip_whitelist":["192.0.2.0/24"]}),
+    )
+    .await;
+    let (custom, _) = post_key(
+        &token,
+        serde_json::json!({"name":"custom","custom_key":"synthetic-not-a-real-key"}),
+    )
+    .await;
+    let (invalid, _) = post_key(
+        &token,
+        serde_json::json!({"name":"negative quota","quota":-1}),
+    )
+    .await;
+    f.db.execute(
+        "INSERT INTO public.user_allowed_groups(user_id,group_id) VALUES($1,$2)",
+        &[&id, &group],
+    )
+    .await
+    .unwrap();
+    let (status, body) = post_key(
+        &token,
+        serde_json::json!({"name":"<Test>&","group_id":group,"quota":12.5,"expires_in_days":2}),
+    )
+    .await;
+    let live = f.db.query("SELECT id,key,name,quota::float8,group_id,(expires_at > created_at) FROM public.api_keys WHERE user_id=$1", &[&id]).await.unwrap();
+    let audits = f.db.query("SELECT action,extra->'params'->>'id',request_body,credential_masked FROM public.audit_logs WHERE actor_user_id=$1", &[&id]).await.unwrap();
+    let hashes: Vec<String> = f.db.query("SELECT encode(sha256(convert_to(key,'UTF8')),'hex') FROM public.api_keys WHERE user_id=$1", &[&id]).await.unwrap().iter().map(|row| row.get(0)).collect();
+    f.db.execute("DELETE FROM public.api_keys WHERE user_id=$1", &[&id])
+        .await
+        .unwrap();
+    f.db.execute(
+        "DELETE FROM public.auth_cache_invalidation_outbox WHERE cache_key::text=ANY($1)",
+        &[&hashes],
+    )
+    .await
+    .unwrap();
+    f.db.execute(
+        "DELETE FROM public.audit_logs WHERE actor_user_id=$1",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    f.cleanup().await;
+    f.db.execute("DELETE FROM public.groups WHERE id=$1", &[&group])
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(denied, StatusCode::FORBIDDEN);
+    assert_eq!(denied_body["reason"], "GROUP_NOT_ALLOWED");
+    assert_eq!(unsupported, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(custom, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(invalid, StatusCode::BAD_REQUEST);
+    assert_eq!(live.len(), 1);
+    assert_eq!(audits.len(), 1);
+    let (key_id, raw): (i64, String) = (live[0].get(0), live[0].get(1));
+    let secret = raw.strip_prefix("sk-").unwrap();
+    assert!(
+        secret.len() == 64
+            && secret
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    );
+    assert!(body["data"]["key"].as_str() == Some(&raw));
+    assert_eq!(body["data"]["user_id"], id);
+    assert_eq!(body["data"]["group_id"], group);
+    assert_eq!(body["data"]["name"], "&lt;Test&gt;&amp;");
+    assert_eq!(body["data"]["quota"], 12.5);
+    assert!(
+        body["data"]["expires_at"]
+            .as_str()
+            .is_some_and(|v| v.ends_with('Z'))
+    );
+    assert!(live[0].get::<_, bool>(5));
+    assert_eq!(audits[0].get::<_, String>(0), "keys.create");
+    assert_eq!(audits[0].get::<_, String>(1), key_id.to_string());
+    assert!(audits[0].get::<_, String>(2).is_empty());
+    assert!(audits[0].get::<_, String>(3).is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn generated_key_limits_include_deleted_rows_and_serialize_writers() {
+    let mut f = Fixture::new().await;
+    let (hourly, hourly_email, hourly_version) = f.user("user").await;
+    let (active, active_email, active_version) = f.user("user").await;
+    f.db.execute("INSERT INTO public.api_keys(user_id,key,name,deleted_at) SELECT $1,$2::text || '-recent-' || i,'recent',NOW() FROM generate_series(1,59) AS i", &[&hourly,&f.prefix]).await.unwrap();
+    f.db.execute("INSERT INTO public.api_keys(user_id,key,name,status,created_at) SELECT $1,$2::text || '-old-' || i,'old','disabled',NOW()-INTERVAL '1 day' FROM generate_series(1,200) AS i", &[&active,&f.prefix]).await.unwrap();
+    let hourly_token = signed_token(hourly, &hourly_email, "user", hourly_version);
+    let active_token = signed_token(active, &active_email, "user", active_version);
+    let (a, b) = tokio::join!(
+        post_key(&hourly_token, serde_json::json!({"name":"concurrent A"})),
+        post_key(&hourly_token, serde_json::json!({"name":"concurrent B"})),
+    );
+    let c = post_key(&active_token, serde_json::json!({"name":"over count"})).await;
+    let live: i64 =
+        f.db.query_one(
+            "SELECT count(*) FROM public.api_keys WHERE user_id=$1 AND deleted_at IS NULL",
+            &[&hourly],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let hashes: Vec<String> = f.db.query("SELECT encode(sha256(convert_to(key,'UTF8')),'hex') FROM public.api_keys WHERE user_id IN ($1,$2)", &[&hourly,&active]).await.unwrap().iter().map(|row|row.get(0)).collect();
+    f.db.execute(
+        "DELETE FROM public.api_keys WHERE user_id IN ($1,$2)",
+        &[&hourly, &active],
+    )
+    .await
+    .unwrap();
+    f.db.execute(
+        "DELETE FROM public.auth_cache_invalidation_outbox WHERE cache_key::text=ANY($1)",
+        &[&hashes],
+    )
+    .await
+    .unwrap();
+    f.db.execute(
+        "DELETE FROM public.audit_logs WHERE actor_user_id IN ($1,$2)",
+        &[&hourly, &active],
+    )
+    .await
+    .unwrap();
+    f.cleanup().await;
+    let mut statuses = [a.0, b.0];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::TOO_MANY_REQUESTS]);
+    let limited = if a.0 == StatusCode::TOO_MANY_REQUESTS {
+        a.1
+    } else {
+        b.1
+    };
+    assert_eq!(limited["reason"], "API_KEY_CREATE_RATE_LIMITED");
+    assert_eq!(live, 1);
+    assert_eq!(c.0, StatusCode::FORBIDDEN);
+    assert_eq!(c.1["reason"], "API_KEY_COUNT_EXCEEDED");
+}

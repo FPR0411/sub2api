@@ -75,7 +75,10 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
             get(panel::read_available_groups),
         )
         .route("/api/v1/groups/rates", get(panel::read_group_rates))
-        .route("/api/v1/keys", get(panel::read_key_list))
+        .route(
+            "/api/v1/keys",
+            get(panel::read_key_list).post(panel::create_key),
+        )
         .route(
             "/api/v1/keys/{id}",
             get(panel::read_key_detail).delete(panel::delete_key),

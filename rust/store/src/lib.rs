@@ -4,6 +4,7 @@ mod account_quota;
 pub mod available_groups;
 pub mod group_rates;
 pub mod identity;
+pub mod key_create;
 pub mod key_delete;
 pub mod key_detail;
 pub mod key_list;

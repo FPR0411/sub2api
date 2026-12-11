@@ -403,6 +403,168 @@ pub(super) async fn read_available_groups(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct CreateKeyInput {
+    name: String,
+    group_id: Option<i64>,
+    custom_key: Option<String>,
+    ip_whitelist: Option<Vec<String>>,
+    ip_blacklist: Option<Vec<String>>,
+    quota: Option<f64>,
+    expires_in_days: Option<i32>,
+    rate_limit_5h: Option<f64>,
+    rate_limit_1d: Option<f64>,
+    rate_limit_7d: Option<f64>,
+}
+
+fn escaped_key_name(name: &str) -> String {
+    let mut escaped = String::with_capacity(name.len());
+    for ch in name.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '\'' => escaped.push_str("&#39;"),
+            '"' => escaped.push_str("&#34;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+pub(super) async fn create_key(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    use std::{fmt::Write as _, time::Duration};
+    use sub2api_store::key_create::{GeneratedKey, KeyCreateError};
+    let headers = request.headers().clone();
+    let peer = peer_ip(&request);
+    let agent = user_agent(&headers);
+    let auth = match authenticate(&state, &headers, &peer, &agent).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let Some(panel) = state.panel.as_ref() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "Panel backend is not configured",
+        );
+    };
+    let bytes = match tokio::time::timeout(
+        Duration::from_secs(2),
+        axum::body::to_bytes(request.into_body(), 16384),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => {
+            return handler_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                413,
+                "Request body exceeds limit",
+            );
+        }
+        Err(_) => return handler_error(StatusCode::REQUEST_TIMEOUT, 408, "Request body timed out"),
+    };
+    let Ok(input) = serde_json::from_slice::<CreateKeyInput>(&bytes) else {
+        return handler_error(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Invalid request: malformed key payload",
+        );
+    };
+    let quota = input.quota.unwrap_or_default();
+    let rates = [
+        input.rate_limit_5h,
+        input.rate_limit_1d,
+        input.rate_limit_7d,
+    ];
+    if !quota.is_finite()
+        || quota < 0.0
+        || rates
+            .into_iter()
+            .flatten()
+            .any(|v| !v.is_finite() || v < 0.0)
+        || input
+            .expires_in_days
+            .is_some_and(|days| !(1..=36500).contains(&days))
+        || input.name.is_empty()
+        || input.name.len() > 400
+        || input.name.contains('\0')
+    {
+        return handler_error(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Invalid request: key name, quota, limits or expiration",
+        );
+    }
+    if input.custom_key.as_ref().is_some_and(|key| !key.is_empty())
+        || input
+            .ip_whitelist
+            .as_ref()
+            .is_some_and(|rules| !rules.is_empty())
+        || input
+            .ip_blacklist
+            .as_ref()
+            .is_some_and(|rules| !rules.is_empty())
+        || rates.into_iter().flatten().any(|value| value > 0.0)
+    {
+        return handler_error(
+            StatusCode::NOT_IMPLEMENTED,
+            501,
+            "Custom keys, IP rules and spending-rate windows are not supported in this build",
+        );
+    }
+    let mut random = [0u8; 32];
+    if getrandom::fill(&mut random).is_err() {
+        return handler_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            500,
+            "Failed to generate API key",
+        );
+    }
+    let mut credential = String::with_capacity(67);
+    credential.push_str("sk-");
+    for byte in random {
+        write!(&mut credential, "{byte:02x}").expect("writing to String is infallible");
+    }
+    let name = escaped_key_name(&input.name);
+    let key = GeneratedKey {
+        credential: &credential,
+        escaped_name: &name,
+        group_id: input.group_id,
+        quota,
+        expires_in_days: input.expires_in_days,
+    };
+    let detail = match panel.store.create_generated_key(auth.user.id, key).await {
+        Ok(detail) => detail,
+        Err(KeyCreateError::Invalid) => return handler_error(StatusCode::BAD_REQUEST, 400, "Invalid request: key name, quota, limits or expiration"),
+        Err(KeyCreateError::MissingUser) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({"code":404,"message":"user not found","reason":"USER_NOT_FOUND"}))).into_response(),
+        Err(KeyCreateError::MissingGroup) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({"code":404,"message":"group not found","reason":"GROUP_NOT_FOUND"}))).into_response(),
+        Err(KeyCreateError::GroupDenied) => return (StatusCode::FORBIDDEN, Json(serde_json::json!({"code":403,"message":"user is not allowed to bind this group","reason":"GROUP_NOT_ALLOWED"}))).into_response(),
+        Err(KeyCreateError::UnsupportedGroup) => return handler_error(StatusCode::NOT_IMPLEMENTED, 501, "Subscription binding is not supported in this build"),
+        Err(KeyCreateError::HourlyLimit) => return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({"code":429,"message":"too many api keys created recently, please try again later","reason":"API_KEY_CREATE_RATE_LIMITED"}))).into_response(),
+        Err(KeyCreateError::ActiveLimit) => return (StatusCode::FORBIDDEN, Json(serde_json::json!({"code":403,"message":"api key count limit reached, please delete unused keys first","reason":"API_KEY_COUNT_EXCEEDED"}))).into_response(),
+        Err(KeyCreateError::OutcomeUnknown) => return handler_error(StatusCode::INTERNAL_SERVER_ERROR, 500, "Creation outcome could not be confirmed; reload key list"),
+        Err(KeyCreateError::Store(_)) => return handler_error(StatusCode::INTERNAL_SERVER_ERROR, 500, "internal error"),
+    };
+    let data = match project_key_detail(detail, None, "") {
+        Ok(data) => data,
+        Err(()) => {
+            return handler_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                500,
+                "Key was created but could not be displayed; reload key list",
+            );
+        }
+    };
+    (
+        StatusCode::OK,
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({"code":0,"message":"success","data":data})),
+    )
+        .into_response()
+}
+
 pub(super) async fn read_key_list(
     State(state): State<Arc<AppState>>,
     request: Request,
