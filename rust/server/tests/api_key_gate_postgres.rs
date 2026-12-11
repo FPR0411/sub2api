@@ -234,6 +234,71 @@ async fn database_api_keys_control_the_relay_route_policy() {
 
 #[tokio::test]
 #[ignore = "requires opted-in disposable PostgreSQL"]
+async fn exhausted_rate_windows_block_but_expired_windows_do_not() {
+    let mut f = Fixture::new().await;
+    let user = f.user("active", "10.00000000").await;
+    let cases = [
+        (
+            "5h",
+            "rate_limit_5h",
+            "usage_5h",
+            "window_5h_start",
+            "api key 5小时限额已用完",
+        ),
+        (
+            "1d",
+            "rate_limit_1d",
+            "usage_1d",
+            "window_1d_start",
+            "api key 日限额已用完",
+        ),
+        (
+            "7d",
+            "rate_limit_7d",
+            "usage_7d",
+            "window_7d_start",
+            "api key 7天限额已用完",
+        ),
+    ];
+    for (suffix, limit_column, usage_column, window_column, message) in cases {
+        let credential = format!("sk-{}-rate-{suffix}", f.prefix);
+        let id = f.key(user, &credential, "active", None, "0").await;
+        let sql = format!(
+            "UPDATE public.api_keys SET {limit_column}=1,{usage_column}=1,{window_column}=NOW() WHERE id=$1"
+        );
+        f.db.execute(&sql, &[&id]).await.unwrap();
+        let (status, body) = call(Some(&credential), None).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{suffix}");
+        assert_eq!(body["error"]["type"], "rate_limit_exceeded", "{suffix}");
+        assert_eq!(body["error"]["message"], message, "{suffix}");
+    }
+
+    let stale = format!("sk-{}-rate-stale", f.prefix);
+    let id = f.key(user, &stale, "active", None, "0").await;
+    f.db.execute(
+        "UPDATE public.api_keys SET rate_limit_5h=1,usage_5h=10,window_5h_start=NOW()-INTERVAL '6 hours' WHERE id=$1",
+        &[&id],
+    ).await.unwrap();
+    let (status, body) = call(Some(&stale), None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"]["code"], "no_upstream");
+
+    let uninitialized = format!("sk-{}-rate-uninitialized", f.prefix);
+    let id = f.key(user, &uninitialized, "active", None, "0").await;
+    f.db.execute(
+        "UPDATE public.api_keys SET rate_limit_5h=1,usage_5h=10,window_5h_start=NULL WHERE id=$1",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    let (status, body) = call(Some(&uninitialized), None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"]["code"], "no_upstream");
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
 async fn stored_ip_restrictions_act_on_the_connection_peer() {
     let mut f = Fixture::new().await;
     let owner = f.user("active", "10").await;

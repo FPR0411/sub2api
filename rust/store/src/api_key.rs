@@ -39,6 +39,9 @@ pub struct ApiKeyAuth {
     pub usage_5h: String,
     pub usage_1d: String,
     pub usage_7d: String,
+    pub window_5h_start: Option<SystemTime>,
+    pub window_1d_start: Option<SystemTime>,
+    pub window_7d_start: Option<SystemTime>,
     pub ip_whitelist_json: Option<String>,
     pub ip_blacklist_json: Option<String>,
     pub user_status: String,
@@ -107,7 +110,7 @@ impl LocalStore {
         match result {
             Ok(Ok(found)) => {
                 lease.clean = true;
-                Ok(found)
+                found.ok_or(ApiKeyError::Missing)
             }
             Ok(Err(error)) => Err(error),
             Err(_) => Err(ApiKeyError::Timeout),
@@ -123,7 +126,7 @@ async fn api_key_transaction(
     client: &mut deadpool_postgres::Object,
     credential: &str,
     statement_timeout: Duration,
-) -> Result<ApiKeyAuth, ApiKeyError> {
+) -> Result<Option<ApiKeyAuth>, ApiKeyError> {
     let tx = client
         .build_transaction()
         .isolation_level(IsolationLevel::RepeatableRead)
@@ -148,7 +151,11 @@ async fn api_key_transaction(
         .await
         .map_err(read_error)?;
     let key_id: i64 = match matches.as_slice() {
-        [] => return Err(ApiKeyError::Missing),
+        [] => {
+            // A normal miss has no work to retain; finish the read before reusing its connection.
+            tx.rollback().await.map_err(read_error)?;
+            return Ok(None);
+        }
         [row] => row.try_get(0).map_err(read_error)?,
         _ => return Err(ApiKeyError::DataLimit),
     };
@@ -194,6 +201,7 @@ async fn api_key_transaction(
             "SELECT k.id,k.user_id,k.group_id,k.status,k.expires_at,k.quota::text,
               k.quota_used::text,k.rate_limit_5h::text,k.rate_limit_1d::text,
               k.rate_limit_7d::text,k.usage_5h::text,k.usage_1d::text,k.usage_7d::text,
+              k.window_5h_start,k.window_1d_start,k.window_7d_start,
               k.ip_whitelist::text AS ip_whitelist_json,
               k.ip_blacklist::text AS ip_blacklist_json,
               u.status AS user_status,u.role AS user_role,u.balance::text AS user_balance,
@@ -211,7 +219,7 @@ async fn api_key_transaction(
         .map_err(read_error)?;
     let found = decode(&row)?;
     tx.commit().await.map_err(read_error)?;
-    Ok(found)
+    Ok(Some(found))
 }
 
 fn decode(row: &Row) -> Result<ApiKeyAuth, ApiKeyError> {
@@ -242,6 +250,9 @@ fn decode(row: &Row) -> Result<ApiKeyAuth, ApiKeyError> {
         usage_5h: row.try_get("usage_5h").map_err(read_error)?,
         usage_1d: row.try_get("usage_1d").map_err(read_error)?,
         usage_7d: row.try_get("usage_7d").map_err(read_error)?,
+        window_5h_start: row.try_get("window_5h_start").map_err(read_error)?,
+        window_1d_start: row.try_get("window_1d_start").map_err(read_error)?,
+        window_7d_start: row.try_get("window_7d_start").map_err(read_error)?,
         ip_whitelist_json: row.try_get("ip_whitelist_json").map_err(read_error)?,
         ip_blacklist_json: row.try_get("ip_blacklist_json").map_err(read_error)?,
         user_status: row.try_get("user_status").map_err(read_error)?,

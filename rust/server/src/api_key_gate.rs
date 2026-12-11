@@ -10,7 +10,7 @@ use axum::{
 };
 use std::{
     net::IpAddr,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use sub2api_store::{
     StoreError,
@@ -143,7 +143,7 @@ fn reject_query_key(query: Option<&str>) -> Result<(), Response> {
     Ok(())
 }
 
-/// Status, expiry and quota decisions, in the original order.
+/// Status, expiry, quota and effective rate-window decisions, in the original order.
 fn policy(found: &ApiKeyAuth, now: SystemTime, peer: Option<IpAddr>) -> Result<(), Response> {
     if !matches!(
         found.status.as_str(),
@@ -196,7 +196,58 @@ fn policy(found: &ApiKeyAuth, now: SystemTime, peer: Option<IpAddr>) -> Result<(
         )
             .into_response());
     }
+    for (limit, usage, start, window, message) in [
+        (
+            found.rate_limit_5h.as_deref(),
+            found.usage_5h.as_str(),
+            found.window_5h_start,
+            Duration::from_secs(5 * 60 * 60),
+            "api key 5小时限额已用完",
+        ),
+        (
+            found.rate_limit_1d.as_deref(),
+            found.usage_1d.as_str(),
+            found.window_1d_start,
+            Duration::from_secs(24 * 60 * 60),
+            "api key 日限额已用完",
+        ),
+        (
+            found.rate_limit_7d.as_deref(),
+            found.usage_7d.as_str(),
+            found.window_7d_start,
+            Duration::from_secs(7 * 24 * 60 * 60),
+            "api key 7天限额已用完",
+        ),
+    ] {
+        if window_limit_reached(limit, usage, start, window, now) {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({"error":{"type":"rate_limit_exceeded","message":message}})),
+            )
+                .into_response());
+        }
+    }
     Ok(())
+}
+
+fn window_limit_reached(
+    limit: Option<&str>,
+    usage: &str,
+    start: Option<SystemTime>,
+    window: Duration,
+    now: SystemTime,
+) -> bool {
+    let expired = match start {
+        None => true,
+        Some(start) => start.checked_add(window).is_some_and(|end| end <= now),
+    };
+    if expired {
+        return false;
+    }
+    let Some(limit) = limit.and_then(|value| value.parse::<f64>().ok()) else {
+        return false;
+    };
+    limit > 0.0 && usage.parse::<f64>().is_ok_and(|used| used >= limit)
 }
 
 fn quota_exhausted(found: &ApiKeyAuth) -> bool {

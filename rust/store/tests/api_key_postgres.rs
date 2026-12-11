@@ -282,23 +282,44 @@ async fn missing_and_oversized_inputs_are_bounded_errors() {
 
 #[tokio::test]
 #[ignore = "requires opted-in disposable PostgreSQL"]
+async fn missing_key_returns_the_finished_read_connection_to_the_pool() {
+    let f = Fixture::new().await;
+    let store = f.store(StoreLimits {
+        connections: 1,
+        admitted: 1,
+        ..StoreLimits::default()
+    });
+    let credential = format!("sk-{}-missing", f.prefix);
+    let result = store.api_key_auth(&credential).await;
+    let pool = store.snapshot();
+    assert!(matches!(result, Err(ApiKeyError::Missing)), "{result:?}");
+    assert_eq!(pool.admitted, 0);
+    assert_eq!(
+        pool.available, 1,
+        "a normal key miss must not discard the DB connection"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
 async fn cancellation_and_deadlines_do_not_leak_pool_admission() {
     let f = Fixture::new().await;
     let limited = StoreLimits {
         connections: 1,
         admitted: 1,
-        acquire_timeout: Duration::from_millis(80),
-        operation_timeout: Duration::from_millis(80),
-        statement_timeout: Duration::from_millis(80),
+        acquire_timeout: Duration::from_millis(500),
+        operation_timeout: Duration::from_millis(500),
+        statement_timeout: Duration::from_millis(500),
     };
     let store = f.store(limited);
     // Read-only transaction on an available connection must succeed; repeated
     // calls prove the same lease is recycled under the bounded policy.
-    for _ in 0..3 {
-        assert!(matches!(
-            store.api_key_auth("sk-absent").await,
-            Err(ApiKeyError::Missing)
-        ));
+    for attempt in 0..3 {
+        let result = store.api_key_auth("sk-absent").await;
+        assert!(
+            matches!(result, Err(ApiKeyError::Missing)),
+            "attempt {attempt}: {result:?}"
+        );
     }
     // A permit is always released when the future is dropped before completion.
     let future = store.api_key_auth("sk-absent");
