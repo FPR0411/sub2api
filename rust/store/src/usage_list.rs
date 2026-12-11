@@ -99,6 +99,12 @@ pub enum UsageListError {
     Store(#[from] StoreError),
 }
 
+pub enum UsageAnalytics<'a> {
+    Stats,
+    Trend(&'a str),
+    Models,
+}
+
 impl LocalStore {
     async fn usage_client(
         &self,
@@ -146,33 +152,12 @@ impl LocalStore {
         );
         result
     }
-    pub async fn user_usage_stats(
+    pub async fn user_usage_analytics(
         &self,
         user_id: i64,
         filters: UsageFilters,
         period: &str,
-    ) -> Result<Value, UsageListError> {
-        self.user_usage_analytics(user_id, filters, period, None)
-            .await
-    }
-
-    pub async fn user_usage_trend(
-        &self,
-        user_id: i64,
-        filters: UsageFilters,
-        period: &str,
-        granularity: &str,
-    ) -> Result<Value, UsageListError> {
-        self.user_usage_analytics(user_id, filters, period, Some(granularity))
-            .await
-    }
-
-    async fn user_usage_analytics(
-        &self,
-        user_id: i64,
-        filters: UsageFilters,
-        period: &str,
-        granularity: Option<&str>,
+        analytics: UsageAnalytics<'_>,
     ) -> Result<Value, UsageListError> {
         if user_id <= 0 {
             return Err(UsageListError::DataLimit);
@@ -185,7 +170,7 @@ impl LocalStore {
                 user_id,
                 filters,
                 period,
-                granularity,
+                analytics,
                 self.limits.statement_timeout,
             ),
         )
@@ -309,6 +294,7 @@ async fn check_filter_key(
 }
 
 // List and stats use the same owner, model, request, and billing predicates.
+const REQUESTED_MODEL: &str = "COALESCE(NULLIF(BTRIM(requested_model),''),model)";
 const FILTERS: &str = "FROM public.usage_logs WHERE user_id=$1 \
         AND ($2::text IS NULL OR COALESCE(NULLIF(BTRIM(requested_model),''),model)=$2) \
         AND ($3::bigint IS NULL OR api_key_id=$3) \
@@ -362,7 +348,7 @@ async fn list(
     };
     let sort_value = match query.sort_by {
         UsageSortBy::CreatedAt => "created_at",
-        UsageSortBy::Model => "COALESCE(NULLIF(BTRIM(requested_model),''),model)",
+        UsageSortBy::Model => REQUESTED_MODEL,
         UsageSortBy::Id => "id",
     };
     let total: i64 = tx
@@ -522,16 +508,17 @@ async fn usage_analytics(
     user_id: i64,
     filters: UsageFilters,
     period: &str,
-    granularity: Option<&str>,
+    analytics: UsageAnalytics<'_>,
     statement_timeout: Duration,
 ) -> Result<Value, UsageListError> {
     let tx = begin_usage_analytics(client, user_id, filters.api_key_id, statement_timeout).await?;
     let has_period = !period.trim().is_empty();
     let mut params = Vec::from(filters.params(&user_id));
     params.extend_from_slice(&[&period, &has_period]);
-    let data = match granularity {
-        Some(granularity) => trend(&tx, &params, granularity).await?,
-        None => stats(&tx, &params).await?,
+    let data = match analytics {
+        UsageAnalytics::Stats => stats(&tx, &params).await?,
+        UsageAnalytics::Trend(granularity) => trend(&tx, &params, granularity).await?,
+        UsageAnalytics::Models => models(&tx, &params).await?,
     };
     if serde_json::to_vec(&data)
         .map_err(|_| UsageListError::DataLimit)?
@@ -615,6 +602,9 @@ async fn stats(
     Ok(data)
 }
 
+const ANALYTICS_LABELS: &str = "to_char(first_at AT TIME ZONE tz,'YYYY-MM-DD') AS start_date,
+    to_char((last_at - interval '24 hours') AT TIME ZONE tz,'YYYY-MM-DD') AS end_date";
+
 async fn trend(
     tx: &deadpool_postgres::Transaction<'_>,
     params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
@@ -628,20 +618,23 @@ async fn trend(
     };
     let mut trend_params = params.to_vec();
     trend_params.push(&date_format);
-    let rows = tx.query(
-        &format!(r#"{ANALYTICS_RANGE}, points AS (
+    let rows = tx
+        .query(
+            &format!(
+                r#"{ANALYTICS_RANGE}, points AS (
                        SELECT to_char(created_at AT TIME ZONE 'Asia/Shanghai',$15) AS date,
                               {ANALYTICS_TOTALS}
                        {FILTERS} {ANALYTICS_DATE_FILTER}
                        GROUP BY date ORDER BY date LIMIT 1001
                    )
-                   SELECT to_char(first_at AT TIME ZONE tz,'YYYY-MM-DD') AS start_date,
-                          to_char((last_at - interval '24 hours') AT TIME ZONE tz,'YYYY-MM-DD') AS end_date,
-                          points.*
+                   SELECT {ANALYTICS_LABELS}, points.*
                    FROM bounds CROSS JOIN zone LEFT JOIN points ON true
-                   ORDER BY points.date"#),
-        &trend_params,
-    ).await.map_err(database_error)?;
+                   ORDER BY points.date"#
+            ),
+            &trend_params,
+        )
+        .await
+        .map_err(database_error)?;
     if rows.len() > 1000 {
         return Err(UsageListError::DataLimit);
     }
@@ -649,17 +642,9 @@ async fn trend(
     let mut points = Vec::with_capacity(rows.len());
     for row in &rows {
         if let Some(date) = row.get::<_, Option<&str>>("date") {
-            points.push(json!({
-                "date": date,
-                "requests": row.get::<_, i64>("requests"),
-                "input_tokens": row.get::<_, i64>("input_tokens"),
-                "output_tokens": row.get::<_, i64>("output_tokens"),
-                "cache_creation_tokens": row.get::<_, i64>("cache_creation_tokens"),
-                "cache_read_tokens": row.get::<_, i64>("cache_read_tokens"),
-                "total_tokens": row.get::<_, i64>("tokens"),
-                "cost": row.get::<_, f64>("cost"),
-                "actual_cost": row.get::<_, f64>("actual_cost"),
-            }));
+            let mut data = project_analytics_totals(row);
+            data["date"] = json!(date);
+            points.push(data);
         }
     }
     Ok(json!({
@@ -668,6 +653,54 @@ async fn trend(
         "granularity": granularity,
         "trend": points,
     }))
+}
+
+async fn models(
+    tx: &deadpool_postgres::Transaction<'_>,
+    params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+) -> Result<Value, UsageListError> {
+    let rows = tx.query(
+        &format!(r#"{ANALYTICS_RANGE}, grouped AS (
+                       SELECT {REQUESTED_MODEL} AS model, {ANALYTICS_TOTALS}
+                       {FILTERS} {ANALYTICS_DATE_FILTER}
+                       GROUP BY {REQUESTED_MODEL} ORDER BY tokens DESC, {REQUESTED_MODEL} COLLATE "C"
+                       LIMIT 1001
+                   )
+                   SELECT {ANALYTICS_LABELS}, grouped.*
+                   FROM bounds CROSS JOIN zone LEFT JOIN grouped ON true
+                   ORDER BY grouped.tokens DESC, grouped.model COLLATE "C""#),
+        params,
+    ).await.map_err(database_error)?;
+    if rows.len() > 1000 {
+        return Err(UsageListError::DataLimit);
+    }
+    let first = rows.first().ok_or(UsageListError::DataLimit)?;
+    let mut models = Vec::with_capacity(rows.len());
+    for row in &rows {
+        if let Some(model) = row.get::<_, Option<&str>>("model") {
+            let mut data = project_analytics_totals(row);
+            data["model"] = json!(model);
+            models.push(data);
+        }
+    }
+    Ok(json!({
+        "start_date": first.get::<_, &str>("start_date"),
+        "end_date": first.get::<_, &str>("end_date"),
+        "models": models,
+    }))
+}
+
+fn project_analytics_totals(row: &tokio_postgres::Row) -> Value {
+    json!({
+        "requests": row.get::<_, i64>("requests"),
+        "input_tokens": row.get::<_, i64>("input_tokens"),
+        "output_tokens": row.get::<_, i64>("output_tokens"),
+        "cache_creation_tokens": row.get::<_, i64>("cache_creation_tokens"),
+        "cache_read_tokens": row.get::<_, i64>("cache_read_tokens"),
+        "total_tokens": row.get::<_, i64>("tokens"),
+        "cost": row.get::<_, f64>("cost"),
+        "actual_cost": row.get::<_, f64>("actual_cost"),
+    })
 }
 
 const USAGE_FIELDS: &str = r#"id,user_id,api_key_id,account_id,request_id,model,requested_model,

@@ -40,7 +40,7 @@ Work is tracked by **closed deliverables**, not by edits or test-count percentag
 | P0 — frozen baseline and compatibility ledger | Pin the exact Go/Vue baseline; enumerate endpoint patterns and feature families; record current Rust route coverage, major config families and data/migration risks. | **Closed** — source identity checked against the pinned commit; current route delta and config/data boundaries recorded in `RUST_FEATURE_MATRIX.md`. |
 | P1 — bounded runtime foundation | Safe experimental config, bounded request/response/SSE handling, admission/cancellation and deterministic loopback mock behavior; explicitly keep production relay off. | **Closed for this boundary** — the loopback/mock path is tested. Slow-connection and whole-service hardening are intentionally reserved for P7, not silently treated as done. |
 | P2 — PostgreSQL compatibility substrate | Original migration semantics and reusable bounded DB/repository/transaction primitives verified with disposable PostgreSQL; no production data or rollout claim. | **Closed for this substrate only** — all 306 original SQL migrations and focused store primitives have local test evidence. Application startup migration, remote-DB/TLS policy and existing-data rollout remain P7 gates. |
-| P3 — identity and user self-service APIs | Complete each authenticated user workflow against original ownership, DTO, pagination, errors and persistence contracts; close one endpoint family before advancing. | **In progress** — auth/profile, key and group routes are partial. Usage list, detail, summary statistics and trend have closed their local checks. P3.6b is active. |
+| P3 — identity and user self-service APIs | Complete each authenticated user workflow against original ownership, DTO, pagination, errors and persistence contracts; close one endpoint family before advancing. | **In progress** — auth/profile, key and group routes are partial. Usage list, detail, summary statistics, trend and models have closed their local checks. P3.6c is active. |
 | P4 — durable usage and billing integration | Join provider usage extraction to idempotent PostgreSQL settlement, usage-log writes, retry/reconciliation and quota/window updates; prove no billable work is silently lost. | Not started end-to-end — tested billing repository primitives are not connected to HTTP requests. |
 | P5 — account scheduling and production provider gateway | Account selection/locks/failover, credentials and OAuth refresh, then protocol/provider adapters behind the P4 billing gate. No real provider calls during tests. | Not started — current gateway is loopback mock only. |
 | P6 — remaining user/admin/business surface | Finish user APIs, admin scopes and workflows, subscriptions, payment, monitoring, audit, backup, MCP/plugin and background-job parity, or document any deliberate unsupported capability. | Not started. |
@@ -94,9 +94,13 @@ The list returns owned API key and subscription relations and localizes the hist
 
 `GET /api/v1/usage/dashboard/trend` shares statistics filters and date bounds in a read-only snapshot. It uses the Go default server timezone for hour, day, ISO week and month buckets, and the requested timezone for range labels. The serial panel suite passed 26/26.
 
-### Active slice — P3.6b usage dashboard models
+### Closed slice — P3.6b usage dashboard models
 
-Port `GET /api/v1/usage/dashboard/models`. Verify requested-model grouping, the allowed `model_source` value, owner scope, ordering and empty arrays. Group aggregates and the bundled snapshot follow.
+`GET /api/v1/usage/dashboard/models` groups by the requested model, falls back to the stored model for legacy rows, and orders the totals by token count. It reuses the user scope and date window of usage statistics and returns user costs. The serial panel suite passed 27/27.
+
+### Active slice — P3.6c dashboard snapshot
+
+Port `GET /api/v1/usage/dashboard/snapshot-v2`. Reuse trends and models, add the optional historical group breakdown, and verify query flags, common range labels and owner isolation for the bundled response.
 
 ## Delivery gates
 

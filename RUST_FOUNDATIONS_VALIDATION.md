@@ -189,3 +189,7 @@ With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_post
 ## Dashboard usage trend — P3.6a
 
 With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked usage_dashboard_trend_groups -- --ignored --test-threads=1` failed with HTTP 404 and passed after implementation. The fixture spans midnight in `Asia/Shanghai` while remaining on the same date in `America/Los_Angeles`. Assertions cover hour, ISO-week and daily fallback buckets, date labels, owner scope, foreign API key rejection and an empty series. The full serial panel suite passed **26/26**.
+
+## Dashboard model totals — P3.6b
+
+With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked usage_dashboard_models_groups -- --ignored --test-threads=1` failed with HTTP 404 and passed after implementation. The test verifies requested-model grouping and legacy fallback, token order, scoped filtering, exact public cost and token totals, empty results and invalid model-source responses. The serial panel suite passed **27/27**.

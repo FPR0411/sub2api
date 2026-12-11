@@ -2327,6 +2327,68 @@ async fn usage_dashboard_trend_groups_owned_rows_in_the_server_timezone() {
 
 #[tokio::test]
 #[ignore = "requires opted-in disposable PostgreSQL"]
+async fn usage_dashboard_models_groups_requested_models_and_hides_account_cost() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let (other, _, _) = f.user("user").await;
+    let token = signed_token(owner, &email, "user", version);
+    let (key, account) = usage_dependencies(&mut f, owner, 0).await;
+    let (foreign_key, foreign_account) = usage_dependencies(&mut f, other, 1).await;
+    for model in ["source-one", "source-two", "source-legacy"] {
+        insert_usage(&f, owner, key, account, model, 0.0).await;
+    }
+    insert_usage(&f, other, foreign_key, foreign_account, "source-one", 0.0).await;
+    f.db.execute(
+        "UPDATE public.usage_logs SET created_at='2026-01-05 12:00:00+00',
+          requested_model=CASE requested_model WHEN 'source-legacy' THEN ' ' ELSE ' requested ' END,
+          model=CASE model WHEN 'source-legacy' THEN 'legacy' ELSE 'private-routed' END
+          WHERE user_id IN ($1,$2)",
+        &[&owner, &other],
+    )
+    .await
+    .unwrap();
+    let range =
+        "/api/v1/usage/dashboard/models?start_date=2026-01-05&end_date=2026-01-05&timezone=UTC";
+    let result = get(
+        &format!("{range}&model_source=%20requested%20&user_id={other}"),
+        &token,
+    )
+    .await;
+    let filtered = get(&format!("{range}&model=legacy&api_key_id={key}"), &token).await;
+    let empty = get(&format!("{range}&model=private-routed"), &token).await;
+    let invalid = get(&format!("{range}&model_source=upstream"), &token).await;
+    let foreign = get(&format!("{range}&api_key_id={foreign_key}"), &token).await;
+    f.cleanup().await;
+
+    assert_eq!(result.0, StatusCode::OK, "{}", result.1);
+    assert_eq!(
+        result.1,
+        serde_json::json!({"code":0,"message":"success","data":{
+            "start_date":"2026-01-05","end_date":"2026-01-05","models":[
+                {"model":"requested","requests":2,"input_tokens":22,"output_tokens":14,
+                 "cache_creation_tokens":0,"cache_read_tokens":0,"total_tokens":36,"cost":0.5,"actual_cost":0.4},
+                {"model":"legacy","requests":1,"input_tokens":11,"output_tokens":7,
+                 "cache_creation_tokens":0,"cache_read_tokens":0,"total_tokens":18,"cost":0.25,"actual_cost":0.2}
+            ]
+        }})
+    );
+    assert_eq!(filtered.0, StatusCode::OK);
+    assert_eq!(filtered.1["data"]["models"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered.1["data"]["models"][0]["model"], "legacy");
+    assert_eq!(empty.0, StatusCode::OK);
+    assert_eq!(empty.1["data"]["models"], serde_json::json!([]));
+    assert_eq!(
+        invalid,
+        (
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"code":400,"message":"Invalid model_source, user usage only supports requested"})
+        )
+    );
+    assert_eq!(foreign.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
 async fn usage_request_and_billing_filters_include_legacy_rows() {
     let mut f = Fixture::new().await;
     let (owner, email, version) = f.user("user").await;

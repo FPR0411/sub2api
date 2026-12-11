@@ -621,17 +621,36 @@ pub(super) async fn read_usage_stats(
     State(state): State<Arc<AppState>>,
     request: Request,
 ) -> Response {
-    read_usage_analytics(&state, request, false).await
+    read_usage_analytics(&state, request, UsageAnalyticsRoute::Stats).await
 }
 
 pub(super) async fn read_usage_trend(
     State(state): State<Arc<AppState>>,
     request: Request,
 ) -> Response {
-    read_usage_analytics(&state, request, true).await
+    read_usage_analytics(&state, request, UsageAnalyticsRoute::Trend).await
 }
 
-async fn read_usage_analytics(state: &AppState, request: Request, trend: bool) -> Response {
+pub(super) async fn read_usage_models(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    read_usage_analytics(&state, request, UsageAnalyticsRoute::Models).await
+}
+
+enum UsageAnalyticsRoute {
+    Stats,
+    Trend,
+    Models,
+}
+
+async fn read_usage_analytics(
+    state: &AppState,
+    request: Request,
+    route: UsageAnalyticsRoute,
+) -> Response {
+    use sub2api_store::usage_list::UsageAnalytics;
+
     let headers = request.headers();
     let auth = match authenticate(state, headers, &peer_ip(&request), &user_agent(headers)).await {
         Ok(auth) => auth,
@@ -652,20 +671,29 @@ async fn read_usage_analytics(state: &AppState, request: Request, trend: bool) -
             "Panel backend is not configured",
         );
     };
-    let period = args.get("period").map_or("", String::as_str);
-    let result = if trend {
-        let granularity = args.get("granularity").map_or("day", String::as_str);
-        panel
-            .store
-            .user_usage_trend(auth.user.id, filters, period, granularity)
-            .await
-    } else {
-        panel
-            .store
-            .user_usage_stats(auth.user.id, filters, period)
-            .await
+    let analytics = match route {
+        UsageAnalyticsRoute::Stats => UsageAnalytics::Stats,
+        UsageAnalyticsRoute::Trend => {
+            UsageAnalytics::Trend(args.get("granularity").map_or("day", String::as_str))
+        }
+        UsageAnalyticsRoute::Models => {
+            let source = args.get("model_source").map_or("", |value| value.trim());
+            if !matches!(source, "" | "requested") {
+                return handler_error(
+                    StatusCode::BAD_REQUEST,
+                    400,
+                    "Invalid model_source, user usage only supports requested",
+                );
+            }
+            UsageAnalytics::Models
+        }
     };
-    match result {
+    let period = args.get("period").map_or("", String::as_str);
+    match panel
+        .store
+        .user_usage_analytics(auth.user.id, filters, period, analytics)
+        .await
+    {
         Ok(data) => {
             Json(serde_json::json!({"code":0,"message":"success","data":data})).into_response()
         }
