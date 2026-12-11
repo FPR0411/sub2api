@@ -1846,6 +1846,58 @@ async fn usage_list_projects_regular_user_scalar_dto_without_admin_fields() {
 
 #[tokio::test]
 #[ignore = "requires opted-in disposable PostgreSQL"]
+async fn usage_list_embeds_the_authenticated_user_shallow_dto_without_admin_notes() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let token = signed_token(owner, &email, "user", version);
+    let (key, account) = usage_dependencies(&mut f, owner, 0).await;
+    insert_usage(&f, owner, key, account, "dto-user", 0.0).await;
+    f.db.execute(
+        "UPDATE public.users SET username='visible-name', notes='admin-only-note', balance=23.75, frozen_balance=1.25, concurrency=9, balance_notify_enabled=false, balance_notify_threshold_type='percentage', balance_notify_threshold=0.75, balance_notify_extra_emails='[{\"email\":\"notify@example.invalid\",\"disabled\":false,\"verified\":true}]', total_recharged=17.5, rpm_limit=88 WHERE id=$1",
+        &[&owner],
+    )
+    .await
+    .unwrap();
+
+    let (status, body) = get("/api/v1/usage", &token).await;
+    f.cleanup().await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let item = &body["data"]["items"][0];
+    assert_eq!(item["user"]["id"], owner);
+    assert_eq!(item["user"]["email"], email);
+    assert_eq!(item["user"]["username"], "visible-name");
+    assert_eq!(item["user"]["role"], "user");
+    assert_eq!(item["user"]["balance"], 23.75);
+    assert_eq!(item["user"]["frozen_balance"], 1.25);
+    assert_eq!(item["user"]["concurrency"], 9);
+    assert_eq!(item["user"]["status"], "active");
+    assert_eq!(item["user"]["allowed_groups"], serde_json::json!([]));
+    assert_eq!(item["user"]["balance_notify_enabled"], false);
+    assert_eq!(item["user"]["balance_notify_threshold_type"], "percentage");
+    assert_eq!(item["user"]["balance_notify_threshold"], 0.75);
+    assert_eq!(
+        item["user"]["balance_notify_extra_emails"][0]["email"],
+        "notify@example.invalid"
+    );
+    assert_eq!(item["user"]["total_recharged"], 17.5);
+    assert_eq!(item["user"]["rpm_limit"], 88);
+    for private_field in [
+        "password_hash",
+        "notes",
+        "totp_secret_encrypted",
+        "totp_enabled",
+        "restrict_public_groups",
+    ] {
+        assert!(
+            item["user"].get(private_field).is_none(),
+            "{private_field}: {item}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
 async fn usage_request_and_billing_filters_include_legacy_rows() {
     let mut f = Fixture::new().await;
     let (owner, email, version) = f.user("user").await;

@@ -9,6 +9,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use chrono::{DateTime, Datelike, Utc};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -407,6 +408,130 @@ fn usage_sort_order(value: &str) -> sub2api_store::usage_list::UsageSortOrder {
     }
 }
 
+fn usage_user_dto(user: &Identity) -> Option<serde_json::Value> {
+    let balance_notify_threshold = match user.balance_notify_threshold.as_deref() {
+        Some(value) => usage_number(value)?,
+        None => serde_json::Value::Null,
+    };
+    let mut dto = serde_json::json!({
+        "id": user.id,
+        "email": user.email,
+        "username": user.username,
+        "role": user.role,
+        "balance": usage_number(&user.balance)?,
+        "frozen_balance": usage_number(&user.frozen_balance)?,
+        "concurrency": user.concurrency,
+        "status": user.status,
+        "allowed_groups": user.allowed_groups,
+        "created_at": usage_timestamp(user.created_at)?,
+        "updated_at": usage_timestamp(user.updated_at)?,
+        "balance_notify_enabled": user.balance_notify_enabled,
+        "balance_notify_threshold_type": user.balance_notify_threshold_type,
+        "balance_notify_threshold": balance_notify_threshold,
+        "balance_notify_extra_emails": usage_notify_emails(&user.balance_notify_extra_emails),
+        "total_recharged": usage_number(&user.total_recharged)?,
+        "rpm_limit": user.rpm_limit,
+    });
+    let fields = dto.as_object_mut()?;
+    if let Some(last_active_at) = user.last_active_at {
+        fields.insert(
+            "last_active_at".to_owned(),
+            serde_json::json!(usage_timestamp(last_active_at)?),
+        );
+    }
+    if let Some(deleted_at) = user.deleted_at {
+        fields.insert(
+            "deleted_at".to_owned(),
+            serde_json::json!(usage_timestamp(deleted_at)?),
+        );
+    }
+    Some(dto)
+}
+
+fn usage_number(value: &str) -> Option<serde_json::Value> {
+    let number = value.parse::<f64>().ok()?;
+    serde_json::Number::from_f64(number).map(serde_json::Value::Number)
+}
+
+fn usage_timestamp(time: SystemTime) -> Option<String> {
+    let nanos = match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_nanos() as i128,
+        Err(error) => -(error.duration().as_nanos() as i128),
+    };
+    let seconds = i64::try_from(nanos.div_euclid(1_000_000_000)).ok()?;
+    let subsecond = nanos.rem_euclid(1_000_000_000) as u32;
+    let date = DateTime::<Utc>::from_timestamp(seconds, subsecond)?;
+    if !(0..=9999).contains(&date.year()) {
+        return None;
+    }
+    let mut formatted = date.format("%Y-%m-%dT%H:%M:%S").to_string();
+    if subsecond != 0 {
+        formatted.push('.');
+        formatted.push_str(format!("{subsecond:09}").trim_end_matches('0'));
+    }
+    formatted.push('Z');
+    Some(formatted)
+}
+
+fn usage_notify_emails(raw: &str) -> serde_json::Value {
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct Entry {
+        #[serde(default)]
+        email: String,
+        #[serde(default)]
+        disabled: bool,
+        #[serde(default)]
+        verified: bool,
+    }
+
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return serde_json::Value::Null;
+    };
+    let Some(entries) = value.as_array() else {
+        return serde_json::Value::Null;
+    };
+    if entries.is_empty() {
+        return serde_json::Value::Null;
+    }
+    if entries.iter().all(serde_json::Value::is_string) {
+        return serde_json::Value::Array(
+            entries
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|email| !email.is_empty())
+                .map(|email| {
+                    serde_json::json!({
+                        "email": email,
+                        "disabled": false,
+                        "verified": false,
+                    })
+                })
+                .collect(),
+        );
+    }
+    serde_json::from_value::<Vec<Entry>>(value)
+        .ok()
+        .filter(|entries| !entries.is_empty())
+        .map(|entries| {
+            serde_json::Value::Array(
+                entries
+                    .into_iter()
+                    .map(|entry| {
+                        serde_json::json!({
+                            "email": entry.email,
+                            "disabled": entry.disabled,
+                            "verified": entry.verified,
+                        })
+                    })
+                    .collect(),
+            )
+        })
+        .unwrap_or(serde_json::Value::Null)
+}
+
 /// List a page of the authenticated user's usage rows.
 pub(super) async fn read_usage_list(
     State(state): State<Arc<AppState>>,
@@ -557,7 +682,19 @@ pub(super) async fn read_usage_list(
         sort_order,
     };
     match panel.store.user_usage_page(auth.user.id, query).await {
-        Ok(page_data) => {
+        Ok(mut page_data) => {
+            let Some(user_dto) = usage_user_dto(&auth.user) else {
+                return handler_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    500,
+                    "Failed to project usage user",
+                );
+            };
+            for item in &mut page_data.items {
+                if let Some(fields) = item.as_object_mut() {
+                    fields.insert("user".to_owned(), user_dto.clone());
+                }
+            }
             let pages = ((page_data.total as f64 / size as f64).ceil() as i64).max(1);
             (
                 StatusCode::OK,

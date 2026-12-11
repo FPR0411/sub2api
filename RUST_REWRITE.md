@@ -74,11 +74,13 @@ Added strict `YYYY-MM-DD` parsing, half-open local-calendar date ranges, and IAN
 
 Added the Go regular-user flat usage fields, including request-type/legacy flag normalization, request-ID null-to-empty behavior, nullable versus `omitempty` fields, image/cache metadata, user-visible IP/session metadata and requested reasoning-effort fallback. Upstream/account-pricing/admin fields remain absent. PostgreSQL HTTP regression covers scalar values, null/omission semantics, explicit and legacy request types, and sensitive-field absence; the serial panel suite passed 21/21.
 
-Not included in this slice: nested `user` / `api_key` / `group` / `subscription` associations, channel-gated `response_model`, and localized group relations.
+### Closed slice — P3.3b1 embedded authenticated-user relation
 
-### Active slice — P3.3b nested user DTO relations and conditional response model
+`GET /api/v1/usage` now includes the shallow regular-user DTO relation, sourced from the already authenticated owner identity. It exposes only Go's public user fields (including notification settings and allowed groups), retains null/omitempty and timestamp behavior, and excludes password, notes, TOTP, and admin-only permission controls. A PostgreSQL HTTP RED asserted the missing relation; GREEN validates exact values and sensitive-field absence.
 
-Port the association data loaded by Go `ListWithFilters`, preserving owner boundaries and safe DTO projections; then implement `response_model` only for channels whose `features_config.expose_response_model` is enabled. Localize relation groups using `Accept-Language`. Add HTTP PostgreSQL tests for safe key fields, nested fields, language selection, and hidden/unhidden response models.
+### Active slice — P3.3b2 remaining relations and response-model gate
+
+Add the safe nested API-key, group, and subscription DTOs with Go-compatible optional behavior. Localize group data using `Accept-Language`; add channel-gated `response_model` only when `features_config.expose_response_model` is true. Keep channel/account internals out of regular-user responses.
 
 Queued: P3.4 usage detail and ownership.
 

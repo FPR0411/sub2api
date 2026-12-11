@@ -164,4 +164,8 @@ After implementation, the serial `panel_postgres` suite passed **20/20**, `panel
 
 The HTTP PostgreSQL test `usage_list_projects_regular_user_scalar_dto_without_admin_fields` first failed on the intended Go-compatible `request_id` contract: SQL `NULL` must serialize as `""`, not JSON `null`. It then verifies nullable fields remain present as `null`, `omitempty` fields are absent, legacy and explicit request types normalize like Go, requested reasoning effort takes precedence, and admin/upstream fields remain absent. Legacy rows may have `image_count IS NULL`; the projection now coalesces it to zero, preserving the Go DTO's integer default.
 
-The serial `panel_postgres` suite passed **21/21**, `panel_auth` passed **3/3**, and the workspace tests, formatting, strict Clippy and optimized server build all passed. This slice does not include nested user/key/group/subscription associations or channel-gated `response_model` exposure.
+## Embedded user relation — P3.3b1
+
+The PostgreSQL HTTP test `usage_list_embeds_the_authenticated_user_shallow_dto_without_admin_notes` first failed because the `user` relation was absent. It now verifies the nested identity and user-visible balance, concurrency, permissions list, notification preferences, and recharge fields while proving `password_hash`, `notes`, TOTP material, and admin permission controls are omitted. The relation uses the already authenticated user identity; no unrelated account or admin DTO is exposed.
+
+The serial `panel_postgres` suite passed **22/22**, `panel_auth` passed **3/3**, and workspace tests, formatting, strict Clippy and the optimized server build all passed. Existing unrelated PostgreSQL tests once failed transiently with query deadlines/connection errors under concurrent compilation; the isolated rerun and complete serial suite then passed.
