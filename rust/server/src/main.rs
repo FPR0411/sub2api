@@ -49,9 +49,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     runtime.block_on(async move {
         let listener = tokio::net::TcpListener::bind(config.listen).await?;
         eprintln!("Listening on {}", listener.local_addr()?);
-        axum::serve(listener, sub2api_server::application(config)?)
-            .with_graceful_shutdown(shutdown())
-            .await?;
+        axum::serve(
+            listener,
+            sub2api_server::application(config)?
+                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown())
+        .await?;
         Ok::<(), Box<dyn std::error::Error>>(())
     })
 }

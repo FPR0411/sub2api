@@ -7,6 +7,7 @@ pub mod cli;
 mod common;
 pub mod config;
 mod gateway;
+mod key_ip;
 mod panel;
 mod public_settings;
 mod refresh;

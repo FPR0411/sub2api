@@ -127,11 +127,28 @@ fn panel_config() -> RuntimeConfig {
 }
 
 async fn call(credential: Option<&str>, query: Option<&str>) -> (StatusCode, serde_json::Value) {
+    call_from(credential, query, None).await
+}
+
+async fn call_from(
+    credential: Option<&str>,
+    query: Option<&str>,
+    peer: Option<&str>,
+) -> (StatusCode, serde_json::Value) {
     let uri = match query {
         Some(query) => format!("/v1/chat/completions?{query}"),
         None => "/v1/chat/completions".to_owned(),
     };
-    let mut builder = Request::builder().method("POST").uri(uri);
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("X-Forwarded-For", "192.0.2.77")
+        .header("X-Real-IP", "192.0.2.77");
+    if let Some(peer) = peer {
+        builder = builder.extension(axum::extract::ConnectInfo(
+            peer.parse::<std::net::SocketAddr>().unwrap(),
+        ));
+    }
     if let Some(credential) = credential {
         builder = builder.header("authorization", format!("Bearer {credential}"));
     }
@@ -213,4 +230,59 @@ async fn database_api_keys_control_the_relay_route_policy() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["code"], "api_key_in_query_deprecated");
     f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn stored_ip_restrictions_act_on_the_connection_peer() {
+    let mut f = Fixture::new().await;
+    let owner = f.user("active", "10").await;
+    let secret = format!("sk-{}-ip", f.prefix);
+    let id = f.key(owner, &secret, "active", None, "0").await;
+    f.db.execute(
+        r#"UPDATE public.api_keys SET ip_whitelist='["192.0.2.128/24","2001:db8:1234::/48"]'::jsonb,
+                   ip_blacklist='["192.0.2.30","2001:db8:1234:5::/64"]'::jsonb WHERE id=$1"#,
+        &[&id],
+    )
+    .await
+    .unwrap();
+    let outsiders = [
+        "198.51.100.2:443",
+        "192.0.2.30:443",
+        "[::ffff:192.0.2.30]:443",
+        "[2001:db8:1234:5::1]:443",
+    ];
+    let insiders = [
+        "192.0.2.77:443",
+        "[::ffff:192.0.2.77]:443",
+        "[2001:db8:1234:4::1]:443",
+    ];
+    let mut denied = Vec::new();
+    let mut allowed = Vec::new();
+    for addr in outsiders {
+        denied.push(call_from(Some(&secret), None, Some(addr)).await);
+    }
+    for addr in insiders {
+        allowed.push(call_from(Some(&secret), None, Some(addr)).await);
+    }
+    denied.push(call_from(Some(&secret), None, None).await);
+    f.db.execute(r#"UPDATE public.api_keys SET ip_whitelist='null'::jsonb,ip_blacklist='["invalid stored rule"]'::jsonb WHERE id=$1"#, &[&id]).await.unwrap();
+    denied.push(call_from(Some(&secret), None, Some(insiders[0])).await);
+    f.db.execute(
+        "UPDATE public.api_keys SET ip_blacklist='[]'::jsonb WHERE id=$1",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    allowed.push(call_from(Some(&secret), None, None).await);
+    f.cleanup().await;
+    f.db.execute("DELETE FROM public.auth_cache_invalidation_outbox WHERE cache_key=encode(sha256(convert_to($1,'UTF8')),'hex')", &[&secret]).await.unwrap();
+    for (status, body) in denied {
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["code"], "ACCESS_DENIED");
+    }
+    for (status, body) in allowed {
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "no_upstream");
+    }
 }

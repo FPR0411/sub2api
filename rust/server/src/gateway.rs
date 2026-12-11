@@ -6,12 +6,12 @@ use super::{
 };
 use axum::{
     body::{Body, Bytes},
-    extract::State,
+    extract::{ConnectInfo, State},
     http::{HeaderValue, Request, StatusCode, header},
     response::Response,
 };
 use futures_util::{Stream, StreamExt};
-use std::{sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use sub2api_resource::{ByteBudget, Reservation};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
@@ -188,7 +188,11 @@ where
 pub(super) async fn relay(State(state): State<Arc<AppState>>, request: Request<Body>) -> Response {
     let query_owned = request.uri().query().map(str::to_owned);
     let headers = request.headers().clone();
-    match super::api_key_gate::check(&state, &headers, query_owned.as_deref()).await {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip());
+    match super::api_key_gate::check(&state, &headers, query_owned.as_deref(), peer).await {
         super::api_key_gate::Gate::NoPanel => {
             if !authorized(&request, &state) {
                 return api_error(

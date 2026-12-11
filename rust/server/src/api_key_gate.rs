@@ -8,7 +8,10 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    net::IpAddr,
+    time::{SystemTime, UNIX_EPOCH},
+};
 use sub2api_store::{
     StoreError,
     api_key::{ApiKeyAuth, ApiKeyError, MAX_API_KEY_CREDENTIAL_BYTES},
@@ -141,7 +144,7 @@ fn reject_query_key(query: Option<&str>) -> Result<(), Response> {
 }
 
 /// Status, expiry and quota decisions, in the original order.
-fn policy(found: &ApiKeyAuth, now: SystemTime) -> Result<(), Response> {
+fn policy(found: &ApiKeyAuth, now: SystemTime, peer: Option<IpAddr>) -> Result<(), Response> {
     if !matches!(
         found.status.as_str(),
         "active" | "expired" | "quota_exhausted"
@@ -151,6 +154,23 @@ fn policy(found: &ApiKeyAuth, now: SystemTime) -> Result<(), Response> {
             "API_KEY_DISABLED",
             "API key is disabled",
         ));
+    }
+    if !super::key_ip::permits(
+        peer,
+        found.ip_whitelist_json.as_deref(),
+        found.ip_blacklist_json.as_deref(),
+    ) {
+        let client = peer.map_or_else(
+            || "unknown".to_owned(),
+            |addr| addr.to_canonical().to_string(),
+        );
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "code":"ACCESS_DENIED", "message":format!("Access denied. Your IP is {client}")
+            })),
+        )
+            .into_response());
     }
     if found.user_status != "active" {
         return Err(fail(
@@ -188,7 +208,12 @@ fn quota_exhausted(found: &ApiKeyAuth) -> bool {
     }
 }
 
-pub(super) async fn check(state: &AppState, headers: &HeaderMap, query: Option<&str>) -> Gate {
+pub(super) async fn check(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    peer: Option<IpAddr>,
+) -> Gate {
     let Some(panel) = state.panel.as_ref() else {
         // No database configured: the legacy static configured-key path still applies.
         return Gate::NoPanel;
@@ -203,7 +228,7 @@ pub(super) async fn check(state: &AppState, headers: &HeaderMap, query: Option<&
     match panel.store.api_key_auth(&credential).await {
         Ok(found) => {
             let now = SystemTime::now();
-            match policy(&found, now) {
+            match policy(&found, now, peer) {
                 Ok(()) => Gate::Allowed,
                 Err(response) => Gate::Denied(Box::new(response)),
             }
