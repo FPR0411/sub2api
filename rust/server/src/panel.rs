@@ -351,7 +351,7 @@ pub(super) async fn read_usage_list(
     }
     if args
         .keys()
-        .any(|key| !matches!(key.as_str(), "page" | "page_size" | "limit"))
+        .any(|key| !matches!(key.as_str(), "page" | "page_size" | "limit" | "model"))
     {
         return handler_error(
             StatusCode::BAD_REQUEST,
@@ -385,6 +385,7 @@ pub(super) async fn read_usage_list(
     let query = UsagePageQuery {
         limit: size,
         offset: (page - 1) * size,
+        model: (!arg("model").trim().is_empty()).then(|| arg("model").trim().to_owned()),
     };
     match panel.store.user_usage_page(auth.user.id, query).await {
         Ok(page_data) => {

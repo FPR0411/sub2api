@@ -7,10 +7,11 @@ use tokio_postgres::IsolationLevel;
 pub const MAX_PAGE_SIZE: i64 = 1000;
 const MAX_PAGE_BYTES: usize = 1024 * 1024;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct UsagePageQuery {
     pub limit: i64,
     pub offset: i64,
+    pub model: Option<String>,
 }
 
 #[derive(Debug)]
@@ -88,16 +89,16 @@ async fn list(
     .map_err(database_error)?;
     let total: i64 = tx
         .query_one(
-            "SELECT COUNT(*) FROM public.usage_logs WHERE user_id=$1",
-            &[&user_id],
+            "SELECT COUNT(*) FROM public.usage_logs WHERE user_id=$1 AND ($2::text IS NULL OR COALESCE(NULLIF(BTRIM(requested_model),''),model)=$2)",
+            &[&user_id, &query.model],
         )
         .await
         .map_err(database_error)?
         .get(0);
     let rows = tx
         .query(
-            "SELECT id,user_id,api_key_id,account_id,request_id,COALESCE(NULLIF(BTRIM(requested_model),''),model) AS model,group_id,subscription_id,input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens,input_cost::float8,output_cost::float8,cache_creation_cost::float8,cache_read_cost::float8,total_cost::float8,actual_cost::float8,rate_multiplier::float8,billing_type,stream,duration_ms,RTRIM(RTRIM(to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US'),'0'),'.') || 'Z' AS created_at FROM public.usage_logs WHERE user_id=$1 ORDER BY public.usage_logs.created_at DESC,public.usage_logs.id DESC LIMIT $2 OFFSET $3",
-            &[&user_id, &query.limit, &query.offset],
+            "SELECT id,user_id,api_key_id,account_id,request_id,COALESCE(NULLIF(BTRIM(requested_model),''),model) AS model,group_id,subscription_id,input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens,input_cost::float8,output_cost::float8,cache_creation_cost::float8,cache_read_cost::float8,total_cost::float8,actual_cost::float8,rate_multiplier::float8,billing_type,stream,duration_ms,RTRIM(RTRIM(to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US'),'0'),'.') || 'Z' AS created_at FROM public.usage_logs WHERE user_id=$1 AND ($2::text IS NULL OR COALESCE(NULLIF(BTRIM(requested_model),''),model)=$2) ORDER BY public.usage_logs.created_at DESC,public.usage_logs.id DESC LIMIT $3 OFFSET $4",
+            &[&user_id, &query.model, &query.limit, &query.offset],
         )
         .await
         .map_err(database_error)?;

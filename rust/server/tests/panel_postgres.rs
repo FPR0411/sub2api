@@ -1377,6 +1377,18 @@ async fn usage_list_is_paginated_and_scoped_to_authenticated_user() {
     insert_usage(&f, owner, owner_key, owner_account, "owned-middle", 1.0).await;
     insert_usage(&f, owner, owner_key, owner_account, "owned-new", 0.0).await;
     insert_usage(&f, other, other_key, other_account, "foreign-secret", -1.0).await;
+    f.db.execute(
+        "UPDATE public.usage_logs SET model='mapped-middle' WHERE request_id='request-owned-middle'",
+        &[],
+    )
+    .await
+    .unwrap();
+    f.db.execute(
+        "UPDATE public.usage_logs SET requested_model='' WHERE request_id='request-owned-old'",
+        &[],
+    )
+    .await
+    .unwrap();
 
     let (status, defaults) = get("/api/v1/usage", &token).await;
     assert_eq!(status, StatusCode::OK, "{defaults}");
@@ -1412,6 +1424,21 @@ async fn usage_list_is_paginated_and_scoped_to_authenticated_user() {
             .all(|item| item.get("account_rate_multiplier").is_none())
     );
 
+    let (status, requested_model) = get("/api/v1/usage?model=owned-middle", &token).await;
+    assert_eq!(status, StatusCode::OK, "{requested_model}");
+    assert_eq!(requested_model["data"]["total"], 1);
+    assert_eq!(requested_model["data"]["items"][0]["model"], "owned-middle");
+    let (status, mapped_model) = get("/api/v1/usage?model=mapped-middle", &token).await;
+    assert_eq!(status, StatusCode::OK, "{mapped_model}");
+    assert_eq!(mapped_model["data"]["total"], 0);
+    let (status, foreign_model) = get("/api/v1/usage?model=foreign-secret", &token).await;
+    assert_eq!(status, StatusCode::OK, "{foreign_model}");
+    assert_eq!(foreign_model["data"]["total"], 0);
+    let (status, raw_fallback) = get("/api/v1/usage?model=owned-old", &token).await;
+    assert_eq!(status, StatusCode::OK, "{raw_fallback}");
+    assert_eq!(raw_fallback["data"]["total"], 1);
+    assert_eq!(raw_fallback["data"]["items"][0]["model"], "owned-old");
+
     let (status, page_two) = get("/api/v1/usage?page=2&page_size=2", &token).await;
     assert_eq!(status, StatusCode::OK, "{page_two}");
     assert_eq!(page_two["data"]["items"][0]["model"], "owned-old");
@@ -1421,7 +1448,7 @@ async fn usage_list_is_paginated_and_scoped_to_authenticated_user() {
     assert_eq!(status, StatusCode::OK, "{limit_alias}");
     assert_eq!(limit_alias["data"]["page_size"], 2);
 
-    let (status, unsupported) = get("/api/v1/usage?model=owned", &token).await;
+    let (status, unsupported) = get("/api/v1/usage?api_key_id=owned", &token).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{unsupported}");
     assert_eq!(
         unsupported["message"],

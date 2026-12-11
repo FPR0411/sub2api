@@ -50,11 +50,15 @@ Work is tracked by **closed deliverables**, not by edits or test-count percentag
 
 Added authenticated `GET /api/v1/usage` with page/limit pagination, `created_at DESC,id DESC`, owner-scoped count and rows in a read-only Repeatable Read transaction, and a bounded regular-user projection. Unsupported filters return explicit `400`; they are not silently ignored. Evidence: RED/GREEN and exact checks in `RUST_FOUNDATIONS_VALIDATION.md`; current limitations are in `README_RUST.md` and `RUST_FEATURE_MATRIX.md`.
 
-### Active cursor — P3.2 user usage-list filters
+### Closed cursor — P3.2a user requested-model filter
 
-**Only this slice:** implement the fixed Go `parseUserUsageFilters`/list contract for model, API key, group, request type/stream, native compaction, billing type/mode, start/end dates with timezone semantics, and Go-compatible `sort_by`/`sort_order`. Keep the authenticated user ID mandatory and intersect every filter with it. Use real-PostgreSQL HTTP tests for valid filters, invalid values, half-open date boundaries and ownership isolation before implementation. Do not extend the user DTO, add `/usage/:id`, errors, aggregates or dashboards in this slice; those remain later P3 work.
+Added exact `model` filtering to the authenticated usage list. Both the filter and returned model use Go's requested-model expression, falling back to `model` when `requested_model` is blank; SQL keeps the authenticated owner predicate in both count and rows. Evidence: the real-PostgreSQL test first failed with the expected `400` (model key unsupported), then passed for mapped-vs-requested model, blank-requested-model fallback, foreign-user isolation and unsupported-key behavior. Full checks passed; see `RUST_FOUNDATIONS_VALIDATION.md`.
 
-Queued after P3.2: P3.3 will complete the regular-user DTO projection (including legacy fields, nullability, response-model exposure policy and related joins); P3.4 will cover usage detail and ownership. Only advance after each slice's contract tests pass.
+### Active cursor — P3.2b API-key/group filters
+
+**Only this slice:** support `api_key_id` and `group_id` filters. Resolve API-key ownership before listing, return the Go-compatible forbidden/bad-request behavior for invalid or foreign-owned keys, and keep all rows/count constrained to the signed-in user. Add real-PostgreSQL HTTP tests for own key, foreign key, nonexistent key, group intersection and no cross-user disclosure. Do not add request/billing/date/sort filters or DTO fields yet.
+
+Queued: P3.2c request-type/stream, native compaction and billing filters; P3.2d date/timezone and Go-compatible sort rules; P3.3 full regular-user DTO; P3.4 usage detail/ownership. Each remains a separate cursor.
 
 ## Delivery gates
 
