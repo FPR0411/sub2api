@@ -403,6 +403,106 @@ pub(super) async fn read_available_groups(
     }
 }
 
+pub(super) async fn read_key_list(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    use sub2api_store::key_list::{KeyListQuery, KeySort, MAX_PAGE_SIZE};
+    let headers = request.headers().clone();
+    let peer = peer_ip(&request);
+    let agent = user_agent(&headers);
+    let raw = request.uri().query().unwrap_or_default();
+    if raw.len() > 8192 {
+        return handler_error(StatusCode::BAD_REQUEST, 400, "Query is too long");
+    }
+    let mut args = BTreeMap::new();
+    for (key, value) in form_urlencoded::parse(raw.as_bytes()) {
+        args.entry(key.into_owned())
+            .or_insert_with(|| value.into_owned());
+    }
+    let auth = match authenticate(&state, &headers, &peer, &agent).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let Some(panel) = state.panel.as_ref() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "Panel backend is not configured",
+        );
+    };
+    let arg = |key: &str| args.get(key).map_or("", String::as_str);
+    let positive = |raw: &str| {
+        if raw.bytes().all(|b| b.is_ascii_digit()) {
+            raw.parse::<i64>().ok().filter(|n| *n > 0)
+        } else {
+            None
+        }
+    };
+    let raw_size = match arg("page_size") {
+        "" => arg("limit"),
+        value => value,
+    };
+    let size = positive(raw_size)
+        .filter(|n| *n <= MAX_PAGE_SIZE)
+        .unwrap_or(20);
+    let page = positive(arg("page")).unwrap_or(1).min(i64::MAX / size);
+    let sort = match args
+        .get("sort_by")
+        .map_or("created_at", String::as_str)
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "group" => KeySort::Group,
+        "name" => KeySort::Name,
+        "status" => KeySort::Status,
+        "expires_at" => KeySort::ExpiresAt,
+        "last_used_at" => KeySort::LastUsedAt,
+        "created_at" => KeySort::CreatedAt,
+        // No live shared counters in this build: all current-concurrency ties use ID.
+        _ => KeySort::Id,
+    };
+    let search = arg("search").trim();
+    let mut end = search.len().min(100);
+    while !search.is_char_boundary(end) {
+        end -= 1;
+    }
+    let query = KeyListQuery {
+        search: &search[..end],
+        status: arg("status"),
+        group_id: arg("group_id").parse::<i64>().ok(),
+        sort,
+        ascending: arg("sort_order").trim().eq_ignore_ascii_case("asc"),
+        limit: size,
+        offset: (page - 1) * size,
+    };
+    let result = match panel.store.owned_keys(auth.user.id, query).await {
+        Ok(result) => result,
+        Err(_) => return handler_error(StatusCode::INTERNAL_SERVER_ERROR, 500, "internal error"),
+    };
+    let language = crate::available_groups::preferred_language(
+        headers
+            .get("accept-language")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
+    );
+    let items: Result<Vec<_>, _> = result
+        .items
+        .into_iter()
+        .map(|detail| project_key_detail(detail, None, &language))
+        .collect();
+    let Ok(items) = items else {
+        return handler_error(StatusCode::INTERNAL_SERVER_ERROR, 500, "internal error");
+    };
+    let pages = (result.total / size + i64::from(result.total % size != 0)).max(1);
+    (
+        StatusCode::OK,
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({"code":0,"message":"success","data":{"items":items,"total":result.total,"page":page,"page_size":size,"pages":pages}})),
+    ).into_response()
+}
+
 pub(super) async fn read_key_detail(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -438,7 +538,7 @@ pub(super) async fn read_key_detail(
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default(),
     );
-    let data = match project_key_detail(detail, &auth.user, &language) {
+    let data = match project_key_detail(detail, Some(&auth.user), &language) {
         Ok(data) => data,
         Err(()) => return handler_error(StatusCode::INTERNAL_SERVER_ERROR, 500, "internal error"),
     };
@@ -452,7 +552,7 @@ pub(super) async fn read_key_detail(
 
 fn project_key_detail(
     detail: sub2api_store::key_detail::KeyDetail,
-    user: &Identity,
+    user: Option<&Identity>,
     language: &str,
 ) -> Result<serde_json::Value, ()> {
     use serde_json::{Map, Value};
@@ -507,10 +607,12 @@ fn project_key_detail(
             _ => return Err(()),
         }
     }
-    data.insert(
-        "user".into(),
-        crate::profile::shallow(user).map_err(|_| ())?,
-    );
+    if let Some(user) = user {
+        data.insert(
+            "user".into(),
+            crate::profile::shallow(user).map_err(|_| ())?,
+        );
+    }
     if let Some(group) = detail.group_json {
         data.insert(
             "group".into(),

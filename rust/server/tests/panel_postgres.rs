@@ -594,3 +594,77 @@ async fn owned_key_detail_preserves_stored_fields_and_effective_usage() {
     assert_eq!(bad_status, StatusCode::BAD_REQUEST);
     assert_eq!(bad_body["message"], "Invalid key ID");
 }
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn key_list_pages_the_current_users_keys_with_stable_sort_and_recent_ip() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let (other, _, _) = f.user("user").await;
+    let groups: Vec<i64> = f.db.query(
+        "INSERT INTO public.groups(name) VALUES($1::text || '-A'),($1::text || '-Z') RETURNING id",
+        &[&f.prefix],
+    ).await.unwrap().iter().map(|r| r.get(0)).collect();
+    let keys = f.db.query(
+        "INSERT INTO public.api_keys(user_id,key,name,group_id,status,deleted_at) VALUES ($1,$3::text||'-alpha','Alpha% label',$4,'active',NULL),($1,$3::text||'-beta','Beta',$5,'disabled',NULL),($1,$3::text||'-gamma','Gamma',NULL,'active',NULL),($2,$3::text||'-foreign','Foreign',$4,'active',NULL),($1,$3::text||'-deleted','Deleted',$4,'active',NOW()) RETURNING id,name",
+        &[&owner,&other,&f.prefix,&groups[0],&groups[1]],
+    ).await.unwrap();
+    let ids: std::collections::BTreeMap<_, i64> = keys
+        .iter()
+        .map(|r| (r.get::<_, String>(1), r.get(0)))
+        .collect();
+    let key = ids["Alpha% label"];
+    let account: i64 = f.db.query_one(
+        "INSERT INTO public.accounts(name,platform,type) VALUES($1,'openai','apikey') RETURNING id",
+        &[&f.prefix],
+    ).await.unwrap().get(0);
+    f.db.execute(
+        "INSERT INTO public.usage_logs (user_id,api_key_id,account_id,model,ip_address,created_at) VALUES ($1,$2,$3,'test','192.0.2.1',NOW()),($1,$2,$3,'test','192.0.2.2',NOW()),($1,$2,$3,'test','',NOW()+INTERVAL '1 minute')",
+        &[&owner,&key,&account],
+    ).await.unwrap();
+    let token = signed_token(owner, &email, "user", version);
+    let (status, asc) = get("/api/v1/keys?sort_by=group&sort_order=ASC&limit=2", &token).await;
+    let (_, desc) = get(
+        "/api/v1/keys?sort_by=group&sort_order=desc&page=2&page_size=1",
+        &token,
+    )
+    .await;
+    let (_, match_literal) = get("/api/v1/keys?search=ALPHA%25&status=active", &token).await;
+    let (_, ungrouped) = get("/api/v1/keys?group_id=0&status=active", &token).await;
+    let (_, empty) = get("/api/v1/keys?page=9000&page_size=2&search=missing", &token).await;
+    f.db.execute(
+        "DELETE FROM public.usage_logs WHERE account_id=$1",
+        &[&account],
+    )
+    .await
+    .unwrap();
+    f.db.execute("DELETE FROM public.accounts WHERE id=$1", &[&account])
+        .await
+        .unwrap();
+    f.db.execute(
+        "DELETE FROM public.api_keys WHERE user_id IN ($1,$2)",
+        &[&owner, &other],
+    )
+    .await
+    .unwrap();
+    f.db.execute("DELETE FROM public.groups WHERE id=ANY($1)", &[&groups])
+        .await
+        .unwrap();
+    f.cleanup().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(asc["data"]["total"], 3);
+    assert_eq!(asc["data"]["page_size"], 2);
+    assert_eq!(asc["data"]["pages"], 2);
+    assert_eq!(asc["data"]["items"][0]["id"], key);
+    assert_eq!(asc["data"]["items"][0]["last_used_ip"], "192.0.2.2");
+    assert!(asc["data"]["items"][0].get("user").is_none());
+    assert_eq!(asc["data"]["items"][1]["id"], ids["Beta"]);
+    assert_eq!(desc["data"]["items"][0]["id"], key);
+    assert_eq!(match_literal["data"]["total"], 1);
+    assert_eq!(match_literal["data"]["items"][0]["id"], key);
+    assert_eq!(ungrouped["data"]["items"][0]["id"], ids["Gamma"]);
+    assert_eq!(
+        empty["data"],
+        serde_json::json!({"items":[],"total":0,"page":9000,"page_size":2,"pages":1})
+    );
+}

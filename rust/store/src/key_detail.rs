@@ -67,25 +67,22 @@ async fn read_key(
         .await
         .map_err(database_error)?;
     tx.batch_execute(&format!("SET LOCAL search_path=pg_catalog, public; SET LOCAL TIME ZONE 'UTC'; SET LOCAL statement_timeout={};", timeout.as_millis())).await.map_err(database_error)?;
-    let Some(row) = tx.query_opt(r#"
+    let query = format!(
+        r#"
         SELECT data.group_id,
                CASE WHEN COALESCE(octet_length(data.ip_whitelist::text),0)::bigint
                        + COALESCE(octet_length(data.ip_blacklist::text),0) <= 65536
                     THEN to_jsonb(data)::text END
         FROM (
-            SELECT id, user_id, key, name, group_id, status, ip_whitelist, ip_blacklist,
-                   last_used_at, NULL::text AS last_used_ip, quota::float8, quota_used::float8,
-                   expires_at, created_at, updated_at, 0 AS current_concurrency,
-                   rate_limit_5h::float8, rate_limit_1d::float8, rate_limit_7d::float8,
-                   window_5h_start, window_1d_start, window_7d_start,
-                   CASE WHEN window_5h_start + INTERVAL '5 hours' > statement_timestamp() THEN usage_5h::float8 ELSE 0 END AS usage_5h,
-                   CASE WHEN window_1d_start + INTERVAL '24 hours' > statement_timestamp() THEN usage_1d::float8 ELSE 0 END AS usage_1d,
-                   CASE WHEN window_7d_start + INTERVAL '168 hours' > statement_timestamp() THEN usage_7d::float8 ELSE 0 END AS usage_7d,
-                   CASE WHEN window_5h_start + INTERVAL '5 hours' > statement_timestamp() THEN window_5h_start + INTERVAL '5 hours' END AS reset_5h_at,
-                   CASE WHEN window_1d_start + INTERVAL '24 hours' > statement_timestamp() THEN window_1d_start + INTERVAL '24 hours' END AS reset_1d_at,
-                   CASE WHEN window_7d_start + INTERVAL '168 hours' > statement_timestamp() THEN window_7d_start + INTERVAL '168 hours' END AS reset_7d_at
+            SELECT {KEY_FIELDS}
             FROM public.api_keys WHERE user_id=$1 AND id=$2 AND deleted_at IS NULL
-        ) AS data"#, &[&owner,&id]).await.map_err(database_error)? else {
+        ) AS data"#
+    );
+    let Some(row) = tx
+        .query_opt(&query, &[&owner, &id])
+        .await
+        .map_err(database_error)?
+    else {
         tx.commit().await.map_err(database_error)?;
         return Ok(None);
     };
@@ -118,3 +115,15 @@ async fn read_key(
     tx.commit().await.map_err(database_error)?;
     Ok(Some(KeyDetail { json, group_json }))
 }
+
+pub(crate) const KEY_FIELDS: &str = r#"id, user_id, key, name, group_id, status, ip_whitelist, ip_blacklist,
+                   last_used_at, NULL::text AS last_used_ip, quota::float8, quota_used::float8,
+                   expires_at, created_at, updated_at, 0 AS current_concurrency,
+                   rate_limit_5h::float8, rate_limit_1d::float8, rate_limit_7d::float8,
+                   window_5h_start, window_1d_start, window_7d_start,
+                   CASE WHEN window_5h_start + INTERVAL '5 hours' > statement_timestamp() THEN usage_5h::float8 ELSE 0 END AS usage_5h,
+                   CASE WHEN window_1d_start + INTERVAL '24 hours' > statement_timestamp() THEN usage_1d::float8 ELSE 0 END AS usage_1d,
+                   CASE WHEN window_7d_start + INTERVAL '168 hours' > statement_timestamp() THEN usage_7d::float8 ELSE 0 END AS usage_7d,
+                   CASE WHEN window_5h_start + INTERVAL '5 hours' > statement_timestamp() THEN window_5h_start + INTERVAL '5 hours' END AS reset_5h_at,
+                   CASE WHEN window_1d_start + INTERVAL '24 hours' > statement_timestamp() THEN window_1d_start + INTERVAL '24 hours' END AS reset_1d_at,
+                   CASE WHEN window_7d_start + INTERVAL '168 hours' > statement_timestamp() THEN window_7d_start + INTERVAL '168 hours' END AS reset_7d_at"#;
