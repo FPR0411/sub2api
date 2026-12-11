@@ -103,6 +103,12 @@ pub enum UsageAnalytics<'a> {
     Stats,
     Trend(&'a str),
     Models,
+    Snapshot {
+        granularity: &'a str,
+        include_trend: bool,
+        include_models: bool,
+        include_groups: bool,
+    },
 }
 
 impl LocalStore {
@@ -519,6 +525,22 @@ async fn usage_analytics(
         UsageAnalytics::Stats => stats(&tx, &params).await?,
         UsageAnalytics::Trend(granularity) => trend(&tx, &params, granularity).await?,
         UsageAnalytics::Models => models(&tx, &params).await?,
+        UsageAnalytics::Snapshot {
+            granularity,
+            include_trend,
+            include_models,
+            include_groups,
+        } => {
+            snapshot(
+                &tx,
+                &params,
+                granularity,
+                include_trend,
+                include_models,
+                include_groups,
+            )
+            .await?
+        }
     };
     if serde_json::to_vec(&data)
         .map_err(|_| UsageListError::DataLimit)?
@@ -688,6 +710,90 @@ async fn models(
         "end_date": first.get::<_, &str>("end_date"),
         "models": models,
     }))
+}
+
+async fn snapshot(
+    tx: &deadpool_postgres::Transaction<'_>,
+    params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    granularity: &str,
+    include_trend: bool,
+    include_models: bool,
+    include_groups: bool,
+) -> Result<Value, UsageListError> {
+    use tokio_postgres::types::Type;
+
+    // This query uses only the range parameters ($10 through $14).
+    let metadata_params = params[9..]
+        .iter()
+        .copied()
+        .zip([Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::BOOL])
+        .collect::<Vec<_>>();
+    let range = ANALYTICS_RANGE
+        .replace("$10", "$1")
+        .replace("$11", "$2")
+        .replace("$12", "$3")
+        .replace("$13", "$4")
+        .replace("$14", "$5");
+    let metadata = tx.query_typed_one(
+        &format!(r#"{range}
+                   SELECT {ANALYTICS_LABELS},
+                          to_char(transaction_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') AS generated_at
+                   FROM bounds CROSS JOIN zone"#),
+        &metadata_params,
+    ).await.map_err(database_error)?;
+    let mut data = json!({
+        "generated_at": metadata.get::<_, &str>("generated_at"),
+        "start_date": metadata.get::<_, &str>("start_date"),
+        "end_date": metadata.get::<_, &str>("end_date"),
+        "granularity": granularity,
+    });
+    if include_trend {
+        let mut series = trend(tx, params, granularity).await?;
+        data["trend"] = series["trend"].take();
+    }
+    if include_models {
+        let mut series = models(tx, params).await?;
+        data["models"] = series["models"].take();
+    }
+    if include_groups {
+        data["groups"] = groups(tx, params).await?;
+    }
+    Ok(data)
+}
+
+async fn groups(
+    tx: &deadpool_postgres::Transaction<'_>,
+    params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+) -> Result<Value, UsageListError> {
+    let rows = tx.query(
+        &format!(r#"{ANALYTICS_RANGE}, grouped AS (
+                       SELECT group_id, {ANALYTICS_TOTALS}
+                       {FILTERS} {ANALYTICS_DATE_FILTER}
+                       GROUP BY group_id ORDER BY tokens DESC, group_id NULLS FIRST LIMIT 1001
+                   )
+                   SELECT COALESCE(grouped.group_id,0) AS group_id, COALESCE(g.name,'') AS group_name,
+                          grouped.requests, grouped.tokens, grouped.cost, grouped.actual_cost
+                   FROM grouped LEFT JOIN public.groups g ON g.id=grouped.group_id
+                   ORDER BY grouped.tokens DESC, grouped.group_id NULLS FIRST"#),
+        params,
+    ).await.map_err(database_error)?;
+    if rows.len() > 1000 {
+        return Err(UsageListError::DataLimit);
+    }
+    Ok(Value::Array(
+        rows.iter()
+            .map(|row| {
+                json!({
+                    "group_id": row.get::<_, i64>("group_id"),
+                    "group_name": row.get::<_, &str>("group_name"),
+                    "requests": row.get::<_, i64>("requests"),
+                    "total_tokens": row.get::<_, i64>("tokens"),
+                    "cost": row.get::<_, f64>("cost"),
+                    "actual_cost": row.get::<_, f64>("actual_cost"),
+                })
+            })
+            .collect(),
+    ))
 }
 
 fn project_analytics_totals(row: &tokio_postgres::Row) -> Value {

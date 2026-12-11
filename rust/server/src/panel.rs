@@ -638,10 +638,34 @@ pub(super) async fn read_usage_models(
     read_usage_analytics(&state, request, UsageAnalyticsRoute::Models).await
 }
 
+pub(super) async fn read_usage_snapshot(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    read_usage_analytics(&state, request, UsageAnalyticsRoute::Snapshot).await
+}
+
+fn usage_snapshot_flag(
+    args: &BTreeMap<String, String>,
+    key: &str,
+    default: bool,
+    error_message: &'static str,
+) -> Result<bool, &'static str> {
+    let raw = args.get(key).map_or("", String::as_str);
+    if raw.trim().is_empty() {
+        return Ok(default);
+    }
+    if raw != raw.trim() {
+        return Err(error_message);
+    }
+    usage_bool(raw, error_message).map(|flag| flag.unwrap_or(default))
+}
+
 enum UsageAnalyticsRoute {
     Stats,
     Trend,
     Models,
+    Snapshot,
 }
 
 async fn read_usage_analytics(
@@ -686,6 +710,43 @@ async fn read_usage_analytics(
                 );
             }
             UsageAnalytics::Models
+        }
+        UsageAnalyticsRoute::Snapshot => {
+            let granularity = match args.get("granularity").map(|value| value.trim()) {
+                Some("hour") => "hour",
+                _ => "day",
+            };
+            let flags = [
+                (
+                    "include_trend",
+                    true,
+                    "Invalid include_trend value, use true or false",
+                ),
+                (
+                    "include_model_stats",
+                    true,
+                    "Invalid include_model_stats value, use true or false",
+                ),
+                (
+                    "include_group_stats",
+                    false,
+                    "Invalid include_group_stats value, use true or false",
+                ),
+            ];
+            let mut enabled = [false; 3];
+            for (enabled, (key, default, message)) in enabled.iter_mut().zip(flags) {
+                match usage_snapshot_flag(&args, key, default, message) {
+                    Ok(flag) => *enabled = flag,
+                    Err(message) => return handler_error(StatusCode::BAD_REQUEST, 400, message),
+                }
+            }
+            let [include_trend, include_models, include_groups] = enabled;
+            UsageAnalytics::Snapshot {
+                granularity,
+                include_trend,
+                include_models,
+                include_groups,
+            }
         }
     };
     let period = args.get("period").map_or("", String::as_str);

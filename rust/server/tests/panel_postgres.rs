@@ -2389,6 +2389,123 @@ async fn usage_dashboard_models_groups_requested_models_and_hides_account_cost()
 
 #[tokio::test]
 #[ignore = "requires opted-in disposable PostgreSQL"]
+async fn usage_dashboard_snapshot_shares_the_range_and_respects_section_flags() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let (other, _, _) = f.user("user").await;
+    let token = signed_token(owner, &email, "user", version);
+    let (key, account) = usage_dependencies(&mut f, owner, 0).await;
+    let (other_key, other_account) = usage_dependencies(&mut f, other, 1).await;
+    let group_name = format!("{}-snapshot-group", f.prefix);
+    let group: i64 =
+        f.db.query_one(
+            "INSERT INTO public.groups(name) VALUES($1) RETURNING id",
+            &[&group_name],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    for model in ["snapshot-grouped", "snapshot-none"] {
+        insert_usage(&f, owner, key, account, model, 0.0).await;
+    }
+    insert_usage(&f, other, other_key, other_account, "snapshot-foreign", 0.0).await;
+    f.db.execute(
+        "UPDATE public.usage_logs SET created_at='2026-01-05 04:00:00+00',
+          group_id=CASE WHEN requested_model='snapshot-none' THEN NULL ELSE $3::bigint END,
+          input_tokens=CASE WHEN requested_model='snapshot-grouped' THEN 20 ELSE 11 END
+         WHERE user_id IN ($1,$2)",
+        &[&owner, &other, &group],
+    )
+    .await
+    .unwrap();
+    f.db.execute(
+        "UPDATE public.groups SET deleted_at=NOW() WHERE id=$1",
+        &[&group],
+    )
+    .await
+    .unwrap();
+
+    let args = "start_date=2026-01-05&end_date=2026-01-05&timezone=UTC";
+    let url = format!("/api/v1/usage/dashboard/snapshot-v2?{args}");
+    let snapshot = get(&format!("{url}&granularity=%20hour%20"), &token).await;
+    let trend = get(
+        &format!("/api/v1/usage/dashboard/trend?{args}&granularity=hour"),
+        &token,
+    )
+    .await;
+    let models = get(&format!("/api/v1/usage/dashboard/models?{args}"), &token).await;
+    let groups = get(
+        &format!(
+            "{url}&include_trend=0&include_model_stats=F&include_group_stats=T&granularity=month"
+        ),
+        &token,
+    )
+    .await;
+    let metadata = get(
+        &format!("{url}&include_trend=false&include_model_stats=false"),
+        &token,
+    )
+    .await;
+    let empty = get(
+        &format!("{url}&include_group_stats=true&model=missing"),
+        &token,
+    )
+    .await;
+    let bad_flag = get(&format!("{url}&include_trend=%20true%20"), &token).await;
+    let foreign = get(
+        &format!("{url}&include_trend=false&include_model_stats=false&api_key_id={other_key}"),
+        &token,
+    )
+    .await;
+    f.cleanup().await;
+    f.db.execute("DELETE FROM public.groups WHERE id=$1", &[&group])
+        .await
+        .unwrap();
+
+    assert_eq!(snapshot.0, StatusCode::OK, "{}", snapshot.1);
+    assert_eq!(trend.0, StatusCode::OK);
+    assert_eq!(models.0, StatusCode::OK);
+    let data = &snapshot.1["data"];
+    assert_eq!(data["granularity"], "hour");
+    assert_eq!(data["start_date"], "2026-01-05");
+    assert_eq!(data["end_date"], "2026-01-05");
+    let generated_at = data["generated_at"].as_str().unwrap();
+    assert!(chrono::DateTime::parse_from_rfc3339(generated_at).is_ok());
+    assert_eq!(generated_at.len(), 20);
+    assert!(generated_at.ends_with('Z'));
+    assert_eq!(data["trend"], trend.1["data"]["trend"]);
+    assert_eq!(data["models"], models.1["data"]["models"]);
+    assert!(data.get("groups").is_none());
+    assert_eq!(groups.0, StatusCode::OK);
+    let groups = &groups.1["data"];
+    assert_eq!(groups["granularity"], "day");
+    assert!(groups.get("trend").is_none());
+    assert!(groups.get("models").is_none());
+    assert_eq!(
+        groups["groups"],
+        serde_json::json!([
+            {"group_id":group,"group_name":group_name,"requests":1,"total_tokens":27,"cost":0.25,"actual_cost":0.2},
+            {"group_id":0,"group_name":"","requests":1,"total_tokens":18,"cost":0.25,"actual_cost":0.2}
+        ])
+    );
+    assert_eq!(metadata.0, StatusCode::OK);
+    assert_eq!(metadata.1["data"].as_object().unwrap().len(), 4);
+    assert_eq!(empty.0, StatusCode::OK);
+    for section in ["trend", "models", "groups"] {
+        assert_eq!(empty.1["data"][section], serde_json::json!([]));
+    }
+    assert_eq!(
+        bad_flag,
+        (
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"code":400,"message":"Invalid include_trend value, use true or false"})
+        )
+    );
+    assert_eq!(foreign.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
 async fn usage_request_and_billing_filters_include_legacy_rows() {
     let mut f = Fixture::new().await;
     let (owner, email, version) = f.user("user").await;

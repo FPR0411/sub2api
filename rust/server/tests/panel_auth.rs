@@ -34,6 +34,7 @@ async fn panel_auth_headers_have_original_string_error_envelopes_before_database
         "/api/v1/usage/stats",
         "/api/v1/usage/dashboard/trend",
         "/api/v1/usage/dashboard/models",
+        "/api/v1/usage/dashboard/snapshot-v2",
     ] {
         for (header, code, message) in [
             (None, "UNAUTHORIZED", "Authorization header is required"),
