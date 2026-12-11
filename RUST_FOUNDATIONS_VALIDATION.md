@@ -225,3 +225,7 @@ With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_post
 ## Authenticated panel rate limits — P3.10
 
 With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked panel_rate_limits_stack -- --ignored --test-threads=1` failed with HTTP 503 before implementation and passed with process-local counters. The test uses one shared router across requests and verifies authentication, a separate budget per user, the heavy budget shared across routes, the global charge on heavy rejection, the configured admin exemption and the `Retry-After` range. The serial panel suite passed **35/35**.
+
+## Self-service profile writes — P3.11
+
+With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked profile_write_preserves -- --ignored --test-threads=1` failed with HTTP 404 before implementation and passed after mounting `PUT /api/v1/user`. The fixture verifies JWT owner scope, preservation of balance and role, threshold and avatar clearing, and unchanged data after invalid avatar input. A second HTTP fixture verifies JPEG compression, stored size and SHA-256, email identity backfill and rollback of both user and avatar changes on a conflicting identity. The serial panel suite passed **37/37**. Offline workspace tests, formatting, strict Clippy and the release build passed.

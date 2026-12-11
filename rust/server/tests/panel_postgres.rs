@@ -902,11 +902,20 @@ async fn post_json(
     token: &str,
     payload: serde_json::Value,
 ) -> (StatusCode, serde_json::Value) {
+    json_request("POST", path, token, payload).await
+}
+
+async fn json_request(
+    method: &str,
+    path: &str,
+    token: &str,
+    payload: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
     let response = application(panel_config())
         .unwrap()
         .oneshot(
             Request::builder()
-                .method("POST")
+                .method(method)
                 .uri(path)
                 .header("authorization", format!("Bearer {token}"))
                 .header("content-type", "application/json")
@@ -921,6 +930,136 @@ async fn post_json(
         status,
         serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
     )
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn profile_write_preserves_unspecified_fields_and_updates_avatar_atomically() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let (other, _, _) = f.user("user").await;
+    let token = signed_token(owner, &email, "user", version);
+    let avatar_url = "https://example.invalid/avatar.png";
+    let update = json_request("PUT", "/api/v1/user", &token, serde_json::json!({
+        "username":"new name", "avatar_url":format!(" {avatar_url} "), "balance_notify_enabled":true,
+        "balance_notify_threshold":4.75,"user_id":other,"balance":999,"role":"admin"
+    })).await;
+    let invalid = json_request(
+        "PUT",
+        "/api/v1/user",
+        &token,
+        serde_json::json!({
+            "username":"must roll back", "avatar_url":"javascript:alert(1)"
+        }),
+    )
+    .await;
+    let persisted = get("/api/v1/user/profile", &token).await;
+    let clear = json_request(
+        "PUT",
+        "/api/v1/user",
+        &token,
+        serde_json::json!({
+            "username":null,"avatar_url":"  ","balance_notify_threshold":0
+        }),
+    )
+    .await;
+    let avatar_rows: i64 =
+        f.db.query_one(
+            "SELECT count(*) FROM public.user_avatars WHERE user_id=$1",
+            &[&owner],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let other_name: String =
+        f.db.query_one("SELECT username FROM public.users WHERE id=$1", &[&other])
+            .await
+            .unwrap()
+            .get(0);
+    f.db.execute(
+        "DELETE FROM public.audit_logs WHERE actor_user_id=$1 AND action='user.update'",
+        &[&owner],
+    )
+    .await
+    .unwrap();
+    f.cleanup().await;
+    assert_eq!(update.0, StatusCode::OK, "{}", update.1);
+    assert_eq!(update.1["data"]["username"], "new name");
+    assert_eq!(update.1["data"]["email"], email);
+    assert_eq!(update.1["data"]["role"], "user");
+    assert_eq!(update.1["data"]["balance"], 12.5);
+    assert_eq!(update.1["data"]["avatar_url"], avatar_url);
+    assert_eq!(update.1["data"]["balance_notify_enabled"], true);
+    assert_eq!(update.1["data"]["balance_notify_threshold"], 4.75);
+    assert_eq!(invalid.0, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid.1["reason"], "AVATAR_INVALID");
+    assert_eq!(persisted.1, update.1);
+    assert_eq!(clear.0, StatusCode::OK);
+    assert_eq!(clear.1["data"]["username"], "new name");
+    assert_eq!(clear.1["data"]["balance_notify_enabled"], true);
+    assert!(clear.1["data"]["balance_notify_threshold"].is_null());
+    assert!(clear.1["data"].get("avatar_url").is_none());
+    assert_eq!(avatar_rows, 0);
+    assert_eq!(other_name, "panel-user-1");
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn profile_write_compresses_inline_avatar_and_rolls_back_identity_conflict() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use sha2::{Digest, Sha256};
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let (other, other_email, other_version) = f.user("user").await;
+    let token = signed_token(owner, &email, "user", version);
+    let other_token = signed_token(other, &other_email, "user", other_version);
+    // A deterministic textured PNG crosses the inline compression threshold.
+    let mut seed = 13u32;
+    let source = image::RgbImage::from_fn(112, 112, |_, _| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let color = seed.to_be_bytes();
+        image::Rgb([color[0], color[1], color[2]])
+    });
+    let mut png = std::io::Cursor::new(Vec::new());
+    source.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    assert!((20 * 1024 + 1..=100 * 1024).contains(&png.get_ref().len()));
+    let put = |token, payload| json_request("PUT", "/api/v1/user", token, payload);
+    let written = put(&token,serde_json::json!({"avatar_url":format!("data:image/png;base64,{}", STANDARD.encode(png.get_ref()))})).await;
+    let avatar = f.db.query_opt("SELECT storage_provider,content_type,byte_size,sha256 FROM public.user_avatars WHERE user_id=$1", &[&owner]).await.unwrap();
+    let identity = f.db.query_opt("SELECT user_id,metadata->>'source' FROM public.auth_identities WHERE provider_subject=$1", &[&email]).await.unwrap();
+    f.db.execute("INSERT INTO public.auth_identities(user_id,provider_type,provider_key,provider_subject) VALUES($1,'email','email',$2)", &[&owner,&other_email]).await.unwrap();
+    let denied = put(&other_token,serde_json::json!({"username":"rolled back","avatar_url":"https://example.invalid/rolled-back"})).await;
+    let other_row = f.db.query_one("SELECT username, (SELECT count(*) FROM public.user_avatars WHERE user_id=$1) FROM public.users WHERE id=$1", &[&other]).await.unwrap();
+    let count: i64 = f.db.query_one("SELECT count(*) FROM public.audit_logs WHERE actor_user_id IN ($1,$2) AND action='user.update'", &[&owner,&other]).await.unwrap().get(0);
+    f.db.execute(
+        "DELETE FROM public.audit_logs WHERE actor_user_id IN ($1,$2) AND action='user.update'",
+        &[&owner, &other],
+    )
+    .await
+    .unwrap();
+    f.cleanup().await;
+    assert_eq!(written.0, StatusCode::OK, "{}", written.1);
+    let url = written.1["data"]["avatar_url"].as_str().unwrap();
+    let jpeg = STANDARD
+        .decode(url.strip_prefix("data:image/jpeg;base64,").unwrap())
+        .unwrap();
+    assert!(!jpeg.is_empty() && jpeg.len() <= 20 * 1024);
+    let avatar = avatar.unwrap();
+    assert_eq!(avatar.get::<_, String>(0), "inline");
+    assert_eq!(avatar.get::<_, String>(1), "image/jpeg");
+    assert_eq!(avatar.get::<_, i32>(2) as usize, jpeg.len());
+    assert_eq!(
+        avatar.get::<_, String>(3),
+        format!("{:x}", Sha256::digest(&jpeg))
+    );
+    let identity = identity.unwrap();
+    assert_eq!(identity.get::<_, i64>(0), owner);
+    assert_eq!(identity.get::<_, String>(1), "user_repo_update");
+    assert_eq!(denied.0, StatusCode::CONFLICT);
+    assert_eq!(denied.1["reason"], "AUTH_IDENTITY_OWNERSHIP_CONFLICT");
+    assert_eq!(other_row.get::<_, String>(0), "panel-user-1");
+    assert_eq!(other_row.get::<_, i64>(1), 0);
+    assert_eq!(count, 1);
 }
 
 #[tokio::test]

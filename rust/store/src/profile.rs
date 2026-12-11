@@ -1,5 +1,8 @@
 //! Internal bounded avatar/auth-identity records, never public serialization.
-use crate::{LocalStore, QuarantinedClient, StoreError, database_error};
+use crate::{
+    LocalStore, QuarantinedClient, StoreError, database_error,
+    identity::{Identity, IdentityError, normalize_email, read_identity_row},
+};
 use std::{
     fmt,
     time::{Duration, SystemTime},
@@ -7,6 +10,7 @@ use std::{
 use tokio_postgres::{IsolationLevel, Row};
 
 pub const MAX_PROFILE_FIELD_BYTES: usize = 16 * 1024;
+pub const MAX_AVATAR_URL_BYTES: usize = 32 * 1024;
 pub const MAX_PROFILE_METADATA_BYTES: usize = 64 * 1024;
 pub const MAX_PROFILE_TOTAL_BYTES: usize = 1024 * 1024;
 pub const MAX_PROFILE_IDENTITIES: usize = 128;
@@ -53,12 +57,64 @@ redacted_debug!(StoredAuthIdentity, "StoredAuthIdentity");
 pub enum ProfileError {
     #[error("profile extras exceed resource limit")]
     DataLimit,
-    #[error("profile extras read timed out")]
+    #[error("profile operation timed out")]
     Timeout,
+    #[error("profile owner no longer active")]
+    Missing,
+    #[error("email identity belongs to another user")]
+    IdentityConflict,
+    #[error("profile update outcome not confirmed")]
+    OutcomeUnknown,
+    #[error(transparent)]
+    Identity(#[from] IdentityError),
     #[error(transparent)]
     Store(#[from] StoreError),
 }
+pub struct ProfilePatch<'a> {
+    pub username: Option<&'a str>,
+    pub balance_notify_enabled: Option<bool>,
+    pub balance_notify_threshold: Option<f64>,
+    // None keeps the stored avatar. Some(None) deletes it.
+    pub avatar: Option<Option<&'a StoredAvatar>>,
+}
+
 impl LocalStore {
+    pub async fn update_profile(
+        &self,
+        user_id: i64,
+        patch: ProfilePatch<'_>,
+    ) -> Result<(Identity, ProfileExtras), ProfileError> {
+        let _admitted = self
+            .admission
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StoreError::Busy)?;
+        let object = tokio::time::timeout(self.limits.acquire_timeout, self.pool.get())
+            .await
+            .map_err(|_| StoreError::AcquireTimeout)?
+            .map_err(|_| StoreError::Unavailable)?;
+        let mut lease = QuarantinedClient {
+            object: Some(object),
+            clean: false,
+        };
+        let client = lease.object.as_mut().expect("owned until drop");
+        let result = tokio::time::timeout(self.limits.operation_timeout, async {
+            for _ in 0..2 {
+                match update_transaction(client, user_id, &patch, self.limits.statement_timeout)
+                    .await
+                {
+                    Err(ProfileError::Store(StoreError::Database(state))) if state == "40001" => {}
+                    result => return result,
+                }
+            }
+            update_transaction(client, user_id, &patch, self.limits.statement_timeout).await
+        })
+        .await
+        .map_err(|_| ProfileError::OutcomeUnknown)??;
+        lease.clean = true;
+        Ok(result)
+    }
+
     /// Users/existence/status are intentionally a separate caller-owned lookup.
     pub async fn profile_extras_by_id(&self, user_id: i64) -> Result<ProfileExtras, ProfileError> {
         let _admitted = self
@@ -98,6 +154,114 @@ fn read_error(error: tokio_postgres::Error) -> ProfileError {
     ProfileError::Store(database_error(error))
 }
 
+async fn update_transaction(
+    client: &mut deadpool_postgres::Object,
+    user_id: i64,
+    patch: &ProfilePatch<'_>,
+    statement_timeout: Duration,
+) -> Result<(Identity, ProfileExtras), ProfileError> {
+    let tx = client
+        .build_transaction()
+        .isolation_level(IsolationLevel::RepeatableRead)
+        .start()
+        .await
+        .map_err(read_error)?;
+    tx.batch_execute(&format!(
+        "SET LOCAL search_path = pg_catalog, public; SET LOCAL statement_timeout = {};",
+        statement_timeout.as_millis(),
+    ))
+    .await
+    .map_err(read_error)?;
+    let updated = tx
+        .execute(
+            "UPDATE public.users SET username=COALESCE($2,username),
+         balance_notify_enabled=COALESCE($3,balance_notify_enabled),
+         balance_notify_threshold=CASE WHEN $4::float8 IS NULL THEN balance_notify_threshold
+             WHEN $4<=0 THEN NULL ELSE $4::numeric END,
+         updated_at=statement_timestamp()
+         WHERE id=$1 AND deleted_at IS NULL AND status='active'",
+            &[
+                &user_id,
+                &patch.username,
+                &patch.balance_notify_enabled,
+                &patch.balance_notify_threshold,
+            ],
+        )
+        .await
+        .map_err(read_error)?;
+    if updated == 0 {
+        return Err(ProfileError::Missing);
+    }
+    let user = read_identity_row(&tx, user_id).await?;
+    match patch.avatar {
+        Some(Some(avatar)) => {
+            let size = i32::try_from(avatar.byte_size).map_err(|_| ProfileError::DataLimit)?;
+            if avatar.url.len() > MAX_AVATAR_URL_BYTES {
+                return Err(ProfileError::DataLimit);
+            }
+            tx.execute(
+                "INSERT INTO public.user_avatars(user_id,storage_provider,storage_key,url,content_type,byte_size,sha256)
+                 VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(user_id) DO UPDATE SET
+                   storage_provider=EXCLUDED.storage_provider,storage_key=EXCLUDED.storage_key,
+                   url=EXCLUDED.url,content_type=EXCLUDED.content_type,byte_size=EXCLUDED.byte_size,
+                   sha256=EXCLUDED.sha256,updated_at=statement_timestamp()",
+                &[&user_id,&avatar.storage_provider,&avatar.storage_key,&avatar.url,&avatar.content_type,&size,&avatar.sha256],
+            ).await.map_err(read_error)?;
+        }
+        Some(None) => {
+            tx.execute(
+                "DELETE FROM public.user_avatars WHERE user_id=$1",
+                &[&user_id],
+            )
+            .await
+            .map_err(read_error)?;
+        }
+        None => {}
+    }
+    let subject = normalize_email(&user.email);
+    let synthetic = [
+        "@linuxdo-connect.invalid",
+        "@oidc-connect.invalid",
+        "@wechat-connect.invalid",
+        "@dingtalk-connect.invalid",
+    ];
+    if !subject.is_empty() && !synthetic.iter().any(|suffix| subject.ends_with(suffix)) {
+        tx.execute(
+            "INSERT INTO public.auth_identities(user_id,provider_type,provider_key,provider_subject,verified_at,metadata)
+             VALUES($1,'email','email',$2,statement_timestamp(),'{\"source\":\"user_repo_update\"}')
+             ON CONFLICT(provider_type,provider_key,provider_subject) DO NOTHING",
+            &[&user_id,&subject],
+        ).await.map_err(read_error)?;
+        let owner: i64 = tx
+            .query_one(
+                "SELECT user_id FROM public.auth_identities WHERE provider_type='email'
+             AND provider_key='email' AND provider_subject=$1",
+                &[&subject],
+            )
+            .await
+            .map_err(read_error)?
+            .try_get(0)
+            .map_err(read_error)?;
+        if owner != user_id {
+            return Err(ProfileError::IdentityConflict);
+        }
+    }
+    let extras = read_profile_extras(&tx, user_id).await?;
+    tx.execute(
+        "INSERT INTO public.audit_logs(actor_user_id,actor_role,auth_method,action,method,path,status_code)
+         VALUES($1,$2,'jwt','user.update','PUT','/api/v1/user',200)",
+        &[&user_id,&user.role],
+    ).await.map_err(read_error)?;
+    tx.commit().await.map_err(|error| {
+        if error.code().is_some_and(|code| code.code() == "40001") {
+            read_error(error)
+        } else {
+            ProfileError::OutcomeUnknown
+        }
+    })?;
+    Ok((user, extras))
+}
+
 async fn profile_transaction(
     client: &mut deadpool_postgres::Object,
     user_id: i64,
@@ -116,6 +280,15 @@ async fn profile_transaction(
     ))
     .await
     .map_err(read_error)?;
+    let extras = read_profile_extras(&tx, user_id).await?;
+    tx.commit().await.map_err(read_error)?;
+    Ok(extras)
+}
+
+async fn read_profile_extras(
+    tx: &deadpool_postgres::Transaction<'_>,
+    user_id: i64,
+) -> Result<ProfileExtras, ProfileError> {
     // Return only bounded scalar SIZE metadata first, never untrusted stored
     // strings/json. The same snapshot protects every subsequent content fetch.
     let avatar_sizes = tx
@@ -132,7 +305,7 @@ async fn profile_transaction(
     }
     let mut total = 0usize;
     for row in &avatar_sizes {
-        account_sizes(row, 5, None, &mut total)?;
+        account_sizes(row, 5, 2, MAX_AVATAR_URL_BYTES, &mut total)?;
     }
     let sentinel = i64::try_from(MAX_PROFILE_IDENTITIES + 1).expect("constant fits i64");
     let identity_sizes = tx
@@ -149,7 +322,7 @@ async fn profile_transaction(
         return Err(ProfileError::DataLimit);
     }
     for row in &identity_sizes {
-        account_sizes(row, 5, Some(4), &mut total)?;
+        account_sizes(row, 5, 4, MAX_PROFILE_METADATA_BYTES, &mut total)?;
     }
     let avatar = if avatar_sizes.is_empty() {
         None
@@ -211,21 +384,21 @@ async fn profile_transaction(
             })
         })
         .collect::<Result<Vec<_>, ProfileError>>()?;
-    tx.commit().await.map_err(read_error)?;
     Ok(ProfileExtras { avatar, identities })
 }
 
 fn account_sizes(
     row: &Row,
     fields: usize,
-    metadata_index: Option<usize>,
+    large_field_index: usize,
+    large_field_limit: usize,
     total: &mut usize,
 ) -> Result<(), ProfileError> {
     for index in 0..fields {
         let size = usize::try_from(row.try_get::<_, i64>(index).map_err(read_error)?)
             .map_err(|_| ProfileError::DataLimit)?;
-        let limit = if metadata_index == Some(index) {
-            MAX_PROFILE_METADATA_BYTES
+        let limit = if large_field_index == index {
+            large_field_limit
         } else {
             MAX_PROFILE_FIELD_BYTES
         };

@@ -9,8 +9,8 @@ use std::{
 use sub2api_store::{
     identity::{Identity, MAX_ALLOWED_GROUPS, MAX_IDENTITY_FIELD_BYTES},
     profile::{
-        MAX_PROFILE_FIELD_BYTES, MAX_PROFILE_IDENTITIES, MAX_PROFILE_METADATA_BYTES,
-        MAX_PROFILE_TOTAL_BYTES, ProfileExtras, StoredAuthIdentity,
+        MAX_AVATAR_URL_BYTES, MAX_PROFILE_FIELD_BYTES, MAX_PROFILE_IDENTITIES,
+        MAX_PROFILE_METADATA_BYTES, MAX_PROFILE_TOTAL_BYTES, ProfileExtras, StoredAuthIdentity,
     },
 };
 
@@ -545,12 +545,12 @@ fn validate_inputs(
         for s in [
             &a.storage_provider,
             &a.storage_key,
-            &a.url,
             &a.content_type,
             &a.sha256,
         ] {
             add(s, MAX_PROFILE_FIELD_BYTES)?;
         }
+        add(&a.url, MAX_AVATAR_URL_BYTES)?;
     }
     for r in &extras.identities {
         for s in [&r.provider_type, &r.provider_key, &r.provider_subject] {

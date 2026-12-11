@@ -25,7 +25,7 @@ use sub2api_auth::{
 use sub2api_store::{
     LocalStore,
     identity::{Identity, IdentityError},
-    profile::ProfileExtras,
+    profile::{ProfileError, ProfileExtras, ProfilePatch},
     settings::SettingsError,
 };
 
@@ -36,6 +36,7 @@ pub(super) struct Panel {
     pub(super) passwords: sub2api_auth::password::PasswordWorker,
     pub(super) auth_state: crate::refresh::AuthState,
     rate_limiter: PanelRateLimiter,
+    profile_writes: Arc<tokio::sync::Semaphore>,
 }
 
 impl Panel {
@@ -54,6 +55,7 @@ impl Panel {
                 .expect("default password limits are valid"),
             auth_state: crate::refresh::AuthState::default(),
             rate_limiter: PanelRateLimiter::default(),
+            profile_writes: Arc::new(tokio::sync::Semaphore::new(2)),
         })
     }
 }
@@ -312,8 +314,21 @@ pub(super) async fn read_profile(State(state): State<Arc<AppState>>, request: Re
             );
         }
     };
-    let run_mode = is_me.then_some(panel.run_mode.as_str());
-    let data = match crate::profile::project(&user, &extras, &settings, run_mode) {
+    profile_response(
+        &user,
+        &extras,
+        &settings,
+        is_me.then_some(panel.run_mode.as_str()),
+    )
+}
+
+fn profile_response(
+    user: &Identity,
+    extras: &ProfileExtras,
+    settings: &BTreeMap<String, String>,
+    run_mode: Option<&str>,
+) -> Response {
+    let data = match crate::profile::project(user, extras, settings, run_mode) {
         Ok(data) => data,
         Err(_) => {
             return handler_error(
@@ -328,6 +343,117 @@ pub(super) async fn read_profile(State(state): State<Arc<AppState>>, request: Re
         Json(serde_json::json!({"code":0,"message":"success","data":data})),
     )
         .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct ProfileInput {
+    username: Option<String>,
+    avatar_url: Option<String>,
+    balance_notify_enabled: Option<bool>,
+    balance_notify_threshold: Option<f64>,
+}
+
+pub(super) async fn update_profile(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    let headers = request.headers();
+    let auth = match authenticate(
+        &state,
+        headers,
+        &peer_ip(&request),
+        &user_agent(headers),
+        Scope::Global,
+    )
+    .await
+    {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let panel = state.panel.as_ref().expect("authentication requires panel");
+    let busy = || {
+        handler_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            503,
+            "Profile update unavailable",
+        )
+    };
+    let Ok(slot) = panel.profile_writes.clone().try_acquire_owned() else {
+        return busy();
+    };
+    let bytes = match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        axum::body::to_bytes(request.into_body(), 256 * 1024),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => {
+            return handler_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                413,
+                "Request body exceeds limit",
+            );
+        }
+        Err(_) => return handler_error(StatusCode::REQUEST_TIMEOUT, 408, "Request body timed out"),
+    };
+    let Ok(input) = serde_json::from_slice::<ProfileInput>(&bytes) else {
+        return handler_error(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Invalid request: malformed profile payload",
+        );
+    };
+    if input
+        .username
+        .as_ref()
+        .is_some_and(|name| name.chars().count() > 100 || name.contains('\0'))
+        || input
+            .balance_notify_threshold
+            .is_some_and(|value| value >= 1_000_000_000_000.0)
+    {
+        return handler_error(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Invalid request: profile field out of range",
+        );
+    }
+    let (avatar, _slot) = if let Some(raw) = input.avatar_url {
+        // The permit stays with the worker if the client disconnects during compression.
+        match tokio::task::spawn_blocking(move || (crate::avatar::normalize(&raw), slot)).await {
+            Ok((Ok(avatar), slot)) => (Some(avatar), slot),
+            Ok((Err(error), _)) => {
+                let (reason, message) = error.details();
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"code":400,"message":message,"reason":reason})),
+                )
+                    .into_response();
+            }
+            Err(_) => return busy(),
+        }
+    } else {
+        (None, slot)
+    };
+    let patch = ProfilePatch {
+        username: input.username.as_deref(),
+        balance_notify_enabled: input.balance_notify_enabled,
+        balance_notify_threshold: input.balance_notify_threshold,
+        avatar: avatar.as_ref().map(Option::as_ref),
+    };
+    match panel.store.update_profile(auth.user.id, patch).await {
+        Ok((user, extras)) => profile_response(&user, &extras, &auth.settings, None),
+        Err(ProfileError::Missing) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"code":404,"message":"user not found","reason":"USER_NOT_FOUND"})),
+        ).into_response(),
+        Err(ProfileError::IdentityConflict) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"code":409,"message":"auth identity already belongs to another user","reason":"AUTH_IDENTITY_OWNERSHIP_CONFLICT"})),
+        ).into_response(),
+        Err(ProfileError::OutcomeUnknown) => handler_error(StatusCode::SERVICE_UNAVAILABLE, 503, "Profile update outcome not confirmed"),
+        Err(_) => busy(),
+    }
 }
 
 fn usage_bool(value: &str, message: &'static str) -> Result<Option<bool>, &'static str> {

@@ -198,8 +198,17 @@ async fn identity_transaction(
         _ => return Err(IdentityError::Ambiguous),
     };
     let id: i64 = row.try_get(0).map_err(read_error)?;
+    let identity = read_identity_row(&tx, id).await?;
+    tx.commit().await.map_err(read_error)?;
+    Ok(identity)
+}
+
+pub(crate) async fn read_identity_row(
+    tx: &deadpool_postgres::Transaction<'_>,
+    id: i64,
+) -> Result<Identity, IdentityError> {
     // Check every variable-size field on the server BEFORE fetching its bytes.
-    // The same repeatable-read snapshot prevents a check/fetch TOCTOU race.
+    // The caller holds a repeatable-read snapshot or the updated user row lock.
     let bound = i32::try_from(MAX_IDENTITY_FIELD_BYTES).expect("constant fits i32");
     let bounded: bool = tx
         .query_one(
@@ -250,7 +259,6 @@ async fn identity_transaction(
         .iter()
         .map(|row| row.try_get(0).map_err(read_error))
         .collect::<Result<_, _>>()?;
-    tx.commit().await.map_err(read_error)?;
     Ok(identity)
 }
 
@@ -295,7 +303,7 @@ fn decode_identity(row: &Row) -> Result<Identity, IdentityError> {
     })
 }
 
-fn normalize_email(email: &str) -> String {
+pub(crate) fn normalize_email(email: &str) -> String {
     // Go strings.TrimSpace uses unicode.IsSpace, not SQL TRIM or zero-width
     // characters. Keep this explicit rather than inheriting an unrelated trim API.
     email

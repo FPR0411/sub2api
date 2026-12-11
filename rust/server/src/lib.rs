@@ -3,6 +3,7 @@
 mod api_key_gate;
 mod auth_http;
 mod available_groups;
+mod avatar;
 pub mod cli;
 mod common;
 pub mod config;
@@ -18,7 +19,7 @@ use axum::{
     body::Body,
     http::{Request, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -72,6 +73,7 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
         .route("/v1/chat/completions", post(gateway::relay))
         .route("/api/v1/auth/me", get(panel::read_profile))
         .route("/api/v1/user/profile", get(panel::read_profile))
+        .route("/api/v1/user", put(panel::update_profile))
         .route("/api/v1/usage", get(panel::read_usage_list))
         .route(
             "/api/v1/user/api-keys/{id}/usage/daily",
