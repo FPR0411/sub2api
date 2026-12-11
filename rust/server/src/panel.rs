@@ -407,12 +407,83 @@ fn usage_sort_order(value: &str) -> sub2api_store::usage_list::UsageSortOrder {
     }
 }
 
+fn usage_args(request: &Request) -> Result<BTreeMap<String, String>, &'static str> {
+    let raw = request.uri().query().unwrap_or_default();
+    if raw.len() > 8192 {
+        return Err("Query is too long");
+    }
+    let mut args = BTreeMap::new();
+    for (key, value) in form_urlencoded::parse(raw.as_bytes()) {
+        args.entry(key.into_owned())
+            .or_insert_with(|| value.into_owned());
+    }
+    Ok(args)
+}
+
+fn usage_filters(
+    args: &BTreeMap<String, String>,
+) -> Result<sub2api_store::usage_list::UsageFilters, &'static str> {
+    let arg = |key: &str| args.get(key).map_or("", String::as_str);
+    let api_key_id = if arg("api_key_id").trim().is_empty() {
+        None
+    } else {
+        match arg("api_key_id").trim().parse::<i64>() {
+            Ok(id) => Some(id),
+            Err(_) => return Err("Invalid api_key_id"),
+        }
+    };
+    let group_id = match arg("group_id").trim() {
+        "" => None,
+        value => match value.parse::<i64>() {
+            Ok(id) => Some(id).filter(|id| *id > 0),
+            Err(_) => return Err("Invalid group_id"),
+        },
+    };
+    let request_type = usage_request_type(arg("request_type"))?;
+    let stream = if request_type.is_some() {
+        None
+    } else {
+        usage_bool(arg("stream"), "Invalid stream value, use true or false")?
+    };
+    let native_compaction_v2 = usage_bool(
+        arg("native_compaction_v2"),
+        "Invalid native_compaction_v2 value, use true or false",
+    )?;
+    let billing_type = match arg("billing_type").trim() {
+        "" => None,
+        value => match value.parse::<i8>() {
+            Ok(value) => Some(i16::from(value)),
+            Err(_) => return Err("Invalid billing_type"),
+        },
+    };
+    let billing_mode = usage_billing_mode(arg("billing_mode"))?;
+    let start_date = usage_date(arg("start_date"), "start_date")?;
+    let end_date = usage_date(arg("end_date"), "end_date")?;
+    let timezone = args
+        .get("timezone")
+        .filter(|value| !value.is_empty())
+        .cloned();
+    Ok(sub2api_store::usage_list::UsageFilters {
+        model: (!arg("model").trim().is_empty()).then(|| arg("model").trim().to_owned()),
+        api_key_id,
+        group_id,
+        request_type,
+        stream,
+        native_compaction_v2,
+        billing_type,
+        billing_mode,
+        start_date,
+        end_date,
+        timezone,
+    })
+}
+
 /// List a page of the authenticated user's usage rows.
 pub(super) async fn read_usage_list(
     State(state): State<Arc<AppState>>,
     request: Request,
 ) -> Response {
-    use sub2api_store::usage_list::{MAX_PAGE_SIZE, UsageListError, UsagePageQuery};
+    use sub2api_store::usage_list::{MAX_PAGE_SIZE, UsagePageQuery};
 
     let headers = request.headers().clone();
     let peer = peer_ip(&request);
@@ -421,15 +492,10 @@ pub(super) async fn read_usage_list(
         Ok(auth) => auth,
         Err(response) => return response,
     };
-    let raw = request.uri().query().unwrap_or_default();
-    if raw.len() > 8192 {
-        return handler_error(StatusCode::BAD_REQUEST, 400, "Query is too long");
-    }
-    let mut args = BTreeMap::new();
-    for (key, value) in form_urlencoded::parse(raw.as_bytes()) {
-        args.entry(key.into_owned())
-            .or_insert_with(|| value.into_owned());
-    }
+    let args = match usage_args(&request) {
+        Ok(args) => args,
+        Err(message) => return handler_error(StatusCode::BAD_REQUEST, 400, message),
+    };
     if args.keys().any(|key| {
         !matches!(
             key.as_str(),
@@ -479,80 +545,17 @@ pub(super) async fn read_usage_list(
     let size = positive(raw_size)
         .filter(|n| *n <= MAX_PAGE_SIZE)
         .unwrap_or(20);
-    let api_key_id = if arg("api_key_id").trim().is_empty() {
-        None
-    } else {
-        match arg("api_key_id").trim().parse::<i64>() {
-            Ok(id) => Some(id),
-            Err(_) => return handler_error(StatusCode::BAD_REQUEST, 400, "Invalid api_key_id"),
-        }
-    };
-    let group_id = match arg("group_id").trim() {
-        "" => None,
-        value => match value.parse::<i64>() {
-            Ok(id) => Some(id).filter(|id| *id > 0),
-            Err(_) => return handler_error(StatusCode::BAD_REQUEST, 400, "Invalid group_id"),
-        },
-    };
-    let request_type = match usage_request_type(arg("request_type")) {
-        Ok(value) => value,
+    let filters = match usage_filters(&args) {
+        Ok(filters) => filters,
         Err(message) => return handler_error(StatusCode::BAD_REQUEST, 400, message),
     };
-    let stream = if request_type.is_some() {
-        None
-    } else {
-        match usage_bool(arg("stream"), "Invalid stream value, use true or false") {
-            Ok(value) => value,
-            Err(message) => return handler_error(StatusCode::BAD_REQUEST, 400, message),
-        }
-    };
-    let native_compaction_v2 = match usage_bool(
-        arg("native_compaction_v2"),
-        "Invalid native_compaction_v2 value, use true or false",
-    ) {
-        Ok(value) => value,
-        Err(message) => return handler_error(StatusCode::BAD_REQUEST, 400, message),
-    };
-    let billing_type = match arg("billing_type").trim() {
-        "" => None,
-        value => match value.parse::<i8>() {
-            Ok(value) => Some(i16::from(value)),
-            Err(_) => return handler_error(StatusCode::BAD_REQUEST, 400, "Invalid billing_type"),
-        },
-    };
-    let billing_mode = match usage_billing_mode(arg("billing_mode")) {
-        Ok(value) => value,
-        Err(message) => return handler_error(StatusCode::BAD_REQUEST, 400, message),
-    };
-    let start_date = match usage_date(arg("start_date"), "start_date") {
-        Ok(value) => value,
-        Err(message) => return handler_error(StatusCode::BAD_REQUEST, 400, message),
-    };
-    let end_date = match usage_date(arg("end_date"), "end_date") {
-        Ok(value) => value,
-        Err(message) => return handler_error(StatusCode::BAD_REQUEST, 400, message),
-    };
-    let timezone = args
-        .get("timezone")
-        .filter(|value| !value.is_empty())
-        .cloned();
     let sort_by = usage_sort_by(args.get("sort_by").map(String::as_str));
     let sort_order = usage_sort_order(arg("sort_order"));
     let page = positive(arg("page")).unwrap_or(1).min(i64::MAX / size);
     let query = UsagePageQuery {
         limit: size,
         offset: (page - 1) * size,
-        model: (!arg("model").trim().is_empty()).then(|| arg("model").trim().to_owned()),
-        api_key_id,
-        group_id,
-        request_type,
-        stream,
-        native_compaction_v2,
-        billing_type,
-        billing_mode,
-        start_date,
-        end_date,
-        timezone,
+        filters,
         sort_by,
         sort_order,
     };
@@ -589,21 +592,65 @@ pub(super) async fn read_usage_list(
             )
                 .into_response()
         }
-        Err(UsageListError::ApiKeyNotFound) => (
+        Err(error) => usage_read_error(error, "Failed to list usage records"),
+    }
+}
+
+fn usage_read_error(
+    error: sub2api_store::usage_list::UsageListError,
+    message: &'static str,
+) -> Response {
+    use sub2api_store::usage_list::UsageListError;
+
+    match error {
+        UsageListError::ApiKeyNotFound => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"code":404,"message":"api key not found","reason":"API_KEY_NOT_FOUND"})),
         )
             .into_response(),
-        Err(UsageListError::ForeignApiKey) => handler_error(
+        UsageListError::ForeignApiKey => handler_error(
             StatusCode::FORBIDDEN,
             403,
             "Not authorized to access this API key's usage records",
         ),
-        Err(_) => handler_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            500,
-            "Failed to list usage records",
-        ),
+        _ => handler_error(StatusCode::INTERNAL_SERVER_ERROR, 500, message),
+    }
+}
+
+pub(super) async fn read_usage_stats(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    let headers = request.headers();
+    let auth = match authenticate(&state, headers, &peer_ip(&request), &user_agent(headers)).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let args = match usage_args(&request) {
+        Ok(args) => args,
+        Err(message) => return handler_error(StatusCode::BAD_REQUEST, 400, message),
+    };
+    let filters = match usage_filters(&args) {
+        Ok(filters) => filters,
+        Err(message) => return handler_error(StatusCode::BAD_REQUEST, 400, message),
+    };
+    let Some(panel) = state.panel.as_ref() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "Panel backend is not configured",
+        );
+    };
+    let period = args.get("period").map_or("", String::as_str);
+    match panel
+        .store
+        .user_usage_stats(auth.user.id, filters, period)
+        .await
+    {
+        Ok(data) => {
+            Json(serde_json::json!({"code":0,"message":"success","data":data})).into_response()
+        }
+        Err(error) => usage_read_error(error, "Failed to load usage statistics"),
     }
 }
 
@@ -615,8 +662,8 @@ pub(super) async fn read_usage_detail(
 ) -> Response {
     use sub2api_store::usage_list::UsageListError;
 
-    // These static paths are reserved by Go for endpoints still pending in Rust.
-    if matches!(path.as_str(), "stats" | "errors") {
+    // Go reserves this static path for the usage errors endpoint.
+    if path == "errors" {
         return StatusCode::NOT_FOUND.into_response();
     }
     let headers = request.headers();

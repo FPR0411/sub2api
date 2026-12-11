@@ -181,3 +181,7 @@ The full serial panel suite (`cargo test -p sub2api-server --test panel_postgres
 With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked usage_detail_returns_only -- --ignored --test-threads=1` failed with HTTP 404 for the owned record and then passed after implementing the route. Coverage includes requested and final models, scalar values, omitted private fields and list relations, and Go-compatible error envelopes for malformed, missing and foreign IDs.
 
 The serial panel suite passed **24/24** and `cargo test -p sub2api-server --test panel_auth --offline --locked` passed **3/3**, including authentication before usage ID parsing. Workspace tests, `cargo fmt --all --check`, strict all-target Clippy and the release server build passed.
+
+## User usage statistics — P3.5
+
+With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked usage_stats_aggregates -- --ignored --test-threads=1` failed with HTTP 404 and passed after the route was implemented. The test covers owner isolation, exact token and cost sums, null durations, empty results, requested-model and API key filters, the `week` upper bound, and inclusive local dates in `America/Los_Angeles`. The serial panel suite passed **25/25**.

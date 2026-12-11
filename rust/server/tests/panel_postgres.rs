@@ -2133,7 +2133,7 @@ async fn usage_detail_returns_only_the_owned_row_or_the_go_error_envelope() {
     let foreign = get(&format!("/api/v1/usage/{other_id}"), &token).await;
     let bad = get("/api/v1/usage/9223372036854775808", &token).await;
     let zero = get("/api/v1/usage/0", &token).await;
-    let stats = get("/api/v1/usage/stats", &token).await;
+    let errors = get("/api/v1/usage/errors", &token).await;
     f.cleanup().await;
     f.db.execute("DELETE FROM public.channels WHERE id=$1", &[&channel])
         .await
@@ -2184,7 +2184,83 @@ async fn usage_detail_returns_only_the_owned_row_or_the_go_error_envelope() {
             serde_json::json!({"code":400,"message":"Invalid usage ID"})
         )
     );
-    assert_eq!(stats.0, StatusCode::NOT_FOUND);
+    assert_eq!(errors.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn usage_stats_aggregates_owned_rows_with_go_dates_and_public_endpoints() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let (other, _, _) = f.user("user").await;
+    let token = signed_token(owner, &email, "user", version);
+    let (key, account) = usage_dependencies(&mut f, owner, 0).await;
+    let (other_key, other_account) = usage_dependencies(&mut f, other, 1).await;
+    for name in [
+        "stats-main",
+        "stats-second",
+        "stats-unknown",
+        "stats-before",
+        "stats-after",
+        "stats-recent",
+        "stats-future",
+    ] {
+        insert_usage(&f, owner, key, account, name, 0.0).await;
+    }
+    insert_usage(&f, other, other_key, other_account, "stats-other", 0.0).await;
+    f.db.execute(
+        "UPDATE public.usage_logs SET created_at=CASE requested_model
+           WHEN 'stats-before' THEN '2026-01-05 07:59:59+00'::timestamptz
+           WHEN 'stats-after' THEN '2026-01-06 08:00:00+00'::timestamptz
+           WHEN 'stats-recent' THEN NOW()-INTERVAL '2 days'
+           WHEN 'stats-future' THEN NOW()+INTERVAL '1 hour'
+           ELSE '2026-01-05 08:00:00+00'::timestamptz END,
+         inbound_endpoint=CASE requested_model WHEN 'stats-unknown' THEN '   ' ELSE ' /v1/chat/completions ' END,
+         upstream_endpoint='/private/upstream', cache_creation_tokens=2,cache_read_tokens=3,
+         duration_ms=CASE requested_model WHEN 'stats-main' THEN 120 WHEN 'stats-second' THEN 240 END,
+         model='shared-mapped-model' WHERE user_id IN ($1,$2)",
+        &[&owner, &other],
+    ).await.unwrap();
+
+    let range = "/api/v1/usage/stats?start_date=2026-01-05&end_date=2026-01-05&timezone=America%2FLos_Angeles";
+    let full = get(range, &token).await;
+    let filtered = get(&format!("{range}&model=stats-main&request_type=stream&stream=false&billing_mode=token&api_key_id={key}&user_id={other}"), &token).await;
+    let empty = get(&format!("{range}&model=shared-mapped-model"), &token).await;
+    let week = get("/api/v1/usage/stats?period=week&timezone=UTC", &token).await;
+    let foreign = get(&format!("{range}&api_key_id={other_key}"), &token).await;
+    let bad = get("/api/v1/usage/stats?start_date=2026-02-30", &token).await;
+    f.cleanup().await;
+
+    assert_eq!(full.0, StatusCode::OK);
+    assert_eq!(
+        full.1,
+        serde_json::json!({"code":0,"message":"success","data":{
+            "total_requests":3,"total_input_tokens":33,"total_output_tokens":21,
+            "total_cache_tokens":15,"total_cache_creation_tokens":6,"total_cache_read_tokens":9,
+            "total_tokens":69,"total_cost":0.75,"total_actual_cost":0.6,"average_duration_ms":180.0,
+            "endpoints":[
+                {"endpoint":"/v1/chat/completions","requests":2,"total_tokens":46,"cost":0.5,"actual_cost":0.4},
+                {"endpoint":"unknown","requests":1,"total_tokens":23,"cost":0.25,"actual_cost":0.2}
+            ]
+        }})
+    );
+    assert_eq!(filtered.0, StatusCode::OK);
+    assert_eq!(filtered.1["data"]["total_requests"], 1);
+    assert_eq!(filtered.1["data"]["average_duration_ms"], 120.0);
+    assert_eq!(empty.0, StatusCode::OK);
+    assert_eq!(empty.1["data"]["total_requests"], 0);
+    assert_eq!(empty.1["data"]["average_duration_ms"], 0.0);
+    assert!(empty.1["data"].get("endpoints").is_none());
+    assert_eq!(week.0, StatusCode::OK);
+    assert_eq!(week.1["data"]["total_requests"], 1);
+    assert_eq!(foreign.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        bad,
+        (
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"code":400,"message":"Invalid start_date format, use YYYY-MM-DD"})
+        )
+    );
 }
 
 #[tokio::test]

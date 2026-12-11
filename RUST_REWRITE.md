@@ -40,7 +40,7 @@ Work is tracked by **closed deliverables**, not by edits or test-count percentag
 | P0 — frozen baseline and compatibility ledger | Pin the exact Go/Vue baseline; enumerate endpoint patterns and feature families; record current Rust route coverage, major config families and data/migration risks. | **Closed** — source identity checked against the pinned commit; current route delta and config/data boundaries recorded in `RUST_FEATURE_MATRIX.md`. |
 | P1 — bounded runtime foundation | Safe experimental config, bounded request/response/SSE handling, admission/cancellation and deterministic loopback mock behavior; explicitly keep production relay off. | **Closed for this boundary** — the loopback/mock path is tested. Slow-connection and whole-service hardening are intentionally reserved for P7, not silently treated as done. |
 | P2 — PostgreSQL compatibility substrate | Original migration semantics and reusable bounded DB/repository/transaction primitives verified with disposable PostgreSQL; no production data or rollout claim. | **Closed for this substrate only** — all 306 original SQL migrations and focused store primitives have local test evidence. Application startup migration, remote-DB/TLS policy and existing-data rollout remain P7 gates. |
-| P3 — identity and user self-service APIs | Complete each authenticated user workflow against original ownership, DTO, pagination, errors and persistence contracts; close one endpoint family before advancing. | **In progress** — auth/profile, key and group routes are partial; P3.1 is closed, with P3.2 as the sole active cursor. |
+| P3 — identity and user self-service APIs | Complete each authenticated user workflow against original ownership, DTO, pagination, errors and persistence contracts; close one endpoint family before advancing. | **In progress** — auth/profile, key and group routes are partial. Usage list, detail and summary statistics have closed their local checks. P3.6a is active. |
 | P4 — durable usage and billing integration | Join provider usage extraction to idempotent PostgreSQL settlement, usage-log writes, retry/reconciliation and quota/window updates; prove no billable work is silently lost. | Not started end-to-end — tested billing repository primitives are not connected to HTTP requests. |
 | P5 — account scheduling and production provider gateway | Account selection/locks/failover, credentials and OAuth refresh, then protocol/provider adapters behind the P4 billing gate. No real provider calls during tests. | Not started — current gateway is loopback mock only. |
 | P6 — remaining user/admin/business surface | Finish user APIs, admin scopes and workflows, subscriptions, payment, monitoring, audit, backup, MCP/plugin and background-job parity, or document any deliberate unsupported capability. | Not started. |
@@ -86,9 +86,13 @@ The list returns owned API key and subscription relations and localizes the hist
 
 `GET /api/v1/usage/:id` follows Go's 400, 404 and 403 responses for malformed, missing and foreign records. A read-only snapshot checks the owner before reading the record and its channel configuration. The detail reuses the scalar and response-model projection with Go's detail DTO shape. The serial panel PostgreSQL suite passed 24/24.
 
-### Active slice — P3.5 user usage statistics
+### Closed slice — P3.5 user usage statistics
 
-Port `GET /api/v1/usage/stats` with the list's owner and request filters, Go's period and timezone defaults, and public inbound-endpoint totals. Verify aggregate arithmetic, empty responses and omission of upstream and account costs before moving to dashboard endpoints.
+`GET /api/v1/usage/stats` shares the list's owner and request filters and adds Go's date and period defaults. It returns request, token, cost, duration and inbound endpoint totals. The serial panel suite passed 25/25. The Rust endpoint bounds the response to 1000 distinct inbound endpoints and 1 MiB of JSON.
+
+### Active slice — P3.6a usage dashboard trend
+
+Port `GET /api/v1/usage/dashboard/trend`, using the statistics range and filters. Verify dashboard date labels, bucket formats, owner scope and empty responses before adding model and group aggregates and the bundled snapshot.
 
 ## Delivery gates
 

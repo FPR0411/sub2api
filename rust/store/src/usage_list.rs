@@ -27,6 +27,13 @@ pub enum UsageSortOrder {
 pub struct UsagePageQuery {
     pub limit: i64,
     pub offset: i64,
+    pub filters: UsageFilters,
+    pub sort_by: UsageSortBy,
+    pub sort_order: UsageSortOrder,
+}
+
+#[derive(Clone, Debug)]
+pub struct UsageFilters {
     pub model: Option<String>,
     pub api_key_id: Option<i64>,
     pub group_id: Option<i64>,
@@ -38,8 +45,28 @@ pub struct UsagePageQuery {
     pub start_date: Option<String>,
     pub end_date: Option<String>,
     pub timezone: Option<String>,
-    pub sort_by: UsageSortBy,
-    pub sort_order: UsageSortOrder,
+}
+
+impl UsageFilters {
+    fn params<'a>(
+        &'a self,
+        user_id: &'a i64,
+    ) -> [&'a (dyn tokio_postgres::types::ToSql + Sync); 12] {
+        [
+            user_id,
+            &self.model,
+            &self.api_key_id,
+            &self.group_id,
+            &self.request_type,
+            &self.stream,
+            &self.native_compaction_v2,
+            &self.billing_type,
+            &self.billing_mode,
+            &self.start_date,
+            &self.end_date,
+            &self.timezone,
+        ]
+    }
 }
 
 pub struct UsagePage {
@@ -73,15 +100,10 @@ pub enum UsageListError {
 }
 
 impl LocalStore {
-    pub async fn user_usage_page(
+    async fn usage_client(
         &self,
-        user_id: i64,
-        query: UsagePageQuery,
-    ) -> Result<UsagePage, UsageListError> {
-        if user_id <= 0 || !(1..=MAX_PAGE_SIZE).contains(&query.limit) || query.offset < 0 {
-            return Err(UsageListError::DataLimit);
-        }
-        let _admitted = self
+    ) -> Result<(tokio::sync::OwnedSemaphorePermit, QuarantinedClient), UsageListError> {
+        let admitted = self
             .admission
             .clone()
             .try_acquire_owned()
@@ -90,10 +112,22 @@ impl LocalStore {
             .await
             .map_err(|_| StoreError::AcquireTimeout)?
             .map_err(|_| StoreError::Unavailable)?;
-        let mut lease = QuarantinedClient {
+        let lease = QuarantinedClient {
             object: Some(object),
             clean: false,
         };
+        Ok((admitted, lease))
+    }
+
+    pub async fn user_usage_page(
+        &self,
+        user_id: i64,
+        query: UsagePageQuery,
+    ) -> Result<UsagePage, UsageListError> {
+        if user_id <= 0 || !(1..=MAX_PAGE_SIZE).contains(&query.limit) || query.offset < 0 {
+            return Err(UsageListError::DataLimit);
+        }
+        let (_admitted, mut lease) = self.usage_client().await?;
         let result = tokio::time::timeout(
             self.limits.operation_timeout,
             list(
@@ -112,21 +146,38 @@ impl LocalStore {
         );
         result
     }
+    pub async fn user_usage_stats(
+        &self,
+        user_id: i64,
+        filters: UsageFilters,
+        period: &str,
+    ) -> Result<Value, UsageListError> {
+        if user_id <= 0 {
+            return Err(UsageListError::DataLimit);
+        }
+        let (_admitted, mut lease) = self.usage_client().await?;
+        let result = tokio::time::timeout(
+            self.limits.operation_timeout,
+            stats(
+                lease.object.as_mut().expect("owned until drop"),
+                user_id,
+                filters,
+                period,
+                self.limits.statement_timeout,
+            ),
+        )
+        .await
+        .map_err(|_| UsageListError::Timeout)?;
+        lease.clean = matches!(
+            &result,
+            Ok(_) | Err(UsageListError::ApiKeyNotFound | UsageListError::ForeignApiKey)
+        );
+        result
+    }
+
     /// Distinguish a missing row from a foreign row using only its owner ID.
     pub async fn user_usage_detail(&self, user_id: i64, id: i64) -> Result<Value, UsageListError> {
-        let _admitted = self
-            .admission
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| StoreError::Busy)?;
-        let object = tokio::time::timeout(self.limits.acquire_timeout, self.pool.get())
-            .await
-            .map_err(|_| StoreError::AcquireTimeout)?
-            .map_err(|_| StoreError::Unavailable)?;
-        let mut lease = QuarantinedClient {
-            object: Some(object),
-            clean: false,
-        };
+        let (_admitted, mut lease) = self.usage_client().await?;
         let result = tokio::time::timeout(
             self.limits.operation_timeout,
             detail(
@@ -205,6 +256,58 @@ async fn detail(
     Ok(item)
 }
 
+async fn check_filter_key(
+    tx: &deadpool_postgres::Transaction<'_>,
+    user_id: i64,
+    api_key_id: Option<i64>,
+) -> Result<(), UsageListError> {
+    if let Some(id) = api_key_id {
+        // Only read the owner. Disabled keys are still valid filters; tombstones are not.
+        let owner = tx
+            .query_opt(
+                "SELECT user_id FROM public.api_keys WHERE id=$1 AND deleted_at IS NULL",
+                &[&id],
+            )
+            .await
+            .map_err(database_error)?
+            .map(|row| row.try_get::<_, i64>(0).map_err(database_error))
+            .transpose()?;
+        let denied = match owner {
+            None => Some(UsageListError::ApiKeyNotFound),
+            Some(owner) if owner != user_id => Some(UsageListError::ForeignApiKey),
+            Some(_) => None,
+        };
+        if let Some(denied) = denied {
+            return Err(denied);
+        }
+    }
+
+    Ok(())
+}
+
+// List and stats use the same owner, model, request, and billing predicates.
+const FILTERS: &str = "FROM public.usage_logs WHERE user_id=$1 \
+        AND ($2::text IS NULL OR COALESCE(NULLIF(BTRIM(requested_model),''),model)=$2) \
+        AND ($3::bigint IS NULL OR api_key_id=$3) \
+        AND ($4::bigint IS NULL OR group_id=$4) \
+        AND ($5::smallint IS NULL OR request_type=$5 \
+            OR ($5=1 AND request_type=0 AND stream=FALSE AND openai_ws_mode=FALSE) \
+            OR ($5=2 AND request_type=0 AND stream=TRUE AND openai_ws_mode=FALSE) \
+            OR ($5=3 AND request_type=0 AND openai_ws_mode=TRUE)) \
+        AND ($6::boolean IS NULL OR stream=$6) \
+        AND ($7::boolean IS NULL OR native_compaction_v2=$7) \
+        AND ($8::smallint IS NULL OR billing_type=$8) \
+        AND ($9::text IS NULL OR billing_mode=$9 \
+            OR ($9='image' AND (billing_mode IS NULL OR billing_mode='') AND COALESCE(image_count,0)>0) \
+            OR ($9='token' AND (billing_mode IS NULL OR billing_mode='') AND COALESCE(image_count,0)<=0))";
+
+const LIST_DATES: &str = "AND ($10::text IS NULL OR public.usage_logs.created_at >= \
+            (($10::text::date)::timestamp AT TIME ZONE COALESCE( \
+                (SELECT name FROM pg_timezone_names WHERE name=$12::text), 'Asia/Shanghai'))) \
+        AND ($11::text IS NULL OR public.usage_logs.created_at < \
+            (((($11::text::date)+1)::timestamp) AT TIME ZONE COALESCE( \
+                (SELECT name FROM pg_timezone_names WHERE name=$12::text), 'Asia/Shanghai')))";
+
 async fn list(
     client: &mut deadpool_postgres::Object,
     user_id: i64,
@@ -224,49 +327,12 @@ async fn list(
     )
     .await
     .map_err(database_error)?;
-    if let Some(id) = query.api_key_id {
-        // Only read the owner. Disabled keys are still valid filters; tombstones are not.
-        let owner = tx
-            .query_opt(
-                "SELECT user_id FROM public.api_keys WHERE id=$1 AND deleted_at IS NULL",
-                &[&id],
-            )
-            .await
-            .map_err(database_error)?
-            .map(|row| row.try_get::<_, i64>(0).map_err(database_error))
-            .transpose()?;
-        let denied = match owner {
-            None => Some(UsageListError::ApiKeyNotFound),
-            Some(owner) if owner != user_id => Some(UsageListError::ForeignApiKey),
-            Some(_) => None,
-        };
-        if let Some(denied) = denied {
-            tx.commit().await.map_err(database_error)?;
-            return Err(denied);
-        }
+    if let Err(error) = check_filter_key(&tx, user_id, query.filters.api_key_id).await {
+        tx.commit().await.map_err(database_error)?;
+        return Err(error);
     }
 
-    // Count and page must use identical predicates, always including the caller.
-    const FILTERS: &str = "FROM public.usage_logs WHERE user_id=$1 \
-        AND ($2::text IS NULL OR COALESCE(NULLIF(BTRIM(requested_model),''),model)=$2) \
-        AND ($3::bigint IS NULL OR api_key_id=$3) \
-        AND ($4::bigint IS NULL OR group_id=$4) \
-        AND ($5::smallint IS NULL OR request_type=$5 \
-            OR ($5=1 AND request_type=0 AND stream=FALSE AND openai_ws_mode=FALSE) \
-            OR ($5=2 AND request_type=0 AND stream=TRUE AND openai_ws_mode=FALSE) \
-            OR ($5=3 AND request_type=0 AND openai_ws_mode=TRUE)) \
-        AND ($6::boolean IS NULL OR stream=$6) \
-        AND ($7::boolean IS NULL OR native_compaction_v2=$7) \
-        AND ($8::smallint IS NULL OR billing_type=$8) \
-        AND ($9::text IS NULL OR billing_mode=$9 \
-            OR ($9='image' AND (billing_mode IS NULL OR billing_mode='') AND COALESCE(image_count,0)>0) \
-            OR ($9='token' AND (billing_mode IS NULL OR billing_mode='') AND COALESCE(image_count,0)<=0)) \
-        AND ($10::text IS NULL OR public.usage_logs.created_at >= \
-            (($10::text::date)::timestamp AT TIME ZONE COALESCE( \
-                (SELECT name FROM pg_timezone_names WHERE name=$12::text), 'Asia/Shanghai'))) \
-        AND ($11::text IS NULL OR public.usage_logs.created_at < \
-            (((($11::text::date)+1)::timestamp) AT TIME ZONE COALESCE( \
-                (SELECT name FROM pg_timezone_names WHERE name=$12::text), 'Asia/Shanghai')))";
+    let params = query.filters.params(&user_id);
     let sort_order = match query.sort_order {
         UsageSortOrder::Asc => "ASC",
         UsageSortOrder::Desc => "DESC",
@@ -277,32 +343,19 @@ async fn list(
         UsageSortBy::Id => "id",
     };
     let total: i64 = tx
-        .query_one(
-            &format!("SELECT COUNT(*) {FILTERS}"),
-            &[
-                &user_id,
-                &query.model,
-                &query.api_key_id,
-                &query.group_id,
-                &query.request_type,
-                &query.stream,
-                &query.native_compaction_v2,
-                &query.billing_type,
-                &query.billing_mode,
-                &query.start_date,
-                &query.end_date,
-                &query.timezone,
-            ],
-        )
+        .query_one(&format!("SELECT COUNT(*) {FILTERS} {LIST_DATES}"), &params)
         .await
         .map_err(database_error)?
         .get(0);
+    let byte_limit = MAX_PAGE_BYTES as i64;
+    let mut page_params = Vec::from(params);
+    page_params.extend_from_slice(&[&query.limit, &query.offset, &byte_limit]);
     let rows = tx
         .query(
             &format!(
                 r#"WITH page AS MATERIALIZED (
                     SELECT {USAGE_FIELDS}, {sort_value} AS sort_value
-                    {FILTERS} ORDER BY sort_value {sort_order}, id {sort_order} LIMIT $13 OFFSET $14
+                    {FILTERS} {LIST_DATES} ORDER BY sort_value {sort_order}, id {sort_order} LIMIT $13 OFFSET $14
                  ), related AS MATERIALIZED (
                     SELECT page.*, k.payload AS key_json, g.payload AS group_json,
                            s.payload AS subscription_json,
@@ -362,23 +415,7 @@ async fn list(
                         {RESPONSE_MODEL_FIELDS}
                  FROM related CROSS JOIN sized ORDER BY sort_value {sort_order}, id {sort_order}"#
             ),
-            &[
-                &user_id,
-                &query.model,
-                &query.api_key_id,
-                &query.group_id,
-                &query.request_type,
-                &query.stream,
-                &query.native_compaction_v2,
-                &query.billing_type,
-                &query.billing_mode,
-                &query.start_date,
-                &query.end_date,
-                &query.timezone,
-                &query.limit,
-                &query.offset,
-                &(MAX_PAGE_BYTES as i64),
-            ],
+            &page_params,
         )
         .await
         .map_err(database_error)?;
@@ -409,6 +446,123 @@ async fn list(
     }
     tx.commit().await.map_err(database_error)?;
     Ok(UsagePage { items, total })
+}
+
+async fn stats(
+    client: &mut deadpool_postgres::Object,
+    user_id: i64,
+    filters: UsageFilters,
+    period: &str,
+    statement_timeout: Duration,
+) -> Result<Value, UsageListError> {
+    let tx = client
+        .build_transaction()
+        .isolation_level(IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
+        .await
+        .map_err(database_error)?;
+    tx.query_one(
+        "SELECT set_config('statement_timeout',$1,true)",
+        &[&format!("{}ms", statement_timeout.as_millis())],
+    )
+    .await
+    .map_err(database_error)?;
+    if let Err(error) = check_filter_key(&tx, user_id, filters.api_key_id).await {
+        tx.commit().await.map_err(database_error)?;
+        return Err(error);
+    }
+    let has_period = !period.trim().is_empty();
+    let mut params = Vec::from(filters.params(&user_id));
+    params.extend_from_slice(&[&period, &has_period]);
+    // Go's AddDate normalizes an overflowing day into the following month.
+    let rows = tx
+        .query(
+            &format!(
+                r#"WITH zone AS (
+                       SELECT COALESCE((SELECT name FROM pg_timezone_names WHERE name=$12::text),
+                                       'Asia/Shanghai') AS tz
+                   ), clock AS (
+                       SELECT tz, transaction_timestamp() AT TIME ZONE tz AS local_now FROM zone
+                   ), bounds AS (
+                       SELECT (CASE WHEN $10::text IS NOT NULL THEN $10::text::date::timestamp
+                                    WHEN $13::text='today' THEN date_trunc('day',local_now)
+                                    WHEN $13='week' THEN local_now - interval '7 days'
+                                    WHEN $13='month' THEN date_trunc('month',local_now) - interval '1 month'
+                                                          + (local_now - date_trunc('month',local_now))
+                                    ELSE date_trunc('day',local_now) - interval '7 days' END)
+                                    AT TIME ZONE tz AS first_at,
+                              CASE WHEN $11::text IS NOT NULL THEN (($11::text::date+1)::timestamp AT TIME ZONE tz)
+                                   WHEN $14::boolean THEN transaction_timestamp()
+                                   ELSE (date_trunc('day',local_now) + interval '1 day') AT TIME ZONE tz END AS last_at
+                       FROM clock
+                   ), scoped AS (
+                       SELECT COALESCE(NULLIF(TRIM(inbound_endpoint),''),'unknown') AS endpoint,
+                              input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens,
+                              total_cost,actual_cost,duration_ms
+                       {FILTERS}
+                       AND created_at >= (SELECT first_at FROM bounds)
+                       AND created_at < (SELECT last_at FROM bounds)
+                   )
+                   SELECT endpoint, COUNT(*) AS requests,
+                          COALESCE(SUM(input_tokens),0)::bigint AS input_tokens,
+                          COALESCE(SUM(output_tokens),0)::bigint AS output_tokens,
+                          COALESCE(SUM(cache_creation_tokens),0)::bigint AS cache_creation_tokens,
+                          COALESCE(SUM(cache_read_tokens),0)::bigint AS cache_read_tokens,
+                          COALESCE(SUM(cache_creation_tokens::bigint + cache_read_tokens),0)::bigint AS cache_tokens,
+                          COALESCE(SUM(input_tokens::bigint + output_tokens + cache_creation_tokens + cache_read_tokens),0)::bigint AS tokens,
+                          COALESCE(SUM(total_cost),0)::float8 AS cost,
+                          COALESCE(SUM(actual_cost),0)::float8 AS actual_cost,
+                          COALESCE(AVG(duration_ms),0)::float8 AS average_duration_ms
+                   FROM scoped GROUP BY GROUPING SETS ((),(endpoint))
+                   ORDER BY endpoint IS NOT NULL, requests DESC, endpoint COLLATE "C"
+                   LIMIT 1002"#
+            ),
+            &params,
+        )
+        .await
+        .map_err(database_error)?;
+    // The overall totals row is followed by at most 1000 endpoint rows.
+    if rows.len() > 1001 {
+        return Err(UsageListError::DataLimit);
+    }
+    let (total, endpoints) = rows.split_first().ok_or(UsageListError::DataLimit)?;
+    let mut data = json!({
+        "total_requests": total.get::<_, i64>("requests"),
+        "total_input_tokens": total.get::<_, i64>("input_tokens"),
+        "total_output_tokens": total.get::<_, i64>("output_tokens"),
+        "total_cache_creation_tokens": total.get::<_, i64>("cache_creation_tokens"),
+        "total_cache_read_tokens": total.get::<_, i64>("cache_read_tokens"),
+        "total_cache_tokens": total.get::<_, i64>("cache_tokens"),
+        "total_tokens": total.get::<_, i64>("tokens"),
+        "total_cost": total.get::<_, f64>("cost"),
+        "total_actual_cost": total.get::<_, f64>("actual_cost"),
+        "average_duration_ms": total.get::<_, f64>("average_duration_ms"),
+    });
+    if !endpoints.is_empty() {
+        let endpoints = endpoints
+            .iter()
+            .map(|row| {
+                json!({
+                    "endpoint": row.get::<_, &str>("endpoint"),
+                    "requests": row.get::<_, i64>("requests"),
+                    "total_tokens": row.get::<_, i64>("tokens"),
+                    "cost": row.get::<_, f64>("cost"),
+                    "actual_cost": row.get::<_, f64>("actual_cost"),
+                })
+            })
+            .collect();
+        data["endpoints"] = Value::Array(endpoints);
+    }
+    if serde_json::to_vec(&data)
+        .map_err(|_| UsageListError::DataLimit)?
+        .len()
+        > MAX_PAGE_BYTES
+    {
+        return Err(UsageListError::DataLimit);
+    }
+    tx.commit().await.map_err(database_error)?;
+    Ok(data)
 }
 
 const USAGE_FIELDS: &str = r#"id,user_id,api_key_id,account_id,request_id,model,requested_model,
