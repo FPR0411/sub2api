@@ -13,6 +13,7 @@ pub struct UsagePageQuery {
     pub offset: i64,
     pub model: Option<String>,
     pub api_key_id: Option<i64>,
+    pub group_id: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -121,20 +122,29 @@ async fn list(
     // Count and page must use identical predicates, always including the caller.
     const FILTERS: &str = "FROM public.usage_logs WHERE user_id=$1 \
         AND ($2::text IS NULL OR COALESCE(NULLIF(BTRIM(requested_model),''),model)=$2) \
-        AND ($3::bigint IS NULL OR api_key_id=$3)";
-    let api_key_id = query.api_key_id;
+        AND ($3::bigint IS NULL OR api_key_id=$3) \
+        AND ($4::bigint IS NULL OR group_id=$4)";
     let total: i64 = tx
         .query_one(
             &format!("SELECT COUNT(*) {FILTERS}"),
-            &[&user_id, &query.model, &api_key_id],
+            &[&user_id, &query.model, &query.api_key_id, &query.group_id],
         )
         .await
         .map_err(database_error)?
         .get(0);
     let rows = tx
         .query(
-            &format!("SELECT id,user_id,api_key_id,account_id,request_id,COALESCE(NULLIF(BTRIM(requested_model),''),model) AS model,group_id,subscription_id,input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens,input_cost::float8,output_cost::float8,cache_creation_cost::float8,cache_read_cost::float8,total_cost::float8,actual_cost::float8,rate_multiplier::float8,billing_type,stream,duration_ms,RTRIM(RTRIM(to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US'),'0'),'.') || 'Z' AS created_at {FILTERS} ORDER BY public.usage_logs.created_at DESC,public.usage_logs.id DESC LIMIT $4 OFFSET $5"),
-            &[&user_id, &query.model, &api_key_id, &query.limit, &query.offset],
+            &format!(
+                r#"SELECT id,user_id,api_key_id,account_id,request_id,
+                    COALESCE(NULLIF(BTRIM(requested_model),''),model) AS model,
+                    group_id,subscription_id,input_tokens,output_tokens,cache_creation_tokens,
+                    cache_read_tokens,input_cost::float8,output_cost::float8,cache_creation_cost::float8,
+                    cache_read_cost::float8,total_cost::float8,actual_cost::float8,rate_multiplier::float8,
+                    billing_type,stream,duration_ms,
+                    RTRIM(RTRIM(to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US'),'0'),'.') || 'Z' AS created_at
+                    {FILTERS} ORDER BY public.usage_logs.created_at DESC,public.usage_logs.id DESC LIMIT $5 OFFSET $6"#
+            ),
+            &[&user_id, &query.model, &query.api_key_id, &query.group_id, &query.limit, &query.offset],
         )
         .await
         .map_err(database_error)?;

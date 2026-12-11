@@ -352,7 +352,7 @@ pub(super) async fn read_usage_list(
     if args.keys().any(|key| {
         !matches!(
             key.as_str(),
-            "page" | "page_size" | "limit" | "model" | "api_key_id"
+            "page" | "page_size" | "limit" | "model" | "api_key_id" | "group_id"
         )
     }) {
         return handler_error(
@@ -391,12 +391,20 @@ pub(super) async fn read_usage_list(
             Err(_) => return handler_error(StatusCode::BAD_REQUEST, 400, "Invalid api_key_id"),
         }
     };
+    let group_id = match arg("group_id").trim() {
+        "" => None,
+        value => match value.parse::<i64>() {
+            Ok(id) => Some(id).filter(|id| *id > 0),
+            Err(_) => return handler_error(StatusCode::BAD_REQUEST, 400, "Invalid group_id"),
+        },
+    };
     let page = positive(arg("page")).unwrap_or(1).min(i64::MAX / size);
     let query = UsagePageQuery {
         limit: size,
         offset: (page - 1) * size,
         model: (!arg("model").trim().is_empty()).then(|| arg("model").trim().to_owned()),
         api_key_id,
+        group_id,
     };
     match panel.store.user_usage_page(auth.user.id, query).await {
         Ok(page_data) => {

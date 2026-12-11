@@ -140,4 +140,10 @@ The complete opted-in panel PostgreSQL suite passed **17/17**, panel auth bounda
 
 Test-first: `GET /api/v1/usage?api_key_id=<owner-key>` initially failed with the intended RED (`400`, expected `200`). The implementation trims/parses signed base-10 IDs and checks a live key's owner in the same read-only Repeatable Read transaction as the count and rows. Real-PostgreSQL assertions pass for an owned key, intersection with `model`, `403` for another user's key, `404` plus `API_KEY_NOT_FOUND` for both nonexistent and soft-deleted keys, and `400` with `Invalid api_key_id` for malformed input. The authenticated user condition remains in both count and item SQL.
 
-After implementation, the opt-in panel PostgreSQL suite passed **17/17**, auth boundary tests **3/3**, full workspace tests, strict Clippy, formatting, and optimized server build. No migration or dependency was added. The next cursor is P3.2c group filtering; no later filters or full DTO behavior is claimed.
+After implementation, the opt-in panel PostgreSQL suite passed **17/17**, auth boundary tests **3/3**, full workspace tests, strict Clippy, formatting, and optimized server build. No migration or dependency was added.
+
+## Group usage filter — P3.2c
+
+`cargo test -p sub2api-server --test panel_postgres --offline --locked usage_group_filter_keeps_only_the_users_rows_in_a_shared_group -- --ignored --test-threads=1` initially returned `400` where the test expected `200`, then passed after adding the shared SQL predicate for count and items. The HTTP test verifies the caller’s row and exact count in a shared exclusive group, intersection with model and API key, an empty result for an unknown positive group ID, unfiltered results for a negative ID, and `400 Invalid group_id` on signed integer overflow. The test cleans up the synthetic rows before checking the response assertions.
+
+With `SUB2API_LOCAL_DB_TESTS=1`, the serial `panel_postgres` suite passed **18/18**. The default workspace suite, strict Clippy, formatting check and optimized server build also passed.

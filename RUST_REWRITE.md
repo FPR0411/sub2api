@@ -58,11 +58,15 @@ Added exact `model` filtering to the authenticated usage list. Both the filter a
 
 Added Go-compatible signed integer parsing, active-key lookup, `400` for malformed IDs, `404` for missing/deleted keys, and `403` for foreign-owned keys. The key-owner check and filtered count/items share the same read-only Repeatable Read transaction; authenticated user scope remains mandatory. Real-PostgreSQL HTTP assertions cover own key, foreign key, nonexistent key, invalid ID and intersection with model filtering. Full checks passed; see `RUST_FOUNDATIONS_VALIDATION.md`.
 
-### Active cursor — P3.2c group usage filter
+### Closed cursor — P3.2c group usage filter
 
-**Only this slice:** support `group_id` as an exact optional usage-log filter. Parse a trimmed signed base-10 integer using Go-compatible invalid-value handling; intersect count and rows with the authenticated user and any `api_key_id`/`model` filters. Test own/foreign-group rows and combined filters using real PostgreSQL. Do not add request/billing/date/sort filters or DTO fields yet.
+`group_id` filters the historical usage row’s group. Positive IDs restrict the count and page, nonpositive IDs leave the group unrestricted, and malformed values return `400`. A PostgreSQL HTTP test verifies exact totals in a shared group, intersection with API key and model, and missing and invalid IDs. The complete panel PostgreSQL suite passed 18/18.
 
-Queued: P3.2d request-type/stream, native compaction and billing filters; P3.2e dates/timezone and Go-compatible sort rules; P3.3 full regular-user DTO; P3.4 usage detail/ownership. Each remains a separate cursor.
+### Active cursor — P3.2d request type, stream, compaction and billing filters
+
+Match Go’s request-type precedence over `stream`, its legacy row fallbacks, native compaction semantics, and billing type and mode parsing and matching. Assert the returned rows and counts on disposable PostgreSQL before closing this cursor.
+
+Queued: P3.2e dates/timezone and Go-compatible sort rules, P3.3 full regular-user DTO, P3.4 usage detail and ownership.
 
 ## Delivery gates
 

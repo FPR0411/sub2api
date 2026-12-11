@@ -1494,11 +1494,76 @@ async fn usage_list_is_paginated_and_scoped_to_authenticated_user() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{malformed_key}");
     assert_eq!(malformed_key["message"], "Invalid api_key_id");
 
-    let (status, unsupported) = get("/api/v1/usage?group_id=not-yet", &token).await;
+    let (status, unsupported) = get("/api/v1/usage?request_type=sync", &token).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{unsupported}");
     assert_eq!(
         unsupported["message"],
         "Usage query filter is not supported yet"
     );
     f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn usage_group_filter_keeps_only_the_users_rows_in_a_shared_group() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let (other, _, _) = f.user("user").await;
+    let token = signed_token(owner, &email, "user", version);
+    let (owner_key, owner_account) = usage_dependencies(&mut f, owner, 0).await;
+    let (other_key, other_account) = usage_dependencies(&mut f, other, 1).await;
+    let group_id: i64 =
+        f.db.query_one(
+            "INSERT INTO public.groups(name, is_exclusive) VALUES($1, true) RETURNING id",
+            &[&format!("{}-usage-group", f.prefix)],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    insert_usage(&f, owner, owner_key, owner_account, "grouped", 1.0).await;
+    insert_usage(&f, owner, owner_key, owner_account, "ungrouped", 0.0).await;
+    insert_usage(&f, other, other_key, other_account, "foreign-grouped", 0.0).await;
+    f.db.execute(
+        "UPDATE public.usage_logs SET group_id=$1 WHERE api_key_id=ANY($2) AND model IN ('grouped', 'foreign-grouped')",
+        &[&group_id, &[owner_key, other_key].as_slice()],
+    ).await.unwrap();
+
+    let (filtered_status, filtered) = get(
+        &format!("/api/v1/usage?group_id=%20%2B{group_id}%20&page_size=1"),
+        &token,
+    )
+    .await;
+    let (combined_status, combined) = get(
+        &format!("/api/v1/usage?group_id={group_id}&api_key_id={owner_key}&model=ungrouped"),
+        &token,
+    )
+    .await;
+    let (missing_status, missing) = get("/api/v1/usage?group_id=9223372036854775807", &token).await;
+    let (nonpositive_status, nonpositive) = get("/api/v1/usage?group_id=-1", &token).await;
+    let (invalid_status, invalid) = get("/api/v1/usage?group_id=9223372036854775808", &token).await;
+
+    f.cleanup().await;
+    f.db.execute("DELETE FROM public.groups WHERE id=$1", &[&group_id])
+        .await
+        .unwrap();
+
+    assert_eq!(filtered_status, StatusCode::OK, "{filtered}");
+    assert_eq!(filtered["data"]["total"], 1);
+    let items = filtered["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["user_id"], owner);
+    assert_eq!(items[0]["group_id"], group_id);
+    assert_eq!(items[0]["model"], "grouped");
+    assert_eq!(combined_status, StatusCode::OK, "{combined}");
+    assert_eq!(combined["data"]["total"], 0);
+    assert_eq!(combined["data"]["items"], serde_json::json!([]));
+    assert_eq!(missing_status, StatusCode::OK, "{missing}");
+    assert_eq!(missing["data"]["total"], 0);
+    assert_eq!(nonpositive_status, StatusCode::OK, "{nonpositive}");
+    assert_eq!(nonpositive["data"]["total"], 2);
+    assert_eq!(invalid_status, StatusCode::BAD_REQUEST, "{invalid}");
+    assert_eq!(
+        invalid,
+        serde_json::json!({"code":400,"message":"Invalid group_id"})
+    );
 }
