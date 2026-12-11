@@ -159,3 +159,9 @@ The full serial `panel_postgres` suite passed **20/20** and `panel_auth` passed 
 The PostgreSQL HTTP test `usage_date_timezone_and_sort_follow_go_list_contract` first failed because `start_date` was explicitly unsupported (`400`, expected `200`). It now covers local-date half-open bounds, omitted/invalid timezone fallback to the Go default `Asia/Shanghai`, a 23-hour America/New_York DST day, exact date-format errors, default created-at ordering with ID tie-breaks, requested-model ordering, invalid sort-column fallback to ID and invalid sort-order fallback to descending. PostgreSQL performs timezone conversion from its IANA timezone catalog; no new dependency or migration was introduced. The configurable Go server-timezone setting is not yet ported.
 
 After implementation, the serial `panel_postgres` suite passed **20/20**, `panel_auth` passed **3/3**, and the complete workspace test suite, formatting, strict Clippy and optimized server build passed.
+
+## Flattened regular-user usage DTO — P3.3a
+
+The HTTP PostgreSQL test `usage_list_projects_regular_user_scalar_dto_without_admin_fields` first failed on the intended Go-compatible `request_id` contract: SQL `NULL` must serialize as `""`, not JSON `null`. It then verifies nullable fields remain present as `null`, `omitempty` fields are absent, legacy and explicit request types normalize like Go, requested reasoning effort takes precedence, and admin/upstream fields remain absent. Legacy rows may have `image_count IS NULL`; the projection now coalesces it to zero, preserving the Go DTO's integer default.
+
+The serial `panel_postgres` suite passed **21/21**, `panel_auth` passed **3/3**, and the workspace tests, formatting, strict Clippy and optimized server build all passed. This slice does not include nested user/key/group/subscription associations or channel-gated `response_model` exposure.

@@ -201,11 +201,22 @@ async fn list(
         .query(
             &format!(
                 r#"SELECT id,user_id,api_key_id,account_id,request_id,
-                    COALESCE(NULLIF(BTRIM(requested_model),''),model) AS model,
+                    CASE WHEN requested_model IS NOT NULL AND BTRIM(requested_model)<>''
+                         THEN requested_model ELSE model END AS model,
                     group_id,subscription_id,input_tokens,output_tokens,cache_creation_tokens,
-                    cache_read_tokens,input_cost::float8,output_cost::float8,cache_creation_cost::float8,
-                    cache_read_cost::float8,total_cost::float8,actual_cost::float8,rate_multiplier::float8,
-                    billing_type,stream,duration_ms,
+                    cache_read_tokens,cache_creation_5m_tokens,cache_creation_1h_tokens,
+                    cache_creation_30m_tokens,cache_creation_12h_tokens,
+                    input_cost::float8 AS input_cost,output_cost::float8 AS output_cost,
+                    cache_creation_cost::float8 AS cache_creation_cost,cache_read_cost::float8 AS cache_read_cost,
+                    total_cost::float8 AS total_cost,actual_cost::float8 AS actual_cost,
+                    rate_multiplier::float8 AS rate_multiplier,billing_type,request_type,stream,openai_ws_mode,
+                    native_compaction_v2,duration_ms,first_token_ms,long_context_billing_applied,
+                    COALESCE(image_count,0)::bigint AS image_count,image_size,image_input_size,image_output_size,image_input_tokens,
+                    image_input_cost::float8 AS image_input_cost,image_output_tokens,
+                    image_output_cost::float8 AS image_output_cost,image_size_source,
+                    image_size_breakdown::text AS image_size_breakdown,user_agent,ip_address,
+                    service_tier,reasoning_effort,requested_reasoning_effort,
+                    inbound_endpoint,cache_ttl_overridden,session_id,billing_mode,
                     RTRIM(RTRIM(to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US'),'0'),'.') || 'Z' AS created_at
                     {FILTERS} ORDER BY {order_by} LIMIT $13 OFFSET $14"#
             ),
@@ -231,31 +242,116 @@ async fn list(
     let mut items = Vec::with_capacity(rows.len());
     let mut bytes = 0usize;
     for row in rows {
-        let item = json!({
-            "id": row.get::<_, i64>(0),
-            "user_id": row.get::<_, i64>(1),
-            "api_key_id": row.get::<_, i64>(2),
-            "account_id": row.get::<_, i64>(3),
-            "request_id": row.get::<_, Option<String>>(4),
-            "model": row.get::<_, String>(5),
-            "group_id": row.get::<_, Option<i64>>(6),
-            "subscription_id": row.get::<_, Option<i64>>(7),
-            "input_tokens": row.get::<_, i32>(8),
-            "output_tokens": row.get::<_, i32>(9),
-            "cache_creation_tokens": row.get::<_, i32>(10),
-            "cache_read_tokens": row.get::<_, i32>(11),
-            "input_cost": row.get::<_, f64>(12),
-            "output_cost": row.get::<_, f64>(13),
-            "cache_creation_cost": row.get::<_, f64>(14),
-            "cache_read_cost": row.get::<_, f64>(15),
-            "total_cost": row.get::<_, f64>(16),
-            "actual_cost": row.get::<_, f64>(17),
-            "rate_multiplier": row.get::<_, f64>(18),
-            "billing_type": row.get::<_, i16>(19),
-            "stream": row.get::<_, bool>(20),
-            "duration_ms": row.get::<_, Option<i32>>(21),
-            "created_at": row.get::<_, String>(22),
+        let raw_request_type = row.get::<_, i16>("request_type");
+        let raw_stream = row.get::<_, bool>("stream");
+        let raw_ws_mode = row.get::<_, bool>("openai_ws_mode");
+        let (request_type, stream, openai_ws_mode) = match raw_request_type {
+            1 => ("sync", false, false),
+            2 => ("stream", true, false),
+            3 => ("ws_v2", true, true),
+            4 => ("cyber", raw_stream, raw_ws_mode),
+            5 => ("live", raw_stream, raw_ws_mode),
+            _ if raw_ws_mode => ("ws_v2", true, true),
+            _ if raw_stream => ("stream", true, false),
+            _ => ("sync", false, false),
+        };
+        let requested_reasoning_effort = row
+            .get::<_, Option<String>>("requested_reasoning_effort")
+            .and_then(|value| {
+                let value = value.trim();
+                (!value.is_empty()).then(|| value.to_owned())
+            });
+        let reasoning_effort =
+            requested_reasoning_effort.or_else(|| row.get::<_, Option<String>>("reasoning_effort"));
+        let image_size_breakdown = row
+            .get::<_, Option<String>>("image_size_breakdown")
+            .and_then(|raw| {
+                serde_json::from_str::<std::collections::HashMap<String, i64>>(&raw).ok()
+            })
+            .filter(|values| !values.is_empty())
+            .map(|values| json!(values))
+            .unwrap_or(Value::Null);
+        let mut item = json!({
+            "id": row.get::<_, i64>("id"),
+            "user_id": row.get::<_, i64>("user_id"),
+            "api_key_id": row.get::<_, i64>("api_key_id"),
+            "account_id": row.get::<_, i64>("account_id"),
+            "request_id": row.get::<_, Option<String>>("request_id").unwrap_or_default(),
+            "model": row.get::<_, String>("model"),
+            "group_id": row.get::<_, Option<i64>>("group_id"),
+            "subscription_id": row.get::<_, Option<i64>>("subscription_id"),
+            "input_tokens": row.get::<_, i32>("input_tokens"),
+            "output_tokens": row.get::<_, i32>("output_tokens"),
+            "cache_creation_tokens": row.get::<_, i32>("cache_creation_tokens"),
+            "cache_read_tokens": row.get::<_, i32>("cache_read_tokens"),
+            "cache_creation_5m_tokens": row.get::<_, i32>("cache_creation_5m_tokens"),
+            "cache_creation_1h_tokens": row.get::<_, i32>("cache_creation_1h_tokens"),
+            "cache_creation_30m_tokens": row.get::<_, i32>("cache_creation_30m_tokens"),
+            "cache_creation_12h_tokens": row.get::<_, i32>("cache_creation_12h_tokens"),
         });
+        item.as_object_mut()
+            .expect("JSON object created above")
+            .extend(
+            json!({
+                "input_cost": row.get::<_, f64>("input_cost"),
+                "output_cost": row.get::<_, f64>("output_cost"),
+                "cache_creation_cost": row.get::<_, f64>("cache_creation_cost"),
+                "cache_read_cost": row.get::<_, f64>("cache_read_cost"),
+                "total_cost": row.get::<_, f64>("total_cost"),
+                "actual_cost": row.get::<_, f64>("actual_cost"),
+                "rate_multiplier": row.get::<_, f64>("rate_multiplier"),
+                "long_context_billing_applied": row.get::<_, bool>("long_context_billing_applied"),
+                "billing_type": row.get::<_, i16>("billing_type"),
+                "request_type": request_type,
+                "stream": stream,
+                "openai_ws_mode": openai_ws_mode,
+                "native_compaction_v2": row.get::<_, bool>("native_compaction_v2"),
+                "duration_ms": row.get::<_, Option<i32>>("duration_ms"),
+                "first_token_ms": row.get::<_, Option<i32>>("first_token_ms"),
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        item.as_object_mut()
+            .expect("JSON object created above")
+            .extend(
+                json!({
+                    "image_count": row.get::<_, i64>("image_count"),
+                    "image_size": row.get::<_, Option<String>>("image_size"),
+                    "image_input_size": row.get::<_, Option<String>>("image_input_size"),
+                    "image_output_size": row.get::<_, Option<String>>("image_output_size"),
+                    "image_input_tokens": row.get::<_, i32>("image_input_tokens"),
+                    "image_input_cost": row.get::<_, f64>("image_input_cost"),
+                    "image_output_tokens": row.get::<_, i32>("image_output_tokens"),
+                    "image_output_cost": row.get::<_, f64>("image_output_cost"),
+                    "image_size_source": row.get::<_, Option<String>>("image_size_source"),
+                    "image_size_breakdown": image_size_breakdown,
+                    "media_type": Value::Null,
+                    "user_agent": row.get::<_, Option<String>>("user_agent"),
+                    "cache_ttl_overridden": row.get::<_, bool>("cache_ttl_overridden"),
+                    "created_at": row.get::<_, String>("created_at"),
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            );
+        let object = item.as_object_mut().expect("JSON object created above");
+        for (field, value) in [
+            ("service_tier", row.get::<_, Option<String>>("service_tier")),
+            ("reasoning_effort", reasoning_effort),
+            (
+                "inbound_endpoint",
+                row.get::<_, Option<String>>("inbound_endpoint"),
+            ),
+            ("ip_address", row.get::<_, Option<String>>("ip_address")),
+            ("session_id", row.get::<_, Option<String>>("session_id")),
+            ("billing_mode", row.get::<_, Option<String>>("billing_mode")),
+        ] {
+            if let Some(value) = value {
+                object.insert(field.to_owned(), json!(value));
+            }
+        }
         bytes = bytes.saturating_add(
             serde_json::to_vec(&item)
                 .map_err(|_| UsageListError::DataLimit)?

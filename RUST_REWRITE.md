@@ -70,9 +70,15 @@ Added `request_type`, `stream`, `native_compaction_v2`, `billing_type`, and `bil
 
 Added strict `YYYY-MM-DD` parsing, half-open local-calendar date ranges, and IANA timezone conversion using PostgreSQL's timezone catalog. Missing or invalid per-request timezones fall back to Go's default `Asia/Shanghai`; arbitrary configured server-timezone parity is not included yet. `sort_by` supports `created_at` and `model`, falls back to `id`; invalid `sort_order` falls back to `desc`, with Go-compatible ID tie-breaking. Real PostgreSQL HTTP tests cover date edges, an America/New_York DST day, invalid timezone/date input, and sort fallbacks. Full panel PostgreSQL suite passed 20/20.
 
-### Active cursor — P3.3 complete regular-user usage DTO
+### Closed slice — P3.3a flattened regular-user usage DTO
 
-Expand `/api/v1/usage` to the Go regular-user DTO without exposing administrative/internal fields. Compare the source projection and JSON optional/null behavior, then assert field presence, values, omissions, localization, and sensitive-field absence through real PostgreSQL HTTP tests before closing.
+Added the Go regular-user flat usage fields, including request-type/legacy flag normalization, request-ID null-to-empty behavior, nullable versus `omitempty` fields, image/cache metadata, user-visible IP/session metadata and requested reasoning-effort fallback. Upstream/account-pricing/admin fields remain absent. PostgreSQL HTTP regression covers scalar values, null/omission semantics, explicit and legacy request types, and sensitive-field absence; the serial panel suite passed 21/21.
+
+Not included in this slice: nested `user` / `api_key` / `group` / `subscription` associations, channel-gated `response_model`, and localized group relations.
+
+### Active slice — P3.3b nested user DTO relations and conditional response model
+
+Port the association data loaded by Go `ListWithFilters`, preserving owner boundaries and safe DTO projections; then implement `response_model` only for channels whose `features_config.expose_response_model` is enabled. Localize relation groups using `Accept-Language`. Add HTTP PostgreSQL tests for safe key fields, nested fields, language selection, and hidden/unhidden response models.
 
 Queued: P3.4 usage detail and ownership.
 

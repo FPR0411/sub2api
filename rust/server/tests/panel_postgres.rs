@@ -1664,6 +1664,188 @@ async fn usage_date_timezone_and_sort_follow_go_list_contract() {
 
 #[tokio::test]
 #[ignore = "requires opted-in disposable PostgreSQL"]
+async fn usage_list_projects_regular_user_scalar_dto_without_admin_fields() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let token = signed_token(owner, &email, "user", version);
+    let (key, account) = usage_dependencies(&mut f, owner, 0).await;
+    insert_usage(&f, owner, key, account, "dto-legacy", 0.0).await;
+    insert_usage(&f, owner, key, account, "dto-explicit", 1.0).await;
+    insert_usage(&f, owner, key, account, "dto-historical", 0.0).await;
+    f.db.execute(
+        r#"UPDATE public.usage_logs SET request_id=NULL, model='mapped-storage-model',
+            requested_model='client-model', input_tokens=101, output_tokens=23,
+            cache_creation_tokens=7, cache_read_tokens=5, cache_creation_5m_tokens=2,
+            cache_creation_1h_tokens=3, cache_creation_30m_tokens=4, cache_creation_12h_tokens=5,
+            input_cost=0.11, output_cost=0.22, cache_creation_cost=0.03, cache_read_cost=0.04,
+            total_cost=0.40, actual_cost=0.35, rate_multiplier=1.25, billing_type=1,
+            request_type=0, stream=true, openai_ws_mode=false, native_compaction_v2=true,
+            duration_ms=41, first_token_ms=17, user_agent='dto-agent', ip_address='192.0.2.14',
+            image_count=1, image_size='1K', image_input_size='512x512', image_output_size='1024x1024',
+            image_input_tokens=8, image_input_cost=0.08, image_output_tokens=9, image_output_cost=0.09,
+            image_size_source='output', image_size_breakdown='{"1K":1}'::jsonb,
+            service_tier='priority', reasoning_effort='xhigh', requested_reasoning_effort=' high ',
+            inbound_endpoint='/v1/chat/completions', upstream_endpoint='/v1/responses',
+            cache_ttl_overridden=true, long_context_billing_applied=true, session_id='session-dto',
+            billing_mode='image', upstream_model='private-upstream-model',
+            upstream_response_model='private-response-model', upstream_model_mismatch=true,
+            upstream_request_id='private-upstream-request', billing_tier='private-tier',
+            account_stats_cost=0.99 WHERE user_id=$1 AND request_id='request-dto-legacy'"#,
+        &[&owner],
+    )
+    .await
+    .unwrap();
+    f.db.execute(
+        "UPDATE public.usage_logs SET request_type=1, stream=true, openai_ws_mode=true, \
+         image_size_breakdown='{}'::jsonb WHERE user_id=$1 AND request_id='request-dto-explicit'",
+        &[&owner],
+    )
+    .await
+    .unwrap();
+    f.db.execute(
+        r#"UPDATE public.usage_logs SET model='stored', requested_model=' client-padded ',
+           image_count=NULL, image_size_breakdown='{"1K":"bad"}'::jsonb,
+           reasoning_effort='medium', requested_reasoning_effort=' ', openai_ws_mode=true
+           WHERE user_id=$1 AND request_id='request-dto-historical'"#,
+        &[&owner],
+    )
+    .await
+    .unwrap();
+
+    let (status, body) = get("/api/v1/usage", &token).await;
+    f.cleanup().await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    let legacy = items
+        .iter()
+        .find(|item| item["model"] == "client-model")
+        .unwrap();
+    assert_eq!(legacy["request_id"], "");
+    assert_eq!(legacy["request_type"], "stream");
+    assert_eq!(legacy["input_tokens"], 101);
+    assert_eq!(legacy["output_tokens"], 23);
+    assert_eq!(legacy["cache_creation_tokens"], 7);
+    assert_eq!(legacy["cache_read_tokens"], 5);
+    assert_eq!(legacy["input_cost"], 0.11);
+    assert_eq!(legacy["output_cost"], 0.22);
+    assert_eq!(legacy["cache_creation_cost"], 0.03);
+    assert_eq!(legacy["cache_read_cost"], 0.04);
+    assert_eq!(legacy["total_cost"], 0.4);
+    assert_eq!(legacy["actual_cost"], 0.35);
+    assert_eq!(legacy["rate_multiplier"], 1.25);
+    assert_eq!(legacy["billing_type"], 1);
+    assert_eq!(legacy["duration_ms"], 41);
+    assert_eq!(legacy["image_size"], "1K");
+    assert_eq!(legacy["image_input_cost"], 0.08);
+    assert_eq!(legacy["image_output_cost"], 0.09);
+    assert_eq!(legacy["stream"], true);
+    assert_eq!(legacy["openai_ws_mode"], false);
+    assert_eq!(legacy["native_compaction_v2"], true);
+    assert_eq!(legacy["first_token_ms"], 17);
+    assert_eq!(legacy["cache_creation_5m_tokens"], 2);
+    assert_eq!(legacy["cache_creation_1h_tokens"], 3);
+    assert_eq!(legacy["cache_creation_30m_tokens"], 4);
+    assert_eq!(legacy["cache_creation_12h_tokens"], 5);
+    assert_eq!(legacy["long_context_billing_applied"], true);
+    assert_eq!(legacy["image_count"], 1);
+    assert_eq!(legacy["image_input_size"], "512x512");
+    assert_eq!(legacy["image_output_size"], "1024x1024");
+    assert_eq!(legacy["image_input_tokens"], 8);
+    assert_eq!(legacy["image_output_tokens"], 9);
+    assert_eq!(legacy["image_size_source"], "output");
+    assert_eq!(legacy["image_size_breakdown"], serde_json::json!({"1K": 1}));
+    assert_eq!(legacy["media_type"], serde_json::Value::Null);
+    assert_eq!(legacy["service_tier"], "priority");
+    assert_eq!(legacy["reasoning_effort"], "high");
+    assert_eq!(legacy["inbound_endpoint"], "/v1/chat/completions");
+    assert_eq!(legacy["user_agent"], "dto-agent");
+    assert_eq!(legacy["ip_address"], "192.0.2.14");
+    assert_eq!(legacy["session_id"], "session-dto");
+    assert_eq!(legacy["cache_ttl_overridden"], true);
+    assert_eq!(legacy["billing_mode"], "image");
+    assert_eq!(legacy["group_id"], serde_json::Value::Null);
+    assert_eq!(legacy["subscription_id"], serde_json::Value::Null);
+    for required_nullable in ["group_id", "subscription_id", "media_type"] {
+        assert!(
+            legacy.get(required_nullable).is_some(),
+            "{required_nullable}"
+        );
+    }
+    for private_field in [
+        "response_model",
+        "upstream_endpoint",
+        "upstream_model",
+        "upstream_response_model",
+        "upstream_model_mismatch",
+        "upstream_request_id",
+        "billing_tier",
+        "account_rate_multiplier",
+        "account_stats_cost",
+        "channel_id",
+        "model_mapping_chain",
+    ] {
+        assert!(
+            legacy.get(private_field).is_none(),
+            "{private_field}: {legacy}"
+        );
+    }
+    let explicit = items
+        .iter()
+        .find(|item| item["request_id"] == "request-dto-explicit")
+        .unwrap();
+    assert_eq!(explicit["request_type"], "sync");
+    assert_eq!(explicit["stream"], false);
+    assert_eq!(explicit["openai_ws_mode"], false);
+    let historical = items
+        .iter()
+        .find(|item| item["request_id"] == "request-dto-historical")
+        .unwrap();
+    assert_eq!(historical["image_size_breakdown"], serde_json::Value::Null);
+    assert_eq!(historical["image_count"], 0);
+    assert_eq!(historical["model"], " client-padded ");
+    assert_eq!(historical["reasoning_effort"], "medium");
+    assert_eq!(historical["request_type"], "ws_v2");
+    assert_eq!(historical["openai_ws_mode"], true);
+    assert_eq!(historical["stream"], true);
+    for required_nullable in [
+        "group_id",
+        "subscription_id",
+        "duration_ms",
+        "first_token_ms",
+        "image_size",
+        "image_input_size",
+        "image_output_size",
+        "image_size_source",
+        "image_size_breakdown",
+        "media_type",
+        "user_agent",
+    ] {
+        assert!(
+            explicit.get(required_nullable).is_some(),
+            "{required_nullable}"
+        );
+        assert_eq!(
+            explicit[required_nullable],
+            serde_json::Value::Null,
+            "{required_nullable}"
+        );
+    }
+    for omitted in [
+        "service_tier",
+        "reasoning_effort",
+        "inbound_endpoint",
+        "ip_address",
+        "session_id",
+        "billing_mode",
+    ] {
+        assert!(explicit.get(omitted).is_none(), "{omitted}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
 async fn usage_request_and_billing_filters_include_legacy_rows() {
     let mut f = Fixture::new().await;
     let (owner, email, version) = f.user("user").await;
