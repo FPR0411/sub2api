@@ -63,7 +63,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for db in sub2api_rust_store_test sub2api_rust_identity_test sub2api_rust_settings_test; do
+          for db in sub2api_rust_store_test sub2api_rust_identity_test sub2api_rust_settings_test sub2api_rust_profile_test sub2api_rust_panel_test sub2api_rust_apikey_test; do
             psql -X -h 127.0.0.1 -p 55432 -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE $db TEMPLATE sub2api_rust_test"
           done
       - name: Run Rust migration compatibility and cancellation tests
@@ -76,6 +76,16 @@ jobs:
         env:
           SUB2API_SETTINGS_DB_TESTS: '1'
         run: cargo +1.100.1 test -p sub2api-store --test settings_postgres --locked -- --ignored --test-threads=1
+      - name: Run profile repository compatibility tests
+        run: cargo +1.100.1 test -p sub2api-store --test profile_postgres --locked -- --ignored --test-threads=1
+      - name: Run API-key repository compatibility tests
+        run: cargo +1.100.1 test -p sub2api-store --test api_key_postgres --locked -- --ignored --test-threads=1
+      - name: Run panel authentication compatibility tests
+        run: cargo +1.100.1 test -p sub2api-server --test panel_postgres --locked -- --ignored --test-threads=1
+      - name: Run panel public settings compatibility tests
+        run: cargo +1.100.1 test -p sub2api-server --test public_settings_postgres --locked -- --ignored --test-threads=1
+      - name: Run API-key gate compatibility tests
+        run: cargo +1.100.1 test -p sub2api-server --test api_key_gate_postgres --locked -- --ignored --test-threads=1
       - name: Stop disposable PostgreSQL cluster
         if: always()
         shell: bash
