@@ -72,30 +72,16 @@ pub fn project(
         identities.insert(summary.provider.into(), summary.json()?);
     }
     let avatar_url = extras.avatar.as_ref().map_or("", |a| a.url.as_str());
-    let mut dto = json!({
-        "id":user.id,"email":user.email,"username":user.username,"role":user.role,
-        "balance":number(&user.balance)?,"frozen_balance":number(&user.frozen_balance)?,
-        "concurrency":user.concurrency,"status":user.status,
-        "allowed_groups":if user.allowed_groups.is_empty(){Value::Null}else{json!(user.allowed_groups)},
-        "created_at":timestamp(user.created_at)?,"updated_at":timestamp(user.updated_at)?,
-        "balance_notify_enabled":user.balance_notify_enabled,
-        "balance_notify_threshold_type":user.balance_notify_threshold_type,
-        "balance_notify_threshold":user.balance_notify_threshold.as_ref().map(|v|number(v)).transpose()?,
-        "balance_notify_extra_emails":notify_emails(&user.balance_notify_extra_emails),
-        "total_recharged":number(&user.total_recharged)?,"rpm_limit":user.rpm_limit,
+    let mut dto = shallow(user)?;
+    let out = dto.as_object_mut().expect("shallow user is an object");
+    let Value::Object(bindings) = json!({
         "identities":identities,"auth_bindings":identities,"identity_bindings":identities,
         "email_bound":summaries[0].bound,"linuxdo_bound":summaries[1].bound,
         "oidc_bound":summaries[2].bound,"wechat_bound":summaries[3].bound,"dingtalk_bound":summaries[4].bound,
-    });
-    let out = dto.as_object_mut().expect("object literal");
-    for (key, time) in [
-        ("last_active_at", user.last_active_at),
-        ("deleted_at", user.deleted_at),
-    ] {
-        if let Some(time) = time {
-            out.insert(key.into(), json!(timestamp(time)?));
-        }
-    }
+    }) else {
+        unreachable!("bindings literal is an object")
+    };
+    out.extend(bindings);
     if !avatar_url.is_empty() {
         out.insert("avatar_url".into(), json!(avatar_url));
     }
@@ -133,6 +119,31 @@ pub fn project(
     }
     Ok(dto)
 }
+pub(super) fn shallow(user: &Identity) -> Result<Value> {
+    let mut dto = json!({
+        "id":user.id,"email":user.email,"username":user.username,"role":user.role,
+        "balance":number(&user.balance)?,"frozen_balance":number(&user.frozen_balance)?,
+        "concurrency":user.concurrency,"status":user.status,
+        "allowed_groups":if user.allowed_groups.is_empty(){Value::Null}else{json!(user.allowed_groups)},
+        "created_at":timestamp(user.created_at)?,"updated_at":timestamp(user.updated_at)?,
+        "balance_notify_enabled":user.balance_notify_enabled,
+        "balance_notify_threshold_type":user.balance_notify_threshold_type,
+        "balance_notify_threshold":user.balance_notify_threshold.as_ref().map(|v|number(v)).transpose()?,
+        "balance_notify_extra_emails":notify_emails(&user.balance_notify_extra_emails),
+        "total_recharged":number(&user.total_recharged)?,"rpm_limit":user.rpm_limit,
+    });
+    let out = dto.as_object_mut().expect("object literal");
+    for (key, time) in [
+        ("last_active_at", user.last_active_at),
+        ("deleted_at", user.deleted_at),
+    ] {
+        if let Some(time) = time {
+            out.insert(key.into(), json!(timestamp(time)?));
+        }
+    }
+    Ok(dto)
+}
+
 fn trim(s: &str) -> &str {
     s.trim_matches(char::is_whitespace)
 }

@@ -5,7 +5,7 @@
 use crate::{AppState, config::PanelConfig};
 use axum::{
     Json,
-    extract::{ConnectInfo, Request, State},
+    extract::{ConnectInfo, Path, Request, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -401,6 +401,123 @@ pub(super) async fn read_available_groups(
             .into_response(),
         Err(()) => handler_error(StatusCode::INTERNAL_SERVER_ERROR, 500, "internal error"),
     }
+}
+
+pub(super) async fn read_key_detail(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    use sub2api_store::key_detail::KeyDetailError;
+    let headers = request.headers().clone();
+    let peer = peer_ip(&request);
+    let agent = user_agent(&headers);
+    let auth = match authenticate(&state, &headers, &peer, &agent).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let Ok(id) = id.parse::<i64>() else {
+        return handler_error(StatusCode::BAD_REQUEST, 400, "Invalid key ID");
+    };
+    let Some(panel) = state.panel.as_ref() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "Panel backend is not configured",
+        );
+    };
+    let detail = match panel.store.owned_key_detail(auth.user.id, id).await {
+        Ok(detail) => detail,
+        // Do not distinguish non-owned IDs from deleted or missing IDs.
+        Err(KeyDetailError::Missing) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({"code":404,"message":"api key not found","reason":"API_KEY_NOT_FOUND"}))).into_response(),
+        Err(_) => return handler_error(StatusCode::INTERNAL_SERVER_ERROR, 500, "internal error"),
+    };
+    let language = crate::available_groups::preferred_language(
+        headers
+            .get("accept-language")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
+    );
+    let data = match project_key_detail(detail, &auth.user, &language) {
+        Ok(data) => data,
+        Err(()) => return handler_error(StatusCode::INTERNAL_SERVER_ERROR, 500, "internal error"),
+    };
+    (
+        StatusCode::OK,
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({"code":0, "message":"success", "data":data})),
+    )
+        .into_response()
+}
+
+fn project_key_detail(
+    detail: sub2api_store::key_detail::KeyDetail,
+    user: &Identity,
+    language: &str,
+) -> Result<serde_json::Value, ()> {
+    use serde_json::{Map, Value};
+    let mut data: Map<String, Value> = serde_json::from_str(&detail.json).map_err(|_| ())?;
+    for field in ["ip_whitelist", "ip_blacklist"] {
+        let rules: Option<Vec<Option<String>>> =
+            serde_json::from_value(data.remove(field).ok_or(())?).map_err(|_| ())?;
+        let rules = rules.map(|entries| {
+            entries
+                .into_iter()
+                .map(Option::unwrap_or_default)
+                .collect::<Vec<_>>()
+        });
+        data.insert(field.into(), serde_json::to_value(rules).map_err(|_| ())?);
+    }
+    for field in [
+        "quota",
+        "quota_used",
+        "rate_limit_5h",
+        "rate_limit_1d",
+        "rate_limit_7d",
+        "usage_5h",
+        "usage_1d",
+        "usage_7d",
+    ] {
+        if !data.get(field).is_some_and(Value::is_number) {
+            return Err(());
+        }
+    }
+    for (field, omit_null) in [
+        ("created_at", false),
+        ("updated_at", false),
+        ("last_used_at", false),
+        ("expires_at", false),
+        ("window_5h_start", false),
+        ("window_1d_start", false),
+        ("window_7d_start", false),
+        ("reset_5h_at", true),
+        ("reset_1d_at", true),
+        ("reset_7d_at", true),
+    ] {
+        let time = data.remove(field).ok_or(())?;
+        match time {
+            Value::Null if !omit_null => {
+                data.insert(field.into(), Value::Null);
+            }
+            Value::Null => {}
+            Value::String(time) => {
+                let utc = time.strip_suffix("+00:00").ok_or(())?;
+                data.insert(field.into(), Value::String(format!("{utc}Z")));
+            }
+            _ => return Err(()),
+        }
+    }
+    data.insert(
+        "user".into(),
+        crate::profile::shallow(user).map_err(|_| ())?,
+    );
+    if let Some(group) = detail.group_json {
+        data.insert(
+            "group".into(),
+            crate::available_groups::project(&group, language)?,
+        );
+    }
+    Ok(Value::Object(data))
 }
 
 fn sub2api_server_profile_keys() -> &'static [&'static str] {

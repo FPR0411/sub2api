@@ -4,6 +4,7 @@ mod account_quota;
 pub mod available_groups;
 pub mod group_rates;
 pub mod identity;
+pub mod key_detail;
 pub mod settings;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use std::{net::IpAddr, sync::Arc, time::Duration};

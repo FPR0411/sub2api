@@ -525,3 +525,72 @@ async fn available_groups_use_binding_permissions_and_localized_public_fields() 
     assert_eq!(empty_status, StatusCode::OK);
     assert_eq!(empty_body["data"], serde_json::json!([]));
 }
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn owned_key_detail_preserves_stored_fields_and_effective_usage() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let (other, other_email, other_version) = f.user("user").await;
+    let group_name = format!("{}-key-detail", f.prefix);
+    let group_id: i64 = f.db.query_one(
+        "INSERT INTO public.groups(name,i18n) VALUES($1,'{\"zh\":{\"name\":\"Translated group\"}}') RETURNING id",
+        &[&group_name],
+    ).await.unwrap().get(0);
+    let synthetic = format!("synthetic-{}", f.prefix);
+    let key_id: i64 = f.db.query_one(
+        "INSERT INTO public.api_keys(user_id,key,name,group_id,status,quota,quota_used,ip_whitelist,rate_limit_5h,usage_5h,usage_1d,usage_7d,window_5h_start,window_1d_start) VALUES($1,$2,'Synthetic key',$3,'disabled',20,1.25,'[]',1.5,0.25,9,7,NOW()-INTERVAL '1 hour',NOW()-INTERVAL '26 hours') RETURNING id",
+        &[&owner,&synthetic,&group_id],
+    ).await.unwrap().get(0);
+    let owner_token = signed_token(owner, &email, "user", version);
+    let other_token = signed_token(other, &other_email, "user", other_version);
+    let path = format!("/api/v1/keys/{key_id}");
+    let (status, body) = get_in_language(&path, &owner_token, "zh-CN").await;
+    let (other_status, other_body) = get(&path, &other_token).await;
+    let (bad_status, bad_body) = get("/api/v1/keys/not-an-id", &owner_token).await;
+    f.db.execute(
+        "UPDATE public.api_keys SET deleted_at=NOW() WHERE id=$1",
+        &[&key_id],
+    )
+    .await
+    .unwrap();
+    let (deleted_status, deleted_body) = get(&path, &owner_token).await;
+    f.db.execute("DELETE FROM public.api_keys WHERE id=$1", &[&key_id])
+        .await
+        .unwrap();
+    f.db.execute("DELETE FROM public.groups WHERE id=$1", &[&group_id])
+        .await
+        .unwrap();
+    f.cleanup().await;
+    assert_eq!(status, StatusCode::OK);
+    let d = &body["data"];
+    assert_eq!(body["code"], 0);
+    assert_eq!(d["id"], key_id);
+    assert_eq!(d["user_id"], owner);
+    assert!(d["key"].as_str() == Some(&synthetic));
+    assert_eq!(d["name"], "Synthetic key");
+    assert_eq!(d["status"], "disabled");
+    assert_eq!(d["ip_whitelist"], serde_json::json!([]));
+    assert_eq!(d["ip_blacklist"], serde_json::Value::Null);
+    assert_eq!(d["quota"], 20.0);
+    assert_eq!(d["quota_used"], 1.25);
+    assert_eq!(d["rate_limit_5h"], 1.5);
+    assert_eq!(d["usage_5h"], 0.25);
+    assert_eq!(d["usage_1d"], 0.0);
+    assert_eq!(d["usage_7d"], 0.0);
+    assert!(d["reset_5h_at"].as_str().is_some_and(|t| t.ends_with('Z')));
+    assert!(d["window_1d_start"].is_string());
+    assert!(d.get("reset_1d_at").is_none());
+    assert!(d.get("reset_7d_at").is_none());
+    assert_eq!(d["group"]["name"], "Translated group");
+    assert!(d["group"].get("i18n").is_none());
+    assert_eq!(d["user"]["id"], owner);
+    assert!(d["user"].get("password_hash").is_none());
+    assert!(d["user"].get("identities").is_none());
+    assert_eq!(other_status, StatusCode::NOT_FOUND);
+    assert_eq!(deleted_status, StatusCode::NOT_FOUND);
+    assert_eq!(other_body, deleted_body);
+    assert!(!other_body.to_string().contains(&synthetic));
+    assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_body["message"], "Invalid key ID");
+}

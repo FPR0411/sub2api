@@ -74,9 +74,49 @@ async fn read_groups(
         .try_get(0)
         .map_err(database_error)?;
     let sentinel = i64::try_from(MAX_GROUPS + 1).expect("constant fits i64");
-    let rows = tx.query(
+    let query = format!(
         r#"WITH selected AS (
-            SELECT g.id, g.sort_order, g.name, COALESCE(g.description,'') AS description,
+            SELECT g.sort_order, {GROUP_FIELDS}
+            FROM public.groups g
+            WHERE g.status='active' AND g.deleted_at IS NULL AND CASE
+              WHEN g.subscription_type='subscription' THEN EXISTS (
+                SELECT 1 FROM public.user_subscriptions s WHERE s.user_id=$1 AND s.group_id=g.id
+                  AND s.status='active' AND s.deleted_at IS NULL AND s.expires_at>statement_timestamp())
+              ELSE (NOT $2 AND NOT g.is_exclusive) OR EXISTS (
+                SELECT 1 FROM public.user_allowed_groups a WHERE a.user_id=$1 AND a.group_id=g.id)
+            END
+            ORDER BY g.sort_order, g.id LIMIT $3
+        ), projected AS MATERIALIZED (
+            SELECT sort_order, id,
+                   CASE WHEN octet_length(description)::bigint
+                           + COALESCE(octet_length(i18n::text), 0)
+                           + COALESCE(octet_length(video_model_prices::text), 0)
+                           + COALESCE(octet_length(reasoning_effort_mappings::text), 0) <= 65536
+                        THEN (to_jsonb(selected)-'sort_order')::text END AS data FROM selected
+        )
+        SELECT CASE WHEN count(data) OVER () = count(*) OVER () AND count(*) OVER () < $3 AND sum(octet_length(data)) OVER () <= $4
+               THEN data END FROM projected ORDER BY sort_order, id"#
+    );
+    let rows = tx
+        .query(
+            &query,
+            &[&user_id, &restricted, &sentinel, &MAX_PROJECTION_BYTES],
+        )
+        .await
+        .map_err(database_error)?;
+    let mut groups = Vec::with_capacity(rows.len());
+    for row in rows {
+        groups.push(
+            row.try_get::<_, Option<String>>(0)
+                .map_err(database_error)?
+                .ok_or(AvailableGroupError::DataLimit)?,
+        );
+    }
+    tx.commit().await.map_err(database_error)?;
+    Ok(groups)
+}
+
+pub(crate) const GROUP_FIELDS: &str = r#"g.id, g.name, COALESCE(g.description,'') AS description,
               g.platform, g.rate_multiplier::float8 AS rate_multiplier, g.is_exclusive,
               g.status, g.subscription_type, g.i18n, g.daily_limit_usd::float8 AS daily_limit_usd,
               g.weekly_limit_usd::float8 AS weekly_limit_usd, g.monthly_limit_usd::float8 AS monthly_limit_usd,
@@ -96,36 +136,4 @@ async fn read_groups(
               g.claude_code_only, g.fallback_group_id, g.fallback_group_id_on_invalid_request,
               g.allow_messages_dispatch, g.allow_live, g.require_oauth_only, g.require_privacy_set, g.rpm_limit,
               g.max_reasoning_effort, g.max_reasoning_effort_over_limit, g.reasoning_effort_mappings,
-              g.created_at, g.updated_at
-            FROM public.groups g
-            WHERE g.status='active' AND g.deleted_at IS NULL AND CASE
-              WHEN g.subscription_type='subscription' THEN EXISTS (
-                SELECT 1 FROM public.user_subscriptions s WHERE s.user_id=$1 AND s.group_id=g.id
-                  AND s.status='active' AND s.deleted_at IS NULL AND s.expires_at>statement_timestamp())
-              ELSE (NOT $2 AND NOT g.is_exclusive) OR EXISTS (
-                SELECT 1 FROM public.user_allowed_groups a WHERE a.user_id=$1 AND a.group_id=g.id)
-            END
-            ORDER BY g.sort_order, g.id LIMIT $3
-        ), projected AS MATERIALIZED (
-            SELECT sort_order, id,
-                   CASE WHEN octet_length(description)::bigint
-                           + COALESCE(octet_length(i18n::text), 0)
-                           + COALESCE(octet_length(video_model_prices::text), 0)
-                           + COALESCE(octet_length(reasoning_effort_mappings::text), 0) <= 65536
-                        THEN (to_jsonb(selected)-'sort_order')::text END AS data FROM selected
-        )
-        SELECT CASE WHEN count(data) OVER () = count(*) OVER () AND count(*) OVER () < $3 AND sum(octet_length(data)) OVER () <= $4
-               THEN data END FROM projected ORDER BY sort_order, id"#,
-        &[&user_id, &restricted, &sentinel, &MAX_PROJECTION_BYTES],
-    ).await.map_err(database_error)?;
-    let mut groups = Vec::with_capacity(rows.len());
-    for row in rows {
-        groups.push(
-            row.try_get::<_, Option<String>>(0)
-                .map_err(database_error)?
-                .ok_or(AvailableGroupError::DataLimit)?,
-        );
-    }
-    tx.commit().await.map_err(database_error)?;
-    Ok(groups)
-}
+              g.created_at, g.updated_at"#;

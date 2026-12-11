@@ -24,7 +24,9 @@ $env:SUB2API_LOCAL_DB_TESTS='1'
 cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1
 ```
 
-这两个只读接口不包含分组、API Key 或订阅管理，也不提供计费联动或生产环境保证。
+新增的 `GET /api/v1/keys/{id}` 只读取登录用户自己的未删除 API Key，保留原有配额、有效限速窗口和关联分组响应；凭据响应禁止缓存。对不存在、已删除和不属于当前用户的 ID 返回相同的 `404`，避免暴露归属。当前构建不提供共享实时并发计数（该字段为 0）。同一 PostgreSQL 测试套件验证了权限和响应。
+
+目前仍不包含 API Key 列表或增删改、分组与订阅管理，也不提供计费联动或生产环境保证。
 
 ### 未计费传输只允许本机模拟上游
 
