@@ -1070,3 +1070,82 @@ async fn key_update_preserves_usage_unless_requested_and_audits_the_change() {
         assert!(audit.get::<_, String>(3).is_empty());
     }
 }
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn key_rebinding_enforces_group_permissions_before_mutating() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let (other, foreign_email, foreign_version) = f.user("user").await;
+    let groups: Vec<i64> = f.db.query("INSERT INTO public.groups(name,is_exclusive,status,subscription_type) VALUES ($1::text||'-public',false,'active','standard'),($1::text||'-private',true,'active','standard'),($1::text||'-inactive',false,'inactive','standard'),($1::text||'-subscription',false,'active','subscription') RETURNING id", &[&f.prefix]).await.unwrap().iter().map(|row| row.get(0)).collect();
+    let (public, private, inactive, subscription) = (groups[0], groups[1], groups[2], groups[3]);
+    let secret = format!("synthetic-rebind-{}", f.prefix);
+    let key: i64 = f.db.query_one("INSERT INTO public.api_keys(user_id,key,name,group_id) VALUES($1,$2,'Original',$3) RETURNING id", &[&owner,&secret,&public]).await.unwrap().get(0);
+    let token = signed_token(owner, &email, "user", version);
+    let foreign = signed_token(other, &foreign_email, "user", foreign_version);
+    let deny_foreign = put_key(key, &foreign, serde_json::json!({"group_id":private})).await;
+    let deny_private = put_key(
+        key,
+        &token,
+        serde_json::json!({"group_id":private,"name":"Must not change"}),
+    )
+    .await;
+    let deny_inactive = put_key(key, &token, serde_json::json!({"group_id":inactive})).await;
+    let deny_subscription =
+        put_key(key, &token, serde_json::json!({"group_id":subscription})).await;
+    let missing = put_key(key, &token, serde_json::json!({"group_id":0})).await;
+    f.db.execute(
+        "INSERT INTO public.user_allowed_groups(user_id,group_id) VALUES($1,$2)",
+        &[&owner, &private],
+    )
+    .await
+    .unwrap();
+    let bound = put_key(key, &token, serde_json::json!({"group_id":private,"ip_whitelist":[],"ip_blacklist":[],"rate_limit_5h":0,"rate_limit_1d":0,"rate_limit_7d":0})).await;
+    let unchanged = put_key(key, &token, serde_json::json!({"group_id":null})).await;
+    f.db.execute(
+        "UPDATE public.users SET restrict_public_groups=true WHERE id=$1",
+        &[&owner],
+    )
+    .await
+    .unwrap();
+    let deny_public = put_key(key, &token, serde_json::json!({"group_id":public})).await;
+    let row =
+        f.db.query_one(
+            "SELECT group_id,name FROM public.api_keys WHERE id=$1",
+            &[&key],
+        )
+        .await
+        .unwrap();
+    let audits: i64 = f.db.query_one("SELECT count(*) FROM public.audit_logs WHERE actor_user_id IN ($1,$2) AND action='keys.update'", &[&owner,&other]).await.unwrap().get(0);
+    let events: i64 = f.db.query_one("SELECT count(*) FROM public.auth_cache_invalidation_outbox WHERE cache_key=encode(sha256(convert_to($1,'UTF8')),'hex')", &[&secret]).await.unwrap().get(0);
+    f.db.execute("DELETE FROM public.api_keys WHERE id=$1", &[&key])
+        .await
+        .unwrap();
+    f.db.execute("DELETE FROM public.auth_cache_invalidation_outbox WHERE cache_key=encode(sha256(convert_to($1,'UTF8')),'hex')", &[&secret]).await.unwrap();
+    f.db.execute(
+        "DELETE FROM public.audit_logs WHERE actor_user_id IN ($1,$2)",
+        &[&owner, &other],
+    )
+    .await
+    .unwrap();
+    f.cleanup().await;
+    f.db.execute("DELETE FROM public.groups WHERE id=ANY($1)", &[&groups])
+        .await
+        .unwrap();
+    assert_eq!(bound.0, StatusCode::OK);
+    assert_eq!(bound.1["data"]["group_id"], private);
+    assert_eq!(unchanged.1["data"]["group_id"], private);
+    assert_eq!(deny_foreign.0, StatusCode::NOT_FOUND);
+    assert_eq!(deny_foreign.1["reason"], "API_KEY_NOT_FOUND");
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    assert_eq!(missing.1["reason"], "GROUP_NOT_FOUND");
+    for denied in [deny_private, deny_inactive, deny_public] {
+        assert_eq!(denied.0, StatusCode::FORBIDDEN);
+        assert_eq!(denied.1["reason"], "GROUP_NOT_ALLOWED");
+    }
+    assert_eq!(deny_subscription.0, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(row.get::<_, i64>(0), private);
+    assert_eq!(row.get::<_, String>(1), "Original");
+    assert_eq!(audits, 2);
+    assert_eq!(events, 2);
+}

@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime};
 pub struct KeyPatch<'a> {
     pub name: Option<&'a str>,
     pub status: Option<&'a str>,
+    pub group_id: Option<i64>,
     pub quota: Option<f64>,
     pub reset_quota: bool,
     pub clear_ip: [bool; 2],
@@ -23,6 +24,12 @@ pub enum KeyUpdateError {
     Invalid,
     #[error("API key not found")]
     Missing,
+    #[error("group not found")]
+    MissingGroup,
+    #[error("group not allowed")]
+    GroupDenied,
+    #[error("non-standard group binding is not supported in this build")]
+    UnsupportedGroup,
     #[error("stored key fields exceed budget")]
     DataLimit,
     #[error("API key update outcome not confirmed")]
@@ -89,16 +96,35 @@ async fn update(
 ) -> Result<KeyDetail, KeyUpdateError> {
     let tx = client.transaction().await.map_err(database_error)?;
     tx.batch_execute(&format!("SET LOCAL search_path=pg_catalog, public; SET LOCAL TIME ZONE 'UTC'; SET LOCAL statement_timeout={};", timeout.as_millis())).await.map_err(database_error)?;
+    if let Some(group_id) = patch.group_id {
+        use crate::key_group::KeyGroupError;
+        // Check ownership before checking the group; never reveal group errors
+        // for another user's key. The guarded UPDATE rechecks key existence.
+        let user = tx.query_opt(r#"SELECT u.restrict_public_groups FROM public.users u
+            WHERE u.id=$1 AND u.status='active' AND u.deleted_at IS NULL
+              AND EXISTS (SELECT 1 FROM public.api_keys k WHERE k.id=$2 AND k.user_id=u.id AND k.deleted_at IS NULL)
+            FOR SHARE OF u"#, &[&owner,&id]).await.map_err(database_error)?.ok_or(KeyUpdateError::Missing)?;
+        let restricted: bool = user.try_get(0).map_err(database_error)?;
+        crate::key_group::authorize(&tx, owner, group_id, restricted)
+            .await
+            .map_err(|e| match e {
+                KeyGroupError::Missing => KeyUpdateError::MissingGroup,
+                KeyGroupError::Denied => KeyUpdateError::GroupDenied,
+                KeyGroupError::Unsupported => KeyUpdateError::UnsupportedGroup,
+                KeyGroupError::Store(error) => KeyUpdateError::Store(error),
+            })?;
+    }
     let query = format!(
         r#"
         WITH current_key AS MATERIALIZED (
-            SELECT k.id, k.status, k.expires_at, k.ip_whitelist, k.ip_blacklist, u.role
+            SELECT k.id, k.status, k.expires_at, k.group_id, k.ip_whitelist, k.ip_blacklist, u.role
             FROM public.api_keys k JOIN public.users u ON u.id=k.user_id
             WHERE k.id=$2 AND k.user_id=$1 AND k.deleted_at IS NULL AND u.status='active' AND u.deleted_at IS NULL
             FOR UPDATE OF k
         ), patched AS (
             UPDATE public.api_keys k SET
                 name=COALESCE($3,k.name),
+                group_id=COALESCE($14,k.group_id),
                 quota=COALESCE($5::float8::numeric,k.quota),
                 quota_used=CASE WHEN $6 THEN 0 ELSE k.quota_used END,
                 expires_at=CASE WHEN $7 THEN $8::timestamptz ELSE k.expires_at END,
@@ -118,6 +144,7 @@ async fn update(
             FROM current_key c WHERE c.id=k.id
             RETURNING k.*, c.role AS actor_role, (k.status IS DISTINCT FROM c.status OR
                 k.expires_at IS DISTINCT FROM c.expires_at OR
+                k.group_id IS DISTINCT FROM c.group_id OR
                 k.ip_whitelist IS DISTINCT FROM c.ip_whitelist OR
                 k.ip_blacklist IS DISTINCT FROM c.ip_blacklist) AS trigger_will_enqueue
         ), parsed AS (
@@ -145,6 +172,7 @@ async fn update(
                 &patch.clear_rates[0],
                 &patch.clear_rates[1],
                 &patch.clear_rates[2],
+                &patch.group_id,
             ],
         )
         .await
@@ -161,7 +189,7 @@ async fn update(
     tx.execute(r#"INSERT INTO public.audit_logs(actor_user_id,actor_role,auth_method,action,method,path,status_code,extra)
         VALUES($1,$2,'jwt','keys.update','PUT','/api/v1/keys/:id',200,jsonb_build_object('params',jsonb_build_object('id',$3::bigint::text)))"#,
         &[&owner,&role,&id]).await.map_err(database_error)?;
-    // Status and expiry changes already use the original trigger. Other edits
+    // Status, expiry, binding and IP changes use the original trigger. Other edits
     // (e.g. quota-only) still enqueue an invalidation without storing plaintext.
     if !row.try_get::<_, bool>(2).map_err(database_error)? {
         let key: &str = row.try_get(0).map_err(database_error)?;

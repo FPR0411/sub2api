@@ -755,17 +755,16 @@ pub(super) async fn update_key(
             "Invalid request: rate limits must be finite and non-negative",
         );
     }
-    if input.group_id.is_some()
-        || rules
-            .into_iter()
-            .any(|rules| rules.as_ref().is_some_and(|rules| !rules.is_empty()))
+    if rules
+        .into_iter()
+        .any(|rules| rules.as_ref().is_some_and(|rules| !rules.is_empty()))
         || rates.into_iter().flatten().any(|rate| rate > 0.0)
         || input.reset_rate_limit_usage.unwrap_or(false)
     {
         return handler_error(
             StatusCode::NOT_IMPLEMENTED,
             501,
-            "Group changes, non-empty IP rules, positive spending-rate limits and rate-usage resets are not supported in this build",
+            "Non-empty IP rules, positive spending-rate limits and rate-usage resets are not supported in this build",
         );
     }
     let name = input
@@ -778,6 +777,7 @@ pub(super) async fn update_key(
         status: input.status.as_deref().filter(|s| !s.is_empty()),
         quota: input.quota,
         reset_quota: input.reset_quota.unwrap_or(false),
+        group_id: input.group_id,
         clear_ip: rules.map(Option::is_some),
         clear_rates: rates.map(|rate| rate.is_some()),
         expiry,
@@ -788,6 +788,9 @@ pub(super) async fn update_key(
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"code":404,"message":"api key not found","reason":"API_KEY_NOT_FOUND"})),
         ).into_response(),
+        Err(KeyUpdateError::MissingGroup) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({"code":404,"message":"group not found","reason":"GROUP_NOT_FOUND"}))).into_response(),
+        Err(KeyUpdateError::GroupDenied) => return (StatusCode::FORBIDDEN, Json(serde_json::json!({"code":403,"message":"user is not allowed to bind this group","reason":"GROUP_NOT_ALLOWED"}))).into_response(),
+        Err(KeyUpdateError::UnsupportedGroup) => return handler_error(StatusCode::NOT_IMPLEMENTED, 501, "Non-standard group binding is not supported in this build"),
         Err(KeyUpdateError::Invalid) => return handler_error(StatusCode::BAD_REQUEST, 400, "Invalid request: key name, status or quota"),
         Err(KeyUpdateError::OutcomeUnknown) => return handler_error(StatusCode::INTERNAL_SERVER_ERROR, 500, "Update outcome could not be confirmed; reload key state"),
         Err(KeyUpdateError::Store(_) | KeyUpdateError::DataLimit) => return handler_error(StatusCode::INTERNAL_SERVER_ERROR, 500, "internal error"),

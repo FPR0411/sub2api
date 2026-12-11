@@ -99,20 +99,15 @@ async fn create(
     let role: String = owner.try_get(0).map_err(database_error)?;
     let restricted: bool = owner.try_get(1).map_err(database_error)?;
     if let Some(group_id) = key.group_id {
-        let group = tx.query_opt(r#"SELECT g.status, g.subscription_type, g.is_exclusive,
-             EXISTS(SELECT 1 FROM public.user_allowed_groups a WHERE a.user_id=$1 AND a.group_id=g.id)
-             FROM public.groups g WHERE g.id=$2 AND g.deleted_at IS NULL FOR SHARE OF g"#,
-             &[&owner_id,&group_id]).await.map_err(database_error)?.ok_or(KeyCreateError::MissingGroup)?;
-        let status: String = group.try_get(0).map_err(database_error)?;
-        let kind: String = group.try_get(1).map_err(database_error)?;
-        let exclusive: bool = group.try_get(2).map_err(database_error)?;
-        let granted: bool = group.try_get(3).map_err(database_error)?;
-        if kind == "subscription" {
-            return Err(KeyCreateError::UnsupportedGroup);
-        }
-        if status != "active" || ((restricted || exclusive) && !granted) {
-            return Err(KeyCreateError::GroupDenied);
-        }
+        use crate::key_group::KeyGroupError;
+        crate::key_group::authorize(&tx, owner_id, group_id, restricted)
+            .await
+            .map_err(|e| match e {
+                KeyGroupError::Missing => KeyCreateError::MissingGroup,
+                KeyGroupError::Denied => KeyCreateError::GroupDenied,
+                KeyGroupError::Unsupported => KeyCreateError::UnsupportedGroup,
+                KeyGroupError::Store(error) => KeyCreateError::Store(error),
+            })?;
     }
     // Count soft-deleted keys in the recent limit, so revocation never refunds it.
     let limits = tx.query_one(r#"SELECT

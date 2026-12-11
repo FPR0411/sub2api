@@ -7,6 +7,7 @@ pub mod identity;
 pub mod key_create;
 pub mod key_delete;
 pub mod key_detail;
+mod key_group;
 pub mod key_list;
 pub mod key_update;
 pub mod settings;
