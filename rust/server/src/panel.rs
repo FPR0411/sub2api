@@ -534,6 +534,37 @@ pub(super) async fn change_password(
     }
 }
 
+pub(super) async fn read_platform_quotas(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    let headers = request.headers();
+    let auth = match authenticate(
+        &state,
+        headers,
+        &peer_ip(&request),
+        &user_agent(headers),
+        Scope::Global,
+    )
+    .await
+    {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let panel = state.panel.as_ref().expect("authentication requires panel");
+    match panel.store.user_platform_quotas(auth.user.id).await {
+        Ok(quotas) => Json(
+            serde_json::json!({"code":0,"message":"success","data":{"platform_quotas":quotas}}),
+        )
+        .into_response(),
+        Err(_) => handler_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            500,
+            "Failed to load platform quotas",
+        ),
+    }
+}
+
 fn usage_bool(value: &str, message: &'static str) -> Result<Option<bool>, &'static str> {
     match value.trim() {
         "" => Ok(None),

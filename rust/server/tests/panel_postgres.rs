@@ -1230,6 +1230,77 @@ async fn password_change_compare_and_swap_allows_one_concurrent_writer() {
 
 #[tokio::test]
 #[ignore = "requires opted-in disposable PostgreSQL"]
+async fn platform_quota_read_is_owner_scoped_and_expires_each_window_in_the_view() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let (other, _, _) = f.user("user").await;
+    let (empty, empty_email, empty_version) = f.user("user").await;
+    let token = signed_token(owner, &email, "user", version);
+    let empty_token = signed_token(empty, &empty_email, "user", empty_version);
+    f.db.execute(
+        "INSERT INTO public.user_platform_quotas(user_id,platform,daily_limit_usd,weekly_limit_usd,monthly_limit_usd,daily_usage_usd,weekly_usage_usd,monthly_usage_usd,daily_window_start,weekly_window_start,monthly_window_start,deleted_at)
+         VALUES ($1,'openai',0,NULL,50,3,4,5,now()-interval '2 days',now()+interval '1 day',now()-interval '29 days',NULL),
+                ($1,'anthropic',NULL,25,100,2,6,8,NULL,now()-interval '9 days',now()-interval '31 days',NULL),
+                ($1,'gemini',10,NULL,NULL,0,0,0,NULL,NULL,NULL,now()),
+                ($2,'antigravity',20,NULL,NULL,0,0,0,NULL,NULL,NULL,NULL)",
+        &[&owner,&other],
+    ).await.unwrap();
+    let config = RuntimeConfig {
+        timezone: "Pacific/Honolulu".into(),
+        ..panel_config()
+    };
+    let path = "/api/v1/user/platform-quotas";
+    let read = |path, token| {
+        panel_request_with_config(config.clone(), axum::http::Method::GET, path, token, "")
+    };
+    let filtered_path = format!("{path}?user_id={other}&timezone=UTC");
+    let result = read(&filtered_path, &token).await;
+    let empty_result = read(path, &empty_token).await;
+    let unchanged: bool = f.db.query_one(
+        "SELECT daily_usage_usd=3 AND weekly_usage_usd=4 AND monthly_usage_usd=5 AND daily_window_start IS NOT NULL
+         FROM public.user_platform_quotas WHERE user_id=$1 AND platform='openai'", &[&owner],
+    ).await.unwrap().get(0);
+    f.cleanup().await;
+    assert_eq!(result.0, StatusCode::OK);
+    assert_eq!(empty_result.0, StatusCode::OK);
+    assert_eq!(
+        empty_result.1["data"]["platform_quotas"],
+        serde_json::json!([])
+    );
+    let rows = result.1["data"]["platform_quotas"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let openai = rows.iter().find(|row| row["platform"] == "openai").unwrap();
+    let anthropic = rows
+        .iter()
+        .find(|row| row["platform"] == "anthropic")
+        .unwrap();
+    assert_eq!(openai["daily_usage_usd"], 0.0);
+    assert_eq!(openai["daily_limit_usd"], 0.0);
+    assert!(openai["daily_window_resets_at"].is_null());
+    assert_eq!(openai["weekly_usage_usd"], 4.0);
+    assert!(openai["weekly_limit_usd"].is_null());
+    assert!(
+        openai["weekly_window_resets_at"]
+            .as_str()
+            .unwrap()
+            .ends_with("T00:00:00-10:00")
+    );
+    assert_eq!(openai["monthly_usage_usd"], 5.0);
+    assert_eq!(openai["monthly_limit_usd"], 50.0);
+    assert!(openai["monthly_window_resets_at"].is_string());
+    assert!(openai.get("monthly_window_start").is_none());
+    assert!(openai.get("user_id").is_none());
+    assert_eq!(anthropic["daily_usage_usd"], 2.0);
+    assert!(anthropic["daily_window_resets_at"].is_null());
+    assert_eq!(anthropic["weekly_usage_usd"], 0.0);
+    assert!(anthropic["weekly_window_resets_at"].is_null());
+    assert_eq!(anthropic["monthly_usage_usd"], 0.0);
+    assert!(anthropic["monthly_window_resets_at"].is_null());
+    assert!(unchanged);
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
 async fn key_create_generates_an_owned_key_and_rejects_unsupported_controls() {
     let mut f = Fixture::new().await;
     let (id, email, version) = f.user("user").await;

@@ -8,6 +8,7 @@ use std::time::Duration;
 use tokio_postgres::IsolationLevel;
 
 pub mod errors;
+mod platform_quotas;
 
 pub const MAX_PAGE_SIZE: i64 = 1000;
 pub const MAX_PAGE_BYTES: usize = 1024 * 1024;
