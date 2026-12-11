@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use tokio_postgres::IsolationLevel;
 
-mod errors;
+pub mod errors;
 
 pub const MAX_PAGE_SIZE: i64 = 1000;
 pub const MAX_PAGE_BYTES: usize = 1024 * 1024;

@@ -881,6 +881,87 @@ async fn authorize_user_error_view<'a>(
     Ok((panel, auth.user.id))
 }
 
+fn error_page_query(
+    args: &BTreeMap<String, String>,
+) -> Result<sub2api_store::usage_list::errors::ErrorPageQuery<'_>, &'static str> {
+    use sub2api_store::usage_list::{
+        MAX_PAGE_SIZE,
+        errors::{ErrorPageQuery, ErrorSortBy, MAX_ERROR_PAGE_SIZE},
+    };
+
+    let arg = |key: &str| args.get(key).map_or("", String::as_str);
+    let positive = |raw: &str| {
+        raw.bytes()
+            .all(|byte| byte.is_ascii_digit())
+            .then(|| raw.parse::<i64>().ok().filter(|number| *number > 0))
+            .flatten()
+    };
+    let nonnegative = |key: &str, message: &'static str| match arg(key).trim() {
+        "" => Ok(None),
+        raw => raw
+            .parse::<i64>()
+            .ok()
+            .filter(|number| *number >= 0)
+            .map(Some)
+            .ok_or(message),
+    };
+    let limit = match arg("page_size") {
+        "" => arg("limit"),
+        value => value,
+    };
+    let requested_size = positive(limit)
+        .filter(|size| *size <= MAX_PAGE_SIZE)
+        .unwrap_or(20);
+    let sort_by = match arg("sort_by").trim().to_ascii_lowercase().as_str() {
+        "model" => ErrorSortBy::Model,
+        "status_code" => ErrorSortBy::StatusCode,
+        _ => ErrorSortBy::CreatedAt,
+    };
+    Ok(ErrorPageQuery {
+        page: positive(arg("page"))
+            .unwrap_or(1)
+            .min(i64::MAX / requested_size),
+        page_size: requested_size.min(MAX_ERROR_PAGE_SIZE),
+        start_date: usage_date(arg("start_date"), "start_date")?,
+        end_date: usage_date(arg("end_date"), "end_date")?,
+        timezone: arg("timezone"),
+        model: arg("model").trim(),
+        api_key_id: nonnegative("api_key_id", "Invalid api_key_id")?.filter(|number| *number > 0),
+        status_code: nonnegative("status_code", "Invalid status_code")?,
+        category: arg("category").trim(),
+        sort_by,
+        sort_order: usage_sort_order(arg("sort_order")),
+    })
+}
+
+pub(super) async fn read_usage_errors(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    let headers = request.headers();
+    let (panel, user_id) =
+        match authorize_user_error_view(&state, headers, &peer_ip(&request), &user_agent(headers))
+            .await
+        {
+            Ok(authorized) => authorized,
+            Err(response) => return response,
+        };
+    let args = match usage_args(&request) {
+        Ok(args) => args,
+        Err(message) => return handler_error(StatusCode::BAD_REQUEST, 400, message),
+    };
+    let query = match error_page_query(&args) {
+        Ok(query) => query,
+        Err(message) => return handler_error(StatusCode::BAD_REQUEST, 400, message),
+    };
+    match panel.store.user_error_page(user_id, query).await {
+        Ok(data) => {
+            Json(serde_json::json!({"code":0,"message":"success","data":data})).into_response()
+        }
+        Err(error) => usage_read_error(error, "Failed to load error requests"),
+    }
+}
+
 pub(super) async fn read_usage_error_detail(
     State(state): State<Arc<AppState>>,
     Path(path): Path<String>,
@@ -920,10 +1001,6 @@ pub(super) async fn read_usage_detail(
 ) -> Response {
     use sub2api_store::usage_list::UsageListError;
 
-    // Go reserves this static path for the usage errors endpoint.
-    if path == "errors" {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     let headers = request.headers();
     let auth = match authenticate(&state, headers, &peer_ip(&request), &user_agent(headers)).await {
         Ok(auth) => auth,

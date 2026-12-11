@@ -2141,7 +2141,6 @@ async fn usage_detail_returns_only_the_owned_row_or_the_go_error_envelope() {
     let foreign = get(&format!("/api/v1/usage/{other_id}"), &token).await;
     let bad = get("/api/v1/usage/9223372036854775808", &token).await;
     let zero = get("/api/v1/usage/0", &token).await;
-    let errors = get("/api/v1/usage/errors", &token).await;
     f.cleanup().await;
     f.db.execute("DELETE FROM public.channels WHERE id=$1", &[&channel])
         .await
@@ -2192,7 +2191,6 @@ async fn usage_detail_returns_only_the_owned_row_or_the_go_error_envelope() {
             serde_json::json!({"code":400,"message":"Invalid usage ID"})
         )
     );
-    assert_eq!(errors.0, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -2807,6 +2805,125 @@ async fn usage_error_detail_obeys_visibility_and_owner_scope() {
         )
     );
     assert_eq!(unauthenticated.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn usage_error_list_filters_client_errors_and_pages_visible_fields() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let (other, _, _) = f.user("user").await;
+    let token = signed_token(owner, &email, "user", version);
+    let (key, _) = usage_dependencies(&mut f, owner, 0).await;
+    let (foreign_key, _) = usage_dependencies(&mut f, other, 1).await;
+    let setting = "allow_user_view_error_requests";
+    let before: Option<(String, SystemTime)> =
+        f.db.query_opt(
+            "SELECT value, updated_at FROM public.settings WHERE key=$1",
+            &[&setting],
+        )
+        .await
+        .unwrap()
+        .map(|row| (row.get(0), row.get(1)));
+    let set = "INSERT INTO public.settings(key,value,updated_at) VALUES($1,$2,NOW()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=EXCLUDED.updated_at";
+    f.db.execute(set, &[&setting, &"false"]).await.unwrap();
+    let url = "/api/v1/usage/errors";
+    let closed = get(&format!("{url}?api_key_id=bad"), &token).await;
+    f.db.execute(set, &[&setting, &"true"]).await.unwrap();
+    let ids: Vec<i64> = f.db.query(
+        "INSERT INTO public.ops_error_logs(user_id,api_key_id,created_at,requested_model,error_phase,error_type,
+            status_code,upstream_status_code,is_count_tokens,is_business_limited,error_body)
+         SELECT CASE WHEN mine THEN $1::bigint ELSE $2::bigint END, CASE WHEN mine THEN $3::bigint ELSE $4::bigint END,
+                '2026-01-06 07:30:00+00'::timestamptz + age * interval '1 hour',
+                model,phase,kind,status,upstream,count_tokens,business,'private-body'
+         FROM (VALUES
+            (true, 0,'model%rate','request','rate_limit_error',429,529,false,true),
+            (true, 0,'model-other','request','cyber_policy',200,NULL,false,false),
+            (true, 0,'model-recovered','upstream','provider_error',200,503,false,false),
+            (true, 0,'model-count','request','invalid_request_error',400,NULL,true,false),
+            (false,0,'model-foreign','auth','error',401,NULL,false,false),
+            (true, 1,'model-next-day','auth','error',401,NULL,false,false)
+         ) fixture(mine,age,model,phase,kind,status,upstream,count_tokens,business)
+         RETURNING id", &[&owner,&other,&key,&foreign_key],
+    ).await.unwrap().iter().map(|row| row.get(0)).collect();
+    let range =
+        format!("{url}?start_date=2026-01-05&end_date=2026-01-05&timezone=America%2FLos_Angeles");
+    let first = get(
+        &format!("{range}&limit=1&sort_by=status_code&sort_order=asc&user_id={other}"),
+        &token,
+    )
+    .await;
+    let second = get(
+        &format!("{range}&limit=1&page=2&sort_by=status_code&sort_order=asc"),
+        &token,
+    )
+    .await;
+    let filtered = get(
+        &format!("{range}&model=MODEL%25&status_code=529&category=rate_limit&api_key_id={key}"),
+        &token,
+    )
+    .await;
+    let foreign = get(
+        &format!("{range}&api_key_id={foreign_key}&page_size=500"),
+        &token,
+    )
+    .await;
+    let invalid = get(&format!("{range}&api_key_id=-1"), &token).await;
+    f.db.execute(
+        "DELETE FROM public.ops_error_logs WHERE id=ANY($1)",
+        &[&ids],
+    )
+    .await
+    .unwrap();
+    if let Some((value, updated)) = before {
+        f.db.execute(
+            "UPDATE public.settings SET value=$2,updated_at=$3 WHERE key=$1",
+            &[&setting, &value, &updated],
+        )
+        .await
+        .unwrap();
+    } else {
+        f.db.execute("DELETE FROM public.settings WHERE key=$1", &[&setting])
+            .await
+            .unwrap();
+    }
+    f.cleanup().await;
+
+    assert_eq!(
+        closed,
+        (
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"code":403,"message":"Error requests view is disabled"})
+        )
+    );
+    for result in [&first, &second, &filtered, &foreign] {
+        assert_eq!(result.0, StatusCode::OK, "{}", result.1);
+    }
+    assert_eq!(first.1["data"]["total"], 2);
+    assert_eq!(first.1["data"]["pages"], 2);
+    assert_eq!(first.1["data"]["items"][0]["category"], "cyber");
+    assert_eq!(second.1["data"]["page"], 2);
+    assert_eq!(
+        second.1["data"]["items"][0],
+        serde_json::json!({
+            "id":ids[0],"created_at":"2026-01-06T07:30:00Z","model":"model%rate","inbound_endpoint":"",
+            "status_code":529,"category":"rate_limit","platform":"","message":"","key_name":"usage-key-0",
+            "key_deleted":false,"stream":false
+        })
+    );
+    assert_eq!(filtered.1["data"]["total"], 1);
+    assert_eq!(filtered.1["data"]["items"][0], second.1["data"]["items"][0]);
+    assert_eq!(
+        foreign.1["data"],
+        serde_json::json!({"items":[],"total":0,"page":1,"page_size":100,"pages":1})
+    );
+    assert_eq!(
+        invalid,
+        (
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"code":400,"message":"Invalid api_key_id"})
+        )
+    );
 }
 
 #[tokio::test]

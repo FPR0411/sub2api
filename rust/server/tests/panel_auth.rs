@@ -31,6 +31,7 @@ async fn panel_auth_headers_have_original_string_error_envelopes_before_database
         "/api/v1/usage?model=private-test-filter",
         "/api/v1/usage/1",
         "/api/v1/usage/invalid-id",
+        "/api/v1/usage/errors",
         "/api/v1/usage/errors/1",
         "/api/v1/usage/stats",
         "/api/v1/usage/dashboard/stats",
