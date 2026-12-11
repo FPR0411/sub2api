@@ -78,11 +78,13 @@ Added the Go regular-user flat usage fields, including request-type/legacy flag 
 
 `GET /api/v1/usage` now includes the shallow regular-user DTO relation, sourced from the already authenticated owner identity. It exposes only Go's public user fields (including notification settings and allowed groups), retains null/omitempty and timestamp behavior, and excludes password, notes, TOTP, and admin-only permission controls. A PostgreSQL HTTP RED asserted the missing relation; GREEN validates exact values and sensitive-field absence.
 
-### Active slice — P3.3b2 remaining relations and response-model gate
+### Closed slice — P3.3b2 usage list relations and response-model gate
 
-Add the safe nested API-key, group, and subscription DTOs with Go-compatible optional behavior. Localize group data using `Accept-Language`; add channel-gated `response_model` only when `features_config.expose_response_model` is true. Keep channel/account internals out of regular-user responses.
+The list returns owned API key and subscription relations and localizes the historical usage group with `Accept-Language`. Deleted relations are omitted. Channel configuration is read in the same database snapshot. A boolean `features_config.expose_response_model` enables the final model when it differs from the displayed request model. The serial panel PostgreSQL suite passed 23/23.
 
-Queued: P3.4 usage detail and ownership.
+### Active slice — P3.4 usage detail and ownership
+
+Port `GET /api/v1/usage/:id`, checking Go's status codes for malformed, missing, and foreign records. Reuse the scalar DTO and response-model projection for the owned row. Go's detail repository reads the log without loading the list relations.
 
 ## Delivery gates
 

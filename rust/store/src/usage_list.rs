@@ -1,11 +1,14 @@
 //! Owner-scoped, bounded usage-log pagination.
-use crate::{LocalStore, QuarantinedClient, StoreError, database_error};
+use crate::{
+    LocalStore, QuarantinedClient, StoreError, available_groups::GROUP_FIELDS, database_error,
+    key_detail::KEY_FIELDS,
+};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio_postgres::IsolationLevel;
 
 pub const MAX_PAGE_SIZE: i64 = 1000;
-const MAX_PAGE_BYTES: usize = 1024 * 1024;
+pub const MAX_PAGE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UsageSortBy {
@@ -39,10 +42,16 @@ pub struct UsagePageQuery {
     pub sort_order: UsageSortOrder,
 }
 
-#[derive(Debug)]
 pub struct UsagePage {
-    pub items: Vec<Value>,
+    pub items: Vec<UsageListItem>,
     pub total: i64,
+}
+
+pub struct UsageListItem {
+    pub data: Value,
+    pub api_key: Option<String>,
+    pub group: Option<String>,
+    pub subscription: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -115,7 +124,7 @@ async fn list(
         .await
         .map_err(database_error)?;
     tx.query_one(
-        "SELECT set_config('statement_timeout',$1,true)",
+        "SELECT set_config('statement_timeout',$1,true), set_config('TimeZone','UTC',true)",
         &[&format!("{}ms", statement_timeout.as_millis())],
     )
     .await
@@ -167,14 +176,10 @@ async fn list(
         UsageSortOrder::Asc => "ASC",
         UsageSortOrder::Desc => "DESC",
     };
-    let order_by = match query.sort_by {
-        UsageSortBy::CreatedAt => {
-            format!("public.usage_logs.created_at {sort_order},public.usage_logs.id {sort_order}")
-        }
-        UsageSortBy::Model => format!(
-            "COALESCE(NULLIF(BTRIM(requested_model),''),model) {sort_order},public.usage_logs.id {sort_order}"
-        ),
-        UsageSortBy::Id => format!("public.usage_logs.id {sort_order}"),
+    let sort_value = match query.sort_by {
+        UsageSortBy::CreatedAt => "created_at",
+        UsageSortBy::Model => "COALESCE(NULLIF(BTRIM(requested_model),''),model)",
+        UsageSortBy::Id => "id",
     };
     let total: i64 = tx
         .query_one(
@@ -200,9 +205,9 @@ async fn list(
     let rows = tx
         .query(
             &format!(
-                r#"SELECT id,user_id,api_key_id,account_id,request_id,
-                    CASE WHEN requested_model IS NOT NULL AND BTRIM(requested_model)<>''
-                         THEN requested_model ELSE model END AS model,
+                r#"WITH page AS MATERIALIZED (
+                    SELECT id,user_id,api_key_id,account_id,request_id,model,requested_model,
+                    {sort_value} AS sort_value,channel_id,upstream_response_model,upstream_model,
                     group_id,subscription_id,input_tokens,output_tokens,cache_creation_tokens,
                     cache_read_tokens,cache_creation_5m_tokens,cache_creation_1h_tokens,
                     cache_creation_30m_tokens,cache_creation_12h_tokens,
@@ -218,7 +223,67 @@ async fn list(
                     service_tier,reasoning_effort,requested_reasoning_effort,
                     inbound_endpoint,cache_ttl_overridden,session_id,billing_mode,
                     RTRIM(RTRIM(to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US'),'0'),'.') || 'Z' AS created_at
-                    {FILTERS} ORDER BY {order_by} LIMIT $13 OFFSET $14"#
+                    {FILTERS} ORDER BY sort_value {sort_order}, id {sort_order} LIMIT $13 OFFSET $14
+                 ), related AS MATERIALIZED (
+                    SELECT page.*, k.payload AS key_json, g.payload AS group_json,
+                           s.payload AS subscription_json,
+                           (k.id IS NOT NULL AND k.payload IS NULL)
+                               OR (g.id IS NOT NULL AND g.payload IS NULL) AS relation_too_large,
+                           c.features_config -> 'expose_response_model' = 'true'::jsonb AS expose_response_model
+                    FROM page
+                    LEFT JOIN public.channels c ON c.id=page.channel_id
+                    LEFT JOIN LATERAL (
+                        SELECT id, CASE WHEN COALESCE(octet_length(ip_whitelist::text),0)::bigint
+                                             + COALESCE(octet_length(ip_blacklist::text),0) <= 65536
+                                   THEN to_jsonb(key_data)::text END AS payload
+                        FROM (SELECT {KEY_FIELDS} FROM public.api_keys
+                              WHERE id=page.api_key_id AND user_id=page.user_id AND deleted_at IS NULL) key_data
+                    ) k ON true
+                    LEFT JOIN LATERAL (
+                        SELECT id, CASE WHEN octet_length(description)::bigint + COALESCE(octet_length(i18n::text),0)
+                                             + COALESCE(octet_length(video_model_prices::text),0)
+                                             + COALESCE(octet_length(reasoning_effort_mappings::text),0) <= 65536
+                                   THEN to_jsonb(group_data)::text END AS payload
+                        FROM (SELECT {GROUP_FIELDS} FROM public.groups g
+                              WHERE g.id=page.group_id AND g.deleted_at IS NULL) group_data
+                    ) g ON true
+                    LEFT JOIN LATERAL (
+                       SELECT to_jsonb(subscription_data)::text AS payload
+                       FROM (SELECT id,user_id,group_id,starts_at,expires_at,status,
+                                    daily_window_start,weekly_window_start,monthly_window_start,
+                                    daily_usage_usd::float8,weekly_usage_usd::float8,monthly_usage_usd::float8,
+                                    created_at,updated_at
+                             FROM public.user_subscriptions
+                             WHERE id=page.subscription_id AND user_id=page.user_id AND deleted_at IS NULL) subscription_data
+                    ) s ON true
+                 ), sized AS (
+                    SELECT NOT bool_or(relation_too_large)
+                           AND sum(COALESCE(octet_length(key_json),0)::bigint + COALESCE(octet_length(group_json),0)
+                                   + COALESCE(octet_length(subscription_json),0)) <= $15::bigint AS fits
+                    FROM related
+                 )
+                 SELECT related.id, related.user_id, related.api_key_id, related.account_id, related.request_id,
+                        related.model, related.requested_model, related.group_id, related.subscription_id,
+                        related.input_tokens, related.output_tokens, related.cache_creation_tokens, related.cache_read_tokens,
+                        related.cache_creation_5m_tokens, related.cache_creation_1h_tokens,
+                        related.cache_creation_30m_tokens, related.cache_creation_12h_tokens,
+                        related.input_cost, related.output_cost, related.cache_creation_cost, related.cache_read_cost,
+                        related.total_cost, related.actual_cost, related.rate_multiplier, related.billing_type,
+                        related.request_type, related.stream, related.openai_ws_mode, related.native_compaction_v2,
+                        related.duration_ms, related.first_token_ms, related.long_context_billing_applied,
+                        related.image_count, related.image_size, related.image_input_size, related.image_output_size,
+                        related.image_input_tokens, related.image_input_cost, related.image_output_tokens,
+                        related.image_output_cost, related.image_size_source, related.image_size_breakdown,
+                        related.user_agent, related.ip_address, related.service_tier, related.reasoning_effort,
+                        related.requested_reasoning_effort, related.inbound_endpoint, related.cache_ttl_overridden,
+                        related.session_id, related.billing_mode, related.created_at, sized.fits,
+                        CASE WHEN sized.fits THEN related.key_json END AS key_json,
+                        CASE WHEN sized.fits THEN related.group_json END AS group_json,
+                        CASE WHEN sized.fits THEN related.subscription_json END AS subscription_json,
+                        CASE WHEN expose_response_model THEN upstream_response_model END AS response_model_candidate,
+                        CASE WHEN expose_response_model THEN upstream_model END AS upstream_model_candidate,
+                        COALESCE(expose_response_model,false) AS expose_response_model
+                 FROM related CROSS JOIN sized ORDER BY sort_value {sort_order}, id {sort_order}"#
             ),
             &[
                 &user_id,
@@ -235,6 +300,7 @@ async fn list(
                 &query.timezone,
                 &query.limit,
                 &query.offset,
+                &(MAX_PAGE_BYTES as i64),
             ],
         )
         .await
@@ -242,6 +308,18 @@ async fn list(
     let mut items = Vec::with_capacity(rows.len());
     let mut bytes = 0usize;
     for row in rows {
+        if !row.get::<_, bool>("fits") {
+            return Err(UsageListError::DataLimit);
+        }
+        let api_key: Option<String> = row.get("key_json");
+        let group: Option<String> = row.get("group_json");
+        let subscription: Option<String> = row.get("subscription_json");
+        let raw_model: String = row.get("model");
+        let requested_model: Option<String> = row.get("requested_model");
+        let model = requested_model
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(&raw_model);
         let raw_request_type = row.get::<_, i16>("request_type");
         let raw_stream = row.get::<_, bool>("stream");
         let raw_ws_mode = row.get::<_, bool>("openai_ws_mode");
@@ -277,7 +355,7 @@ async fn list(
             "api_key_id": row.get::<_, i64>("api_key_id"),
             "account_id": row.get::<_, i64>("account_id"),
             "request_id": row.get::<_, Option<String>>("request_id").unwrap_or_default(),
-            "model": row.get::<_, String>("model"),
+            "model": model,
             "group_id": row.get::<_, Option<i64>>("group_id"),
             "subscription_id": row.get::<_, Option<i64>>("subscription_id"),
             "input_tokens": row.get::<_, i32>("input_tokens"),
@@ -352,6 +430,22 @@ async fn list(
                 object.insert(field.to_owned(), json!(value));
             }
         }
+        if row.get::<_, bool>("expose_response_model") {
+            let response_model: Option<String> = row.get("response_model_candidate");
+            let upstream_model: Option<String> = row.get("upstream_model_candidate");
+            let final_model = [
+                response_model.as_deref(),
+                upstream_model.as_deref(),
+                Some(&raw_model),
+            ]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|value| !value.is_empty());
+            if let Some(final_model) = final_model.filter(|value| *value != model) {
+                object.insert("response_model".to_owned(), json!(final_model));
+            }
+        }
         bytes = bytes.saturating_add(
             serde_json::to_vec(&item)
                 .map_err(|_| UsageListError::DataLimit)?
@@ -360,7 +454,12 @@ async fn list(
         if bytes > MAX_PAGE_BYTES {
             return Err(UsageListError::DataLimit);
         }
-        items.push(item);
+        items.push(UsageListItem {
+            data: item,
+            api_key,
+            group,
+            subscription,
+        });
     }
     tx.commit().await.map_err(database_error)?;
     Ok(UsagePage { items, total })

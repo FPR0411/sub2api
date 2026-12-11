@@ -1872,7 +1872,7 @@ async fn usage_list_embeds_the_authenticated_user_shallow_dto_without_admin_note
     assert_eq!(item["user"]["frozen_balance"], 1.25);
     assert_eq!(item["user"]["concurrency"], 9);
     assert_eq!(item["user"]["status"], "active");
-    assert_eq!(item["user"]["allowed_groups"], serde_json::json!([]));
+    assert!(item["user"].get("allowed_groups").unwrap().is_null());
     assert_eq!(item["user"]["balance_notify_enabled"], false);
     assert_eq!(item["user"]["balance_notify_threshold_type"], "percentage");
     assert_eq!(item["user"]["balance_notify_threshold"], 0.75);
@@ -1893,6 +1893,210 @@ async fn usage_list_embeds_the_authenticated_user_shallow_dto_without_admin_note
             item["user"].get(private_field).is_none(),
             "{private_field}: {item}"
         );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn usage_list_embeds_owned_api_key_group_subscription_and_gated_response_model() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let token = signed_token(owner, &email, "user", version);
+    let (key, account) = usage_dependencies(&mut f, owner, 0).await;
+    let (other, _, _) = f.user("user").await;
+    let (foreign_key, _) = usage_dependencies(&mut f, other, 1).await;
+    let (deleted_key, _) = usage_dependencies(&mut f, owner, 2).await;
+    let groups: Vec<i64> = f
+        .db
+        .query(
+            "INSERT INTO public.groups(name,description,i18n) VALUES($1,'base description','{\"zh\":{\"name\":\"本地分组\",\"description\":\"本地说明\"}}'::jsonb),($2,'key group description','{}'::jsonb) RETURNING id",
+            &[&format!("{}-usage-group", f.prefix), &format!("{}-key-group", f.prefix)],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let (usage_group, key_group) = (groups[0], groups[1]);
+    f.db.execute(
+        "UPDATE public.api_keys SET group_id=$2, quota=15.0, quota_used=2.5 WHERE id=$1",
+        &[&key, &key_group],
+    )
+    .await
+    .unwrap();
+    let subscription: i64 = f
+        .db
+        .query_one(
+            "INSERT INTO public.user_subscriptions(user_id,group_id,starts_at,expires_at,status,daily_usage_usd,weekly_usage_usd,monthly_usage_usd,notes) VALUES($1,$2,NOW()-INTERVAL '1 day',NOW()+INTERVAL '30 days','active',0.1,0.2,0.3,'admin-only-subscription-note') RETURNING id",
+            &[&owner, &usage_group],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let foreign_subscription: i64 = f
+        .db
+        .query_one(
+            "INSERT INTO public.user_subscriptions(user_id,group_id,starts_at,expires_at) VALUES($1,$2,NOW(),NOW()+INTERVAL '30 days') RETURNING id",
+            &[&other, &usage_group],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let enabled_channel: i64 = f
+        .db
+        .query_one(
+            "INSERT INTO public.channels(name,features_config) VALUES($1,'{\"expose_response_model\":true}'::jsonb) RETURNING id",
+            &[&format!("{}-usage-channel-on", f.prefix)],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let disabled_channel: i64 = f
+        .db
+        .query_one(
+            "INSERT INTO public.channels(name,features_config) VALUES($1,'{\"expose_response_model\":false}'::jsonb) RETURNING id",
+            &[&format!("{}-usage-channel-off", f.prefix)],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    f.db.execute(
+        "UPDATE public.api_keys SET deleted_at=NOW() WHERE id=$1",
+        &[&deleted_key],
+    )
+    .await
+    .unwrap();
+    insert_usage(&f, owner, key, account, "relation-enabled", 0.0).await;
+    insert_usage(&f, owner, key, account, "relation-disabled", 1.0).await;
+    insert_usage(&f, owner, foreign_key, account, "relation-foreign", 2.0).await;
+    insert_usage(&f, owner, deleted_key, account, "relation-deleted", 3.0).await;
+    f.db.execute(
+        "UPDATE public.usage_logs SET subscription_id=$2 WHERE user_id=$1 AND model='relation-foreign'",
+        &[&owner, &foreign_subscription],
+    )
+    .await
+    .unwrap();
+    f.db.execute(
+        "UPDATE public.usage_logs SET group_id=$2,subscription_id=$3,channel_id=$4,upstream_model='private-mapped-model',upstream_response_model='final-visible-model',model_mapping_chain='private-mapping-chain' WHERE request_id=$1",
+        &[&"request-relation-enabled", &usage_group, &subscription, &enabled_channel],
+    )
+    .await
+    .unwrap();
+    f.db.execute(
+        "UPDATE public.usage_logs SET channel_id=$2,upstream_response_model='private-disabled-model' WHERE request_id=$1",
+        &[&"request-relation-disabled", &disabled_channel],
+    )
+    .await
+    .unwrap();
+
+    let string_flag_channel: i64 = f
+        .db
+        .query_one(
+            "INSERT INTO public.channels(name,features_config) VALUES($1,'{\"expose_response_model\":\"true\"}'::jsonb) RETURNING id",
+            &[&format!("{}-usage-channel-string", f.prefix)],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    for model in [
+        "relation-upstream",
+        "relation-raw",
+        "relation-same",
+        "relation-string",
+    ] {
+        insert_usage(&f, owner, key, account, model, 4.0).await;
+    }
+    f.db.execute(
+        "UPDATE public.usage_logs SET channel_id=$2, model='raw-response', upstream_model=CASE WHEN requested_model='relation-upstream' THEN '  mapped-response  ' END, upstream_response_model=CASE WHEN requested_model='relation-same' THEN ' relation-same ' ELSE E'\t ' END WHERE user_id=$1 AND requested_model IN ('relation-upstream','relation-raw','relation-same')",
+        &[&owner, &enabled_channel],
+    )
+    .await
+    .unwrap();
+    f.db.execute(
+        "UPDATE public.usage_logs SET channel_id=$2 WHERE user_id=$1 AND model='relation-string'",
+        &[&owner, &string_flag_channel],
+    )
+    .await
+    .unwrap();
+
+    let (status, body) = get_in_language("/api/v1/usage", &token, "zh-CN, en;q=0.5").await;
+    f.cleanup().await;
+    f.db.execute("DELETE FROM public.groups WHERE id=ANY($1)", &[&groups])
+        .await
+        .unwrap();
+    f.db.execute(
+        "DELETE FROM public.channels WHERE id=ANY($1)",
+        &[&[enabled_channel, disabled_channel, string_flag_channel].as_slice()],
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(status, StatusCode::OK, "usage list envelope status");
+    let items = body["data"]["items"].as_array().unwrap();
+    let enabled = items
+        .iter()
+        .find(|item| item["model"] == "relation-enabled")
+        .unwrap();
+    assert_eq!(enabled["api_key"]["id"], key);
+    assert_eq!(enabled["api_key"]["user_id"], owner);
+    assert_eq!(
+        enabled["api_key"]["key"],
+        format!("sk-usage-{}-0", f.prefix)
+    );
+    assert_eq!(enabled["api_key"]["name"], "usage-key-0");
+    assert_eq!(enabled["api_key"]["group_id"], key_group);
+    assert_eq!(enabled["api_key"]["quota"], 15.0);
+    assert_eq!(enabled["api_key"]["quota_used"], 2.5);
+    assert!(enabled["api_key"].get("user").is_none());
+    assert!(enabled["api_key"].get("group").is_none());
+    assert_eq!(enabled["group"]["id"], usage_group);
+    assert_eq!(enabled["group"]["name"], "本地分组");
+    assert_eq!(enabled["group"]["description"], "本地说明");
+    assert!(enabled["group"].get("i18n").is_none());
+    assert!(enabled["group"].get("model_routing").is_none());
+    assert!(enabled["group"].get("profit_control_enabled").is_none());
+    assert_eq!(enabled["subscription"]["id"], subscription);
+    assert_eq!(enabled["subscription"]["user_id"], owner);
+    assert_eq!(enabled["subscription"]["group_id"], usage_group);
+    assert_eq!(enabled["subscription"]["daily_usage_usd"], 0.1);
+    assert!(enabled["subscription"].get("notes").is_none());
+    assert!(enabled["subscription"].get("assigned_by").is_none());
+    assert!(enabled["subscription"].get("group").is_none());
+    assert_eq!(enabled["response_model"], "final-visible-model");
+    assert!(enabled.get("upstream_model").is_none());
+    assert!(enabled.get("upstream_response_model").is_none());
+    assert!(enabled.get("model_mapping_chain").is_none());
+
+    let disabled = items
+        .iter()
+        .find(|item| item["model"] == "relation-disabled")
+        .unwrap();
+    assert!(disabled.get("response_model").is_none());
+    assert!(disabled.get("group").is_none());
+    assert!(disabled.get("subscription").is_none());
+    for (model, response_model) in [
+        ("relation-upstream", Some("mapped-response")),
+        ("relation-raw", Some("raw-response")),
+        ("relation-same", None),
+        ("relation-string", None),
+    ] {
+        let item = items.iter().find(|item| item["model"] == model).unwrap();
+        assert_eq!(
+            item.get("response_model")
+                .and_then(serde_json::Value::as_str),
+            response_model,
+            "{model}"
+        );
+        assert_eq!(
+            item.get("response_model").is_some(),
+            response_model.is_some(),
+            "{model}"
+        );
+    }
+    for model in ["relation-foreign", "relation-deleted"] {
+        let item = items.iter().find(|item| item["model"] == model).unwrap();
+        assert!(item.get("api_key").is_none(), "{model}");
+        assert!(item.get("subscription").is_none(), "{model}");
     }
 }
 

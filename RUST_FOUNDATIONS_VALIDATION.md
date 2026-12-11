@@ -169,3 +169,9 @@ The HTTP PostgreSQL test `usage_list_projects_regular_user_scalar_dto_without_ad
 The PostgreSQL HTTP test `usage_list_embeds_the_authenticated_user_shallow_dto_without_admin_notes` first failed because the `user` relation was absent. It now verifies the nested identity and user-visible balance, concurrency, permissions list, notification preferences, and recharge fields while proving `password_hash`, `notes`, TOTP material, and admin permission controls are omitted. The relation uses the already authenticated user identity; no unrelated account or admin DTO is exposed.
 
 The serial `panel_postgres` suite passed **22/22**, `panel_auth` passed **3/3**, and workspace tests, formatting, strict Clippy and the optimized server build all passed. Existing unrelated PostgreSQL tests once failed transiently with query deadlines/connection errors under concurrent compilation; the isolated rerun and complete serial suite then passed.
+
+## Usage list relations and response model — P3.3b2
+
+With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked usage_list_embed -- --ignored --test-threads=1` reproduced two behavioral failures. The API key relation was missing and `user.allowed_groups` was an empty array where Go's shallow association returns null. Both tests then passed.
+
+The full serial panel suite (`cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1`) passed **23/23**. Coverage includes localization, foreign or deleted relation omission, hidden internal fields, and response-model precedence through the upstream response model, upstream routed model, and stored model. An equal model and boolean-false or string-valued channel flags leave the response field absent.
