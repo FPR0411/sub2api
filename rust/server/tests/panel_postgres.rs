@@ -1448,7 +1448,53 @@ async fn usage_list_is_paginated_and_scoped_to_authenticated_user() {
     assert_eq!(status, StatusCode::OK, "{limit_alias}");
     assert_eq!(limit_alias["data"]["page_size"], 2);
 
-    let (status, unsupported) = get("/api/v1/usage?api_key_id=owned", &token).await;
+    let (status, own_key_usage) =
+        get(&format!("/api/v1/usage?api_key_id={owner_key}"), &token).await;
+    assert_eq!(status, StatusCode::OK, "{own_key_usage}");
+    assert_eq!(own_key_usage["data"]["total"], 3);
+    assert!(
+        own_key_usage["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["api_key_id"] == owner_key)
+    );
+
+    let (status, combined) = get(
+        &format!("/api/v1/usage?api_key_id={owner_key}&model=owned-middle"),
+        &token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{combined}");
+    assert_eq!(combined["data"]["total"], 1);
+    assert_eq!(combined["data"]["items"][0]["model"], "owned-middle");
+
+    let (status, foreign_key) = get(&format!("/api/v1/usage?api_key_id={other_key}"), &token).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{foreign_key}");
+    assert_eq!(
+        foreign_key["message"],
+        "Not authorized to access this API key's usage records"
+    );
+
+    f.db.execute(
+        "UPDATE public.api_keys SET deleted_at=NOW() WHERE id=$1",
+        &[&owner_key],
+    )
+    .await
+    .unwrap();
+    let (status, deleted_key) = get(&format!("/api/v1/usage?api_key_id={owner_key}"), &token).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{deleted_key}");
+    assert_eq!(deleted_key["reason"], "API_KEY_NOT_FOUND");
+
+    let (status, missing_key) = get("/api/v1/usage?api_key_id=9223372036854775807", &token).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing_key}");
+    assert_eq!(missing_key["reason"], "API_KEY_NOT_FOUND");
+
+    let (status, malformed_key) = get("/api/v1/usage?api_key_id=not-an-id", &token).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{malformed_key}");
+    assert_eq!(malformed_key["message"], "Invalid api_key_id");
+
+    let (status, unsupported) = get("/api/v1/usage?group_id=not-yet", &token).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{unsupported}");
     assert_eq!(
         unsupported["message"],

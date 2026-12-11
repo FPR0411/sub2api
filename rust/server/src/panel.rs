@@ -331,7 +331,7 @@ pub(super) async fn read_usage_list(
     State(state): State<Arc<AppState>>,
     request: Request,
 ) -> Response {
-    use sub2api_store::usage_list::{MAX_PAGE_SIZE, UsagePageQuery};
+    use sub2api_store::usage_list::{MAX_PAGE_SIZE, UsageListError, UsagePageQuery};
 
     let headers = request.headers().clone();
     let peer = peer_ip(&request);
@@ -349,10 +349,12 @@ pub(super) async fn read_usage_list(
         args.entry(key.into_owned())
             .or_insert_with(|| value.into_owned());
     }
-    if args
-        .keys()
-        .any(|key| !matches!(key.as_str(), "page" | "page_size" | "limit" | "model"))
-    {
+    if args.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "page" | "page_size" | "limit" | "model" | "api_key_id"
+        )
+    }) {
         return handler_error(
             StatusCode::BAD_REQUEST,
             400,
@@ -381,11 +383,20 @@ pub(super) async fn read_usage_list(
     let size = positive(raw_size)
         .filter(|n| *n <= MAX_PAGE_SIZE)
         .unwrap_or(20);
+    let api_key_id = if arg("api_key_id").trim().is_empty() {
+        None
+    } else {
+        match arg("api_key_id").trim().parse::<i64>() {
+            Ok(id) => Some(id),
+            Err(_) => return handler_error(StatusCode::BAD_REQUEST, 400, "Invalid api_key_id"),
+        }
+    };
     let page = positive(arg("page")).unwrap_or(1).min(i64::MAX / size);
     let query = UsagePageQuery {
         limit: size,
         offset: (page - 1) * size,
         model: (!arg("model").trim().is_empty()).then(|| arg("model").trim().to_owned()),
+        api_key_id,
     };
     match panel.store.user_usage_page(auth.user.id, query).await {
         Ok(page_data) => {
@@ -406,6 +417,16 @@ pub(super) async fn read_usage_list(
             )
                 .into_response()
         }
+        Err(UsageListError::ApiKeyNotFound) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"code":404,"message":"api key not found","reason":"API_KEY_NOT_FOUND"})),
+        )
+            .into_response(),
+        Err(UsageListError::ForeignApiKey) => handler_error(
+            StatusCode::FORBIDDEN,
+            403,
+            "Not authorized to access this API key's usage records",
+        ),
         Err(_) => handler_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             500,

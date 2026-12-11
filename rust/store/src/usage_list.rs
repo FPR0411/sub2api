@@ -12,6 +12,7 @@ pub struct UsagePageQuery {
     pub limit: i64,
     pub offset: i64,
     pub model: Option<String>,
+    pub api_key_id: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -22,6 +23,10 @@ pub struct UsagePage {
 
 #[derive(Debug, thiserror::Error)]
 pub enum UsageListError {
+    #[error("api key not found")]
+    ApiKeyNotFound,
+    #[error("the selected API key belongs to another user")]
+    ForeignApiKey,
     #[error("usage page exceeds resource limit")]
     DataLimit,
     #[error("usage read timed out")]
@@ -62,9 +67,13 @@ impl LocalStore {
             ),
         )
         .await
-        .map_err(|_| UsageListError::Timeout)??;
-        lease.clean = true;
-        Ok(result)
+        .map_err(|_| UsageListError::Timeout)?;
+        // Expected filter rejections commit the read-only transaction before returning.
+        lease.clean = matches!(
+            &result,
+            Ok(_) | Err(UsageListError::ApiKeyNotFound | UsageListError::ForeignApiKey)
+        );
+        result
     }
 }
 
@@ -87,18 +96,45 @@ async fn list(
     )
     .await
     .map_err(database_error)?;
+    if let Some(id) = query.api_key_id {
+        // Only read the owner. Disabled keys are still valid filters; tombstones are not.
+        let owner = tx
+            .query_opt(
+                "SELECT user_id FROM public.api_keys WHERE id=$1 AND deleted_at IS NULL",
+                &[&id],
+            )
+            .await
+            .map_err(database_error)?
+            .map(|row| row.try_get::<_, i64>(0).map_err(database_error))
+            .transpose()?;
+        let denied = match owner {
+            None => Some(UsageListError::ApiKeyNotFound),
+            Some(owner) if owner != user_id => Some(UsageListError::ForeignApiKey),
+            Some(_) => None,
+        };
+        if let Some(denied) = denied {
+            tx.commit().await.map_err(database_error)?;
+            return Err(denied);
+        }
+    }
+
+    // Count and page must use identical predicates, always including the caller.
+    const FILTERS: &str = "FROM public.usage_logs WHERE user_id=$1 \
+        AND ($2::text IS NULL OR COALESCE(NULLIF(BTRIM(requested_model),''),model)=$2) \
+        AND ($3::bigint IS NULL OR api_key_id=$3)";
+    let api_key_id = query.api_key_id;
     let total: i64 = tx
         .query_one(
-            "SELECT COUNT(*) FROM public.usage_logs WHERE user_id=$1 AND ($2::text IS NULL OR COALESCE(NULLIF(BTRIM(requested_model),''),model)=$2)",
-            &[&user_id, &query.model],
+            &format!("SELECT COUNT(*) {FILTERS}"),
+            &[&user_id, &query.model, &api_key_id],
         )
         .await
         .map_err(database_error)?
         .get(0);
     let rows = tx
         .query(
-            "SELECT id,user_id,api_key_id,account_id,request_id,COALESCE(NULLIF(BTRIM(requested_model),''),model) AS model,group_id,subscription_id,input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens,input_cost::float8,output_cost::float8,cache_creation_cost::float8,cache_read_cost::float8,total_cost::float8,actual_cost::float8,rate_multiplier::float8,billing_type,stream,duration_ms,RTRIM(RTRIM(to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US'),'0'),'.') || 'Z' AS created_at FROM public.usage_logs WHERE user_id=$1 AND ($2::text IS NULL OR COALESCE(NULLIF(BTRIM(requested_model),''),model)=$2) ORDER BY public.usage_logs.created_at DESC,public.usage_logs.id DESC LIMIT $3 OFFSET $4",
-            &[&user_id, &query.model, &query.limit, &query.offset],
+            &format!("SELECT id,user_id,api_key_id,account_id,request_id,COALESCE(NULLIF(BTRIM(requested_model),''),model) AS model,group_id,subscription_id,input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens,input_cost::float8,output_cost::float8,cache_creation_cost::float8,cache_read_cost::float8,total_cost::float8,actual_cost::float8,rate_multiplier::float8,billing_type,stream,duration_ms,RTRIM(RTRIM(to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US'),'0'),'.') || 'Z' AS created_at {FILTERS} ORDER BY public.usage_logs.created_at DESC,public.usage_logs.id DESC LIMIT $4 OFFSET $5"),
+            &[&user_id, &query.model, &api_key_id, &query.limit, &query.offset],
         )
         .await
         .map_err(database_error)?;

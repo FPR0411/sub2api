@@ -52,13 +52,17 @@ Added authenticated `GET /api/v1/usage` with page/limit pagination, `created_at 
 
 ### Closed cursor — P3.2a user requested-model filter
 
-Added exact `model` filtering to the authenticated usage list. Both the filter and returned model use Go's requested-model expression, falling back to `model` when `requested_model` is blank; SQL keeps the authenticated owner predicate in both count and rows. Evidence: the real-PostgreSQL test first failed with the expected `400` (model key unsupported), then passed for mapped-vs-requested model, blank-requested-model fallback, foreign-user isolation and unsupported-key behavior. Full checks passed; see `RUST_FOUNDATIONS_VALIDATION.md`.
+Added exact `model` filtering to the authenticated usage list. Both the filter and returned model use Go's requested-model expression, falling back to `model` when `requested_model` is blank; SQL keeps the authenticated owner predicate in both count and rows. Evidence: the real-PostgreSQL test first failed with the expected `400` (model key unsupported), then passed for mapped-vs-requested model, blank-requested-model fallback, foreign-user isolation and unsupported `group_id` behavior at that cursor. Full checks passed; see `RUST_FOUNDATIONS_VALIDATION.md`.
 
-### Active cursor — P3.2b API-key/group filters
+### Closed cursor — P3.2b API-key usage filter
 
-**Only this slice:** support `api_key_id` and `group_id` filters. Resolve API-key ownership before listing, return the Go-compatible forbidden/bad-request behavior for invalid or foreign-owned keys, and keep all rows/count constrained to the signed-in user. Add real-PostgreSQL HTTP tests for own key, foreign key, nonexistent key, group intersection and no cross-user disclosure. Do not add request/billing/date/sort filters or DTO fields yet.
+Added Go-compatible signed integer parsing, active-key lookup, `400` for malformed IDs, `404` for missing/deleted keys, and `403` for foreign-owned keys. The key-owner check and filtered count/items share the same read-only Repeatable Read transaction; authenticated user scope remains mandatory. Real-PostgreSQL HTTP assertions cover own key, foreign key, nonexistent key, invalid ID and intersection with model filtering. Full checks passed; see `RUST_FOUNDATIONS_VALIDATION.md`.
 
-Queued: P3.2c request-type/stream, native compaction and billing filters; P3.2d date/timezone and Go-compatible sort rules; P3.3 full regular-user DTO; P3.4 usage detail/ownership. Each remains a separate cursor.
+### Active cursor — P3.2c group usage filter
+
+**Only this slice:** support `group_id` as an exact optional usage-log filter. Parse a trimmed signed base-10 integer using Go-compatible invalid-value handling; intersect count and rows with the authenticated user and any `api_key_id`/`model` filters. Test own/foreign-group rows and combined filters using real PostgreSQL. Do not add request/billing/date/sort filters or DTO fields yet.
+
+Queued: P3.2d request-type/stream, native compaction and billing filters; P3.2e dates/timezone and Go-compatible sort rules; P3.3 full regular-user DTO; P3.4 usage detail/ownership. Each remains a separate cursor.
 
 ## Delivery gates
 
