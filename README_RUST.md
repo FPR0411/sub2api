@@ -13,6 +13,19 @@
 - `rust/resource`：共享字节预留、溢出检查与 RAII 归还；`rust/protocol`：有界 LF/CRLF SSE 增量解析及 OpenAI Chat/Responses usage 只读提取，不估算缺失用量或价格。
 - `rust/server`：真实 HTTP JSON/SSE 传输测试，保留正文原始字节，限制请求/非流式响应/上游数据块，预算耗尽立即拒绝，不建无界等待队列。下游取消会关闭上游，网络帧仍持有字节时不会提前归还预算。共享连接池、禁用重试/重定向、隔离入站凭据，提供请求体、上游头部和流式读取超时。
 
+### 面板分组接口
+
+显式配置本机 PostgreSQL 面板后，`GET /api/v1/groups/rates` 返回当前用户的专属倍率，`GET /api/v1/groups/available` 按普通分组授权或有效订阅列出可绑定的活跃分组。两者都要求认证，复用有界连接池；超限返回错误，不返回截断结果。可用分组只投影用户侧字段，按请求语言选择名称和描述，不返回翻译表或管理字段。
+
+已在专用测试库先复现两个路由均返回 `404`，实现后通过真实 PostgreSQL HTTP 回归：
+
+```powershell
+$env:SUB2API_LOCAL_DB_TESTS='1'
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1
+```
+
+这两个只读接口不包含分组、API Key 或订阅管理，也不提供计费联动或生产环境保证。
+
 ### 未计费传输只允许本机模拟上游
 
 `relay_mode` 默认 `disabled`：鉴权通过后，没有上游返回 `503`，即使配置了真实上游也返回明确的 `501`，不会暗中发起付费请求。

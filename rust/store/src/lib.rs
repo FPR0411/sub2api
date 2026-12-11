@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Local-only PostgreSQL boundary. Not connected to public HTTP or paid relay.
 mod account_quota;
+pub mod available_groups;
 pub mod group_rates;
 pub mod identity;
 pub mod settings;

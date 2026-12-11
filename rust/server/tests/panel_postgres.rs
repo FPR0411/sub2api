@@ -124,9 +124,18 @@ fn panel_config() -> RuntimeConfig {
 }
 
 async fn get(path: &str, token: &str) -> (StatusCode, serde_json::Value) {
+    get_in_language(path, token, "").await
+}
+
+async fn get_in_language(
+    path: &str,
+    token: &str,
+    language: &str,
+) -> (StatusCode, serde_json::Value) {
     let mut request = Request::builder()
         .uri(path)
-        .header("authorization", format!("Bearer {token}"));
+        .header("authorization", format!("Bearer {token}"))
+        .header("accept-language", language);
     request = request.header("user-agent", "sub2api-rust-panel-test/1.0");
     let mut request = request.body(Body::empty()).unwrap();
     request
@@ -428,4 +437,91 @@ async fn over_limit_user_group_rates_never_return_a_partial_map() {
         body,
         serde_json::json!({"code":500,"message":"Failed to load user group rates"})
     );
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn available_groups_use_binding_permissions_and_localized_public_fields() {
+    let mut f = Fixture::new().await;
+    let (id, email, version) = f.user("admin").await;
+    let (empty_id, empty_email, empty_version) = f.user("user").await;
+    f.db.execute(
+        "UPDATE public.users SET restrict_public_groups=true WHERE id IN ($1,$2)",
+        &[&id, &empty_id],
+    )
+    .await
+    .unwrap();
+    let groups = f.db.query(
+        "INSERT INTO public.groups(name,subscription_type,is_exclusive,sort_order,status) SELECT $1::text || '-' || tag, kind, exclusive, rank, status FROM (VALUES ('allowed','standard',true,20,'active'),('future','subscription',true,0,'active'),('plain','standard',false,0,'active'),('allow-only','subscription',false,0,'active'),('expired','subscription',false,0,'active'),('inactive','standard',false,0,'inactive')) AS x(tag,kind,exclusive,rank,status) RETURNING id,name",
+        &[&f.prefix],
+    ).await.unwrap();
+    let ids: std::collections::BTreeMap<_, i64> = groups
+        .iter()
+        .map(|r| (r.get::<_, String>(1), r.get(0)))
+        .collect();
+    let group = |tag: &str| ids[&format!("{}-{tag}", f.prefix)];
+    let (allowed, future, plain, allow_only, expired, inactive) = (
+        group("allowed"),
+        group("future"),
+        group("plain"),
+        group("allow-only"),
+        group("expired"),
+        group("inactive"),
+    );
+    f.db.execute("UPDATE public.groups SET description=NULL, i18n=$2::text::jsonb WHERE id=$1", &[&allowed,&r#"{"zh":{"name":"Fallback name","description":"Do not use this"},"zh-CN":{"name":"Localized group","description":""}}"#]).await.unwrap();
+    f.db.execute(
+        "INSERT INTO public.user_allowed_groups(user_id,group_id) VALUES($1,$2),($1,$3),($1,$4)",
+        &[&id, &allowed, &allow_only, &inactive],
+    )
+    .await
+    .unwrap();
+    f.db.execute("INSERT INTO public.user_subscriptions(user_id,group_id,starts_at,expires_at) VALUES($1,$2,NOW()+INTERVAL '1 day',NOW()+INTERVAL '2 days'),($1,$3,NOW(),NOW()+INTERVAL '1 day'),($1,$4,NOW()-INTERVAL '2 days',NOW()-INTERVAL '1 day')", &[&id,&future,&plain,&expired]).await.unwrap();
+    f.db.execute(
+        "UPDATE public.groups SET video_model_prices=$2::text::jsonb, reasoning_effort_mappings=$3::text::jsonb, created_at='2026-01-02T03:04:05.120000Z' WHERE id=$1",
+        &[&future, &r#"{"xai/grok-video":{"HD":0,"4k":9},"grok-video":{"sd":1,"fhd":-1}}"#, &r#"[{"from":"low","to":"high","model":"","ignored":true}]"#],
+    ).await.unwrap();
+    let auth = signed_token(id, &email, "admin", version);
+    let empty = signed_token(empty_id, &empty_email, "user", empty_version);
+    let (status, body) =
+        get_in_language("/api/v1/groups/available", &auth, "en;q=0.2,zh_CN;q=0.9").await;
+    let (empty_status, empty_body) = get("/api/v1/groups/available", &empty).await;
+    f.cleanup().await;
+    let group_ids: Vec<i64> = ids.values().copied().collect();
+    f.db.execute("DELETE FROM public.groups WHERE id=ANY($1)", &[&group_ids])
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let data = body["data"].as_array().unwrap();
+    assert_eq!(
+        data.iter()
+            .map(|g| g["id"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![future, allowed]
+    );
+    assert_eq!(
+        data[0]["video_model_prices"],
+        serde_json::json!({"grok-imagine-video":{"480p":1.0,"720p":0.0}})
+    );
+    assert_eq!(
+        data[0]["reasoning_effort_mappings"],
+        serde_json::json!([{"from":"low","to":"high"}])
+    );
+    assert_eq!(data[0]["created_at"], "2026-01-02T03:04:05.12Z");
+    let row = &data[1];
+    assert_eq!(row["name"], "Localized group");
+    assert_eq!(row["description"], "");
+    assert_eq!(row["daily_limit_usd"], serde_json::Value::Null);
+    assert_eq!(row["reasoning_effort_mappings"], serde_json::json!([]));
+    for absent in [
+        "i18n",
+        "sort_order",
+        "model_routing",
+        "account_count",
+        "video_model_prices",
+    ] {
+        assert!(row.get(absent).is_none(), "unexpected {absent}");
+    }
+    assert_eq!(row.as_object().unwrap().len(), 49);
+    assert_eq!(empty_status, StatusCode::OK);
+    assert_eq!(empty_body["data"], serde_json::json!([]));
 }

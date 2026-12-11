@@ -359,6 +359,50 @@ pub(super) async fn read_group_rates(
     }
 }
 
+pub(super) async fn read_available_groups(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    use sub2api_store::available_groups::AvailableGroupError;
+    let headers = request.headers().clone();
+    let peer = peer_ip(&request);
+    let agent = user_agent(&headers);
+    let auth = match authenticate(&state, &headers, &peer, &agent).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let Some(panel) = state.panel.as_ref() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "Panel backend is not configured",
+        );
+    };
+    let groups = match panel.store.available_groups(auth.user.id).await {
+        Ok(groups) => groups,
+        Err(AvailableGroupError::MissingUser) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({"code":404,"message":"user not found","reason":"USER_NOT_FOUND"}))).into_response(),
+        Err(_) => return handler_error(StatusCode::INTERNAL_SERVER_ERROR, 500, "internal error"),
+    };
+    let language = crate::available_groups::preferred_language(
+        headers
+            .get("accept-language")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
+    );
+    let result: Result<Vec<_>, _> = groups
+        .iter()
+        .map(|group| crate::available_groups::project(group, &language))
+        .collect();
+    match result {
+        Ok(data) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"code":0,"message":"success","data":data})),
+        )
+            .into_response(),
+        Err(()) => handler_error(StatusCode::INTERNAL_SERVER_ERROR, 500, "internal error"),
+    }
+}
+
 fn sub2api_server_profile_keys() -> &'static [&'static str] {
     crate::profile::BINDING_SETTING_KEYS
 }
