@@ -2928,6 +2928,91 @@ async fn usage_error_list_filters_client_errors_and_pages_visible_fields() {
 
 #[tokio::test]
 #[ignore = "requires opted-in disposable PostgreSQL"]
+async fn daily_key_usage_scopes_rows_and_separates_window_from_buckets() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let (other, _, _) = f.user("user").await;
+    let token = signed_token(owner, &email, "user", version);
+    let (key, account) = usage_dependencies(&mut f, owner, 0).await;
+    let (idle, _) = usage_dependencies(&mut f, owner, 1).await;
+    let (foreign, _) = usage_dependencies(&mut f, other, 2).await;
+    for model in ["daily-first", "daily-second", "daily-outside"] {
+        insert_usage(&f, owner, key, account, model, 0.0).await;
+    }
+    insert_usage(&f, other, key, account, "daily-foreign", 0.0).await;
+    let dates = f.db.query_one(
+        "WITH bounds AS (SELECT date_trunc('day',NOW() AT TIME ZONE 'America/Los_Angeles') AS day), updated AS (
+           UPDATE public.usage_logs SET cache_creation_tokens=2,cache_read_tokens=3,
+               created_at=(day + CASE requested_model WHEN 'daily-first' THEN interval '1 hour'
+                   WHEN 'daily-outside' THEN interval '1 day' ELSE interval '21 hours' END) AT TIME ZONE 'America/Los_Angeles'
+           FROM bounds WHERE api_key_id=$1 RETURNING 1)
+         SELECT day::date::text, (day::date+1)::text FROM bounds", &[&key],
+    ).await.unwrap();
+    let first: &str = dates.get(0);
+    let second: &str = dates.get(1);
+    let url = "/api/v1/user/api-keys";
+    let own = get(
+        &format!("{url}/{key}/usage/daily?days=1&timezone=America%2FLos_Angeles"),
+        &token,
+    )
+    .await;
+    let empty = get(
+        &format!("{url}/{idle}/usage/daily?timezone=America%2FLos_Angeles"),
+        &token,
+    )
+    .await;
+    let foreign = get(&format!("{url}/{foreign}/usage/daily?days=1"), &token).await;
+    let malformed = get(&format!("{url}/bad/usage/daily?days=0"), &token).await;
+    let invalid_days = get(&format!("{url}/{key}/usage/daily?days=%201"), &token).await;
+    f.db.execute(
+        "UPDATE public.api_keys SET deleted_at=NOW() WHERE id=$1",
+        &[&key],
+    )
+    .await
+    .unwrap();
+    let deleted = get(&format!("{url}/{key}/usage/daily?days=1"), &token).await;
+    f.cleanup().await;
+
+    assert_eq!(own.0, StatusCode::OK, "{}", own.1);
+    let point = |date: &str| {
+        serde_json::json!({"date":date,"requests":1,"input_tokens":11,"output_tokens":7,
+        "cache_read_tokens":3,"cache_write_tokens":2,"total_tokens":23,"cost":0.25,"actual_cost":0.2})
+    };
+    assert_eq!(
+        own.1["data"],
+        serde_json::json!({"days":1,"start_date":first,"end_date":first,
+        "items":[point(first),point(second)]})
+    );
+    assert_eq!(empty.0, StatusCode::OK);
+    assert_eq!(empty.1["data"]["days"], 30);
+    assert_eq!(empty.1["data"]["items"], serde_json::json!([]));
+    assert_eq!(
+        foreign,
+        (
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"code":403,"message":"Not authorized to access this API key's usage"})
+        )
+    );
+    assert_eq!(deleted.0, StatusCode::NOT_FOUND);
+    assert_eq!(deleted.1["reason"], "API_KEY_NOT_FOUND");
+    assert_eq!(
+        malformed,
+        (
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"code":400,"message":"Invalid API key ID"})
+        )
+    );
+    assert_eq!(
+        invalid_days,
+        (
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"code":400,"message":"Invalid days, allowed range is 1-90"})
+        )
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
 async fn usage_request_and_billing_filters_include_legacy_rows() {
     let mut f = Fixture::new().await;
     let (owner, email, version) = f.user("user").await;

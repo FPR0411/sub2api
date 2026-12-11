@@ -617,6 +617,71 @@ fn usage_read_error(
     }
 }
 
+pub(super) async fn read_daily_key_usage(
+    State(state): State<Arc<AppState>>,
+    Path(path): Path<String>,
+    request: Request,
+) -> Response {
+    use sub2api_store::usage_list::{
+        MAX_DAILY_KEY_DAYS, UsageAnalytics, UsageFilters, UsageListError,
+    };
+
+    let headers = request.headers();
+    let auth = match authenticate(&state, headers, &peer_ip(&request), &user_agent(headers)).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let Ok(key) = path.parse::<i64>() else {
+        return handler_error(StatusCode::BAD_REQUEST, 400, "Invalid API key ID");
+    };
+    let args = match usage_args(&request) {
+        Ok(args) => args,
+        Err(message) => return handler_error(StatusCode::BAD_REQUEST, 400, message),
+    };
+    let raw_days = args.get("days").map_or("", String::as_str);
+    let days = if raw_days.trim().is_empty() {
+        30
+    } else {
+        match raw_days.parse::<i32>() {
+            Ok(days) if (1..=MAX_DAILY_KEY_DAYS).contains(&days) => days,
+            _ => {
+                return handler_error(
+                    StatusCode::BAD_REQUEST,
+                    400,
+                    "Invalid days, allowed range is 1-90",
+                );
+            }
+        }
+    };
+    let Some(panel) = state.panel.as_ref() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "Panel backend is not configured",
+        );
+    };
+    let filters = UsageFilters {
+        api_key_id: Some(key),
+        timezone: args.get("timezone").cloned(),
+        ..Default::default()
+    };
+    match panel
+        .store
+        .user_usage_analytics(auth.user.id, filters, "", UsageAnalytics::DailyKey(days))
+        .await
+    {
+        Ok(data) => {
+            Json(serde_json::json!({"code":0,"message":"success","data":data})).into_response()
+        }
+        Err(UsageListError::ForeignApiKey) => handler_error(
+            StatusCode::FORBIDDEN,
+            403,
+            "Not authorized to access this API key's usage",
+        ),
+        Err(error) => usage_read_error(error, "Failed to load API key daily usage"),
+    }
+}
+
 pub(super) async fn read_usage_stats(
     State(state): State<Arc<AppState>>,
     request: Request,

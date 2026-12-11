@@ -213,3 +213,7 @@ With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_post
 ## User error list — P3.7b
 
 With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked usage_error_list_filters -- --ignored --test-threads=1` failed with HTTP 404 instead of the expected 403 before implementation. The focused `usage_error_` run passed both list and detail after implementation. The fixture covers local date edges, literal wildcard escaping, numeric status sorting, owner and key scopes, the 100-row page cap, and field omission. It retains client-visible policy blocks and business errors and excludes recovered calls and token-count records. The serial panel suite passed **32/32**.
+
+## Daily API key usage — P3.8
+
+With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked daily_key_usage_scopes -- --ignored --test-threads=1` failed with HTTP 404 instead of 200 before implementation. The test passed after adding the route and query. It covers the half-open Los Angeles date window, Shanghai buckets, both cost fields, cache-write naming, default days, empty results, tombstones, malformed arguments and owner isolation. The serial panel suite passed **33/33**.

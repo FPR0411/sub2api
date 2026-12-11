@@ -72,6 +72,10 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
         .route("/api/v1/auth/me", get(panel::read_profile))
         .route("/api/v1/user/profile", get(panel::read_profile))
         .route("/api/v1/usage", get(panel::read_usage_list))
+        .route(
+            "/api/v1/user/api-keys/{id}/usage/daily",
+            get(panel::read_daily_key_usage),
+        )
         .route("/api/v1/usage/stats", get(panel::read_usage_stats))
         .route(
             "/api/v1/usage/dashboard/stats",

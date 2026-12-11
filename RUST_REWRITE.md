@@ -40,7 +40,7 @@ Work is tracked by **closed deliverables**, not by edits or test-count percentag
 | P0 — frozen baseline and compatibility ledger | Pin the exact Go/Vue baseline; enumerate endpoint patterns and feature families; record current Rust route coverage, major config families and data/migration risks. | **Closed** — source identity checked against the pinned commit; current route delta and config/data boundaries recorded in `RUST_FEATURE_MATRIX.md`. |
 | P1 — bounded runtime foundation | Safe experimental config, bounded request/response/SSE handling, admission/cancellation and deterministic loopback mock behavior; explicitly keep production relay off. | **Closed for this boundary** — the loopback/mock path is tested. Slow-connection and whole-service hardening are intentionally reserved for P7, not silently treated as done. |
 | P2 — PostgreSQL compatibility substrate | Original migration semantics and reusable bounded DB/repository/transaction primitives verified with disposable PostgreSQL; no production data or rollout claim. | **Closed for this substrate only** — all 306 original SQL migrations and focused store primitives have local test evidence. Application startup migration, remote-DB/TLS policy and existing-data rollout remain P7 gates. |
-| P3 — identity and user self-service APIs | Complete each authenticated user workflow against original ownership, DTO, pagination, errors and persistence contracts; close one endpoint family before advancing. | **In progress** — auth/profile, key and group routes are partial. The `/api/v1/usage` endpoint family has closed its focused local checks. P3.8 is active. |
+| P3 — identity and user self-service APIs | Complete each authenticated user workflow against original ownership, DTO, pagination, errors and persistence contracts; close one endpoint family before advancing. | **In progress** — auth/profile, key and group routes are partial. Usage and daily API key reads have passed focused local checks. P3.9 is active. |
 | P4 — durable usage and billing integration | Join provider usage extraction to idempotent PostgreSQL settlement, usage-log writes, retry/reconciliation and quota/window updates; prove no billable work is silently lost. | Not started end-to-end — tested billing repository primitives are not connected to HTTP requests. |
 | P5 — account scheduling and production provider gateway | Account selection/locks/failover, credentials and OAuth refresh, then protocol/provider adapters behind the P4 billing gate. No real provider calls during tests. | Not started — current gateway is loopback mock only. |
 | P6 — remaining user/admin/business surface | Finish user APIs, admin scopes and workflows, subscriptions, payment, monitoring, audit, backup, MCP/plugin and background-job parity, or document any deliberate unsupported capability. | Not started. |
@@ -118,9 +118,13 @@ The list returns owned API key and subscription relations and localizes the hist
 
 `GET /api/v1/usage/errors` uses the detail endpoint's visibility gate and field allowlist. It provides owner-scoped pagination, local date bounds, literal case-insensitive model matching, category and status filters, and stable sorting. The serial panel suite passed 32/32.
 
-### Active slice — P3.8 daily API key usage
+### Closed slice — P3.8 daily API key usage
 
-Port `GET /api/v1/user/api-keys/{id}/usage/daily` with Go's ownership checks and daily window and cost semantics.
+`GET /api/v1/user/api-keys/{id}/usage/daily` validates the original 1–90 day range and checks live-key ownership in the same read-only transaction as the aggregate. The requested timezone sets the calendar window and its labels, and the server timezone sets the usage buckets. The serial panel suite passed 33/33.
+
+### Active slice — P3.9 configurable usage timezone
+
+Use the configured server timezone for usage boundaries, dashboard buckets and key cost windows. Keep the Go default `Asia/Shanghai` when omitted. Verify the shared behavior with a PostgreSQL HTTP fixture before adding the heavy-route limiter.
 
 ## Delivery gates
 

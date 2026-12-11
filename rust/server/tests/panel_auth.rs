@@ -27,6 +27,7 @@ async fn panel_auth_headers_have_original_string_error_envelopes_before_database
     for path in [
         "/api/v1/auth/me",
         "/api/v1/user/profile",
+        "/api/v1/user/api-keys/1/usage/daily",
         "/api/v1/usage",
         "/api/v1/usage?model=private-test-filter",
         "/api/v1/usage/1",

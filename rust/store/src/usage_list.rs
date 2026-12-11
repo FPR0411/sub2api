@@ -35,7 +35,7 @@ pub struct UsagePageQuery {
     pub sort_order: UsageSortOrder,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct UsageFilters {
     pub model: Option<String>,
     pub api_key_id: Option<i64>,
@@ -105,6 +105,7 @@ pub enum UsageListError {
 pub enum UsageAnalytics<'a> {
     Stats,
     Trend(&'a str),
+    DailyKey(i32),
     Models,
     Snapshot {
         granularity: &'a str,
@@ -604,6 +605,10 @@ async fn usage_analytics(
     let mut params = Vec::from(filters.params(&user_id));
     params.extend_from_slice(&[&period, &has_period]);
     let data = match analytics {
+        UsageAnalytics::DailyKey(days) => {
+            let key = filters.api_key_id.ok_or(UsageListError::ApiKeyNotFound)?;
+            daily_key_usage(&tx, user_id, key, filters.timezone.as_deref(), days).await?
+        }
         UsageAnalytics::Stats => stats(&tx, &params).await?,
         UsageAnalytics::Trend(granularity) => trend(&tx, &params, granularity).await?,
         UsageAnalytics::Models => models(&tx, &params).await?,
@@ -821,6 +826,59 @@ async fn stats(
 
 const ANALYTICS_LABELS: &str = "to_char(first_at AT TIME ZONE tz,'YYYY-MM-DD') AS start_date,
     to_char((last_at - interval '24 hours') AT TIME ZONE tz,'YYYY-MM-DD') AS end_date";
+
+pub const MAX_DAILY_KEY_DAYS: i32 = 90;
+
+async fn daily_key_usage(
+    tx: &deadpool_postgres::Transaction<'_>,
+    user_id: i64,
+    key_id: i64,
+    timezone: Option<&str>,
+    days: i32,
+) -> Result<Value, UsageListError> {
+    if !(1..=MAX_DAILY_KEY_DAYS).contains(&days) {
+        return Err(UsageListError::DataLimit);
+    }
+    let rows = tx.query(
+        &format!(r#"WITH zone AS (
+                       SELECT COALESCE((SELECT name FROM pg_timezone_names WHERE name=$3::text), 'Asia/Shanghai') AS tz
+                   ), clock AS (
+                       SELECT (transaction_timestamp() AT TIME ZONE tz)::date AS today,tz FROM zone
+                   ), bounds AS (
+                       SELECT today-($4::int-1) AS first_day,today,tz FROM clock
+                   ), points AS (
+                       SELECT to_char(created_at AT TIME ZONE 'Asia/Shanghai','YYYY-MM-DD') AS date,
+                              {ANALYTICS_TOTALS}
+                       FROM public.usage_logs CROSS JOIN bounds
+                       WHERE user_id=$1 AND api_key_id=$2
+                         AND created_at >= (first_day::timestamp AT TIME ZONE tz)
+                         AND created_at < ((today+1)::timestamp AT TIME ZONE tz)
+                       GROUP BY date ORDER BY date LIMIT 1000
+                   )
+                   SELECT first_day::text AS start_date,today::text AS end_date,points.*
+                   FROM bounds LEFT JOIN points ON true ORDER BY points.date"#),
+        &[&user_id, &key_id, &timezone, &days],
+    ).await.map_err(database_error)?;
+    let first = rows.first().ok_or(UsageListError::DataLimit)?;
+    let items: Vec<_> = rows
+        .iter()
+        .filter_map(|row| {
+            let date = row.get::<_, Option<&str>>("date")?;
+            let mut point = project_analytics_totals(row);
+            let fields = point
+                .as_object_mut()
+                .expect("analytics totals are an object");
+            let writes = fields
+                .remove("cache_creation_tokens")
+                .expect("analytics totals include cache creation tokens");
+            fields.insert("cache_write_tokens".into(), writes);
+            fields.insert("date".into(), json!(date));
+            Some(point)
+        })
+        .collect();
+    Ok(json!({"items":items,"days":days,
+        "start_date":first.get::<_, &str>("start_date"),"end_date":first.get::<_, &str>("end_date")}))
+}
 
 async fn trend(
     tx: &deadpool_postgres::Transaction<'_>,
