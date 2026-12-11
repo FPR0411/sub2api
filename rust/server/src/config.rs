@@ -11,6 +11,7 @@ pub struct RuntimeConfig {
     pub upstream_api_key: Option<String>,
     pub limits: Limits,
     pub panel: Option<PanelConfig>,
+    pub timezone: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -47,6 +48,7 @@ impl Default for RuntimeConfig {
             upstream_api_key: None,
             limits: Limits::default(),
             panel: None,
+            timezone: sub2api_store::DEFAULT_SERVER_TIMEZONE.to_owned(),
         }
     }
 }
@@ -87,6 +89,8 @@ impl RuntimeConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        sub2api_store::validate_timezone_text(&self.timezone)
+            .map_err(|_| ConfigError("invalid server timezone text"))?;
         if let Some(panel) = &self.panel {
             if !self.listen.ip().is_loopback() {
                 return Err(ConfigError("experimental panel listener must be loopback"));

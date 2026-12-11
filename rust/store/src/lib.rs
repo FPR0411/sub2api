@@ -37,11 +37,26 @@ impl Default for StoreLimits {
         }
     }
 }
+pub const DEFAULT_SERVER_TIMEZONE: &str = "Asia/Shanghai";
+
+/// Bounds checked before use as a parameter. PostgreSQL resolves the IANA name.
+pub fn validate_timezone_text(name: &str) -> Result<(), StoreError> {
+    if name.len() > 128
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"/_+-".contains(&byte))
+    {
+        return Err(StoreError::InvalidTimezone);
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct LocalStore {
     pool: Pool,
     admission: Arc<Semaphore>,
     limits: StoreLimits,
+    server_timezone: Arc<str>,
 }
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BillingResult {
@@ -72,6 +87,8 @@ pub enum StoreError {
     LocalOnly,
     #[error("invalid database resource limits")]
     InvalidLimits,
+    #[error("invalid server timezone")]
+    InvalidTimezone,
     #[error("database admission exhausted")]
     Busy,
     #[error("database connection acquisition timed out")]
@@ -138,7 +155,18 @@ impl LocalStore {
             pool,
             admission: Arc::new(Semaphore::new(limits.admitted)),
             limits,
+            server_timezone: Arc::from(DEFAULT_SERVER_TIMEZONE),
         })
+    }
+    pub fn with_server_timezone(mut self, name: &str) -> Result<Self, StoreError> {
+        validate_timezone_text(name)?;
+        if !name.is_empty() {
+            self.server_timezone = Arc::from(name);
+        }
+        Ok(self)
+    }
+    pub fn server_timezone(&self) -> &str {
+        &self.server_timezone
     }
     pub fn snapshot(&self) -> StoreSnapshot {
         let s = self.pool.status();

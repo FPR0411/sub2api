@@ -235,7 +235,11 @@ fn table_preferences(values: &sub2api_store::settings::SettingsValues) -> (i64, 
     (size, options)
 }
 
-fn project(panel: &Panel, values: &sub2api_store::settings::SettingsValues) -> serde_json::Value {
+fn project(
+    panel: &Panel,
+    values: &sub2api_store::settings::SettingsValues,
+    utc_offset: String,
+) -> serde_json::Value {
     // Go `getStringOrDefault`: any non-empty stored value wins verbatim.
     let site_name = match values.get("site_name") {
         Some(raw) if !raw.is_empty() => raw.to_owned(),
@@ -404,8 +408,8 @@ fn project(panel: &Panel, values: &sub2api_store::settings::SettingsValues) -> s
         is_true(values.get("BALANCE_PAYMENT_DISABLED"))
     );
     text_field!("version", env!("CARGO_PKG_VERSION").to_owned());
-    text_field!("server_timezone", panel.server_timezone());
-    text_field!("server_utc_offset", panel.server_utc_offset());
+    text_field!("server_timezone", panel.store.server_timezone().to_owned());
+    text_field!("server_utc_offset", utc_offset);
     bool_field!("balance_low_notify_enabled");
     bool_field!("account_quota_notify_enabled");
     out.insert(
@@ -475,7 +479,11 @@ pub(super) async fn read_public(State(state): State<Arc<AppState>>) -> Response 
         Ok(values) => values,
         Err(_) => return unavailable(),
     };
-    let data = project(panel, &values);
+    let utc_offset = match panel.store.server_utc_offset().await {
+        Ok(offset) => offset,
+        Err(_) => return unavailable(),
+    };
+    let data = project(panel, &values, utc_offset);
     (
         StatusCode::OK,
         Json(serde_json::json!({"code":0,"message":"success","data":data})),

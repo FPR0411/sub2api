@@ -52,7 +52,7 @@ const LIST_WHERE: &str = r#"WHERE e.user_id=$1
     AND (cardinality($8::text[])=0 OR e.error_phase=ANY($8))
     AND (cardinality($9::text[])=0 OR e.error_type=ANY($9))"#;
 const LIST_ZONE: &str = "CROSS JOIN (SELECT COALESCE(
-    (SELECT name FROM pg_timezone_names WHERE name=$4::text), 'Asia/Shanghai') AS name) tz";
+    (SELECT name FROM pg_timezone_names WHERE name=$4::text), current_setting('sub2api.server_timezone')) AS name) tz";
 
 impl LocalStore {
     pub async fn user_error_page(
@@ -74,6 +74,7 @@ impl LocalStore {
                 user_id,
                 None,
                 self.limits.statement_timeout,
+                self.server_timezone(),
             )
             .await?;
             let data = error_page(&tx, user_id, query).await?;
@@ -94,6 +95,7 @@ impl LocalStore {
                 user_id,
                 None,
                 self.limits.statement_timeout,
+                self.server_timezone(),
             )
             .await?;
             let limit = MAX_PAGE_BYTES as i32;

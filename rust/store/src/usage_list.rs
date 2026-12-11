@@ -151,6 +151,7 @@ impl LocalStore {
                 user_id,
                 query,
                 self.limits.statement_timeout,
+                self.server_timezone(),
             ),
         )
         .await
@@ -182,6 +183,7 @@ impl LocalStore {
                 period,
                 analytics,
                 self.limits.statement_timeout,
+                self.server_timezone(),
             ),
         )
         .await
@@ -190,6 +192,30 @@ impl LocalStore {
             &result,
             Ok(_) | Err(UsageListError::ApiKeyNotFound | UsageListError::ForeignApiKey)
         );
+        result
+    }
+
+    pub async fn server_utc_offset(&self) -> Result<String, UsageListError> {
+        let (_admitted, mut lease) = self.usage_client().await?;
+        let result = tokio::time::timeout(self.limits.operation_timeout, async {
+            let tx = begin_usage_analytics(
+                lease.object.as_mut().expect("owned until drop"),
+                0,
+                None,
+                self.limits.statement_timeout,
+                self.server_timezone(),
+            ).await?;
+            let row = tx.query_one(
+                "SELECT EXTRACT(EPOCH FROM (NOW() AT TIME ZONE $1::text - NOW() AT TIME ZONE 'UTC'))::int",
+                &[&self.server_timezone()],
+            ).await.map_err(database_error)?;
+            tx.commit().await.map_err(database_error)?;
+            let offset = row.get::<_, i32>(0);
+            let magnitude = offset.unsigned_abs();
+            let sign = if offset < 0 { '-' } else { '+' };
+            Ok(format!("{sign}{:02}:{:02}", magnitude / 3600, (magnitude % 3600) / 60))
+        }).await.map_err(|_| UsageListError::Timeout)?;
+        lease.clean = result.is_ok();
         result
     }
 
@@ -211,16 +237,17 @@ impl LocalStore {
                 user_id,
                 None,
                 self.limits.statement_timeout,
+                self.server_timezone(),
             )
             .await?;
             let rows = tx.query(
                 r#"WITH clock AS (
                        SELECT transaction_timestamp() AS now_at,
-                              transaction_timestamp() AT TIME ZONE 'Asia/Shanghai' AS local_now
+                              transaction_timestamp() AT TIME ZONE current_setting('sub2api.server_timezone') AS local_now
                    ), bounds AS (
                        SELECT now_at,
-                              (local_now - interval '30 days') AT TIME ZONE 'Asia/Shanghai' AS first_at,
-                              date_trunc('day',local_now) AT TIME ZONE 'Asia/Shanghai' AS today_at
+                              (local_now - interval '30 days') AT TIME ZONE current_setting('sub2api.server_timezone') AS first_at,
+                              date_trunc('day',local_now) AT TIME ZONE current_setting('sub2api.server_timezone') AS today_at
                        FROM clock
                    )
                    SELECT k.id,
@@ -260,6 +287,7 @@ impl LocalStore {
                 user_id,
                 None,
                 self.limits.statement_timeout,
+                self.server_timezone(),
             )
             .await?;
             let data = overview(&tx, user_id).await?;
@@ -401,16 +429,17 @@ const FILTERS: &str = "FROM public.usage_logs WHERE user_id=$1 \
 
 const LIST_DATES: &str = "AND ($10::text IS NULL OR public.usage_logs.created_at >= \
             (($10::text::date)::timestamp AT TIME ZONE COALESCE( \
-                (SELECT name FROM pg_timezone_names WHERE name=$12::text), 'Asia/Shanghai'))) \
+                (SELECT name FROM pg_timezone_names WHERE name=$12::text), current_setting('sub2api.server_timezone')))) \
         AND ($11::text IS NULL OR public.usage_logs.created_at < \
             (((($11::text::date)+1)::timestamp) AT TIME ZONE COALESCE( \
-                (SELECT name FROM pg_timezone_names WHERE name=$12::text), 'Asia/Shanghai')))";
+                (SELECT name FROM pg_timezone_names WHERE name=$12::text), current_setting('sub2api.server_timezone'))))";
 
 async fn list(
     client: &mut deadpool_postgres::Object,
     user_id: i64,
     query: UsagePageQuery,
     statement_timeout: Duration,
+    server_timezone: &str,
 ) -> Result<UsagePage, UsageListError> {
     let tx = client
         .build_transaction()
@@ -419,12 +448,10 @@ async fn list(
         .start()
         .await
         .map_err(database_error)?;
-    tx.query_one(
-        "SELECT set_config('statement_timeout',$1,true), set_config('TimeZone','UTC',true)",
-        &[&format!("{}ms", statement_timeout.as_millis())],
-    )
-    .await
-    .map_err(database_error)?;
+    configure_usage_transaction(&tx, statement_timeout, server_timezone).await?;
+    tx.query_one("SELECT set_config('TimeZone','UTC',true)", &[])
+        .await
+        .map_err(database_error)?;
     if let Err(error) = check_filter_key(&tx, user_id, query.filters.api_key_id).await {
         tx.commit().await.map_err(database_error)?;
         return Err(error);
@@ -549,7 +576,7 @@ async fn list(
 // Go's AddDate normalizes an overflowing day into the following month.
 const ANALYTICS_RANGE: &str = r#"WITH zone AS (
     SELECT COALESCE((SELECT name FROM pg_timezone_names WHERE name=$12::text),
-                    'Asia/Shanghai') AS tz
+                    current_setting('sub2api.server_timezone')) AS tz
 ), clock AS (
     SELECT tz, transaction_timestamp() AT TIME ZONE tz AS local_now FROM zone
 ), bounds AS (
@@ -566,12 +593,38 @@ const ANALYTICS_RANGE: &str = r#"WITH zone AS (
     FROM clock
 )"#;
 
-async fn begin_usage_analytics(
-    client: &mut deadpool_postgres::Object,
+async fn configure_usage_transaction(
+    tx: &deadpool_postgres::Transaction<'_>,
+    statement_timeout: Duration,
+    server_timezone: &str,
+) -> Result<(), UsageListError> {
+    tx.query_one(
+        "SELECT set_config('statement_timeout',$1,true)",
+        &[&format!("{}ms", statement_timeout.as_millis())],
+    )
+    .await
+    .map_err(database_error)?;
+    let configured = tx
+        .query_opt(
+            "SELECT set_config('sub2api.server_timezone',name,true)
+         FROM pg_timezone_names WHERE name=$1",
+            &[&server_timezone],
+        )
+        .await
+        .map_err(database_error)?;
+    if configured.is_none() {
+        return Err(StoreError::InvalidTimezone.into());
+    }
+    Ok(())
+}
+
+async fn begin_usage_analytics<'a>(
+    client: &'a mut deadpool_postgres::Object,
     user_id: i64,
     api_key_id: Option<i64>,
     statement_timeout: Duration,
-) -> Result<deadpool_postgres::Transaction<'_>, UsageListError> {
+    server_timezone: &str,
+) -> Result<deadpool_postgres::Transaction<'a>, UsageListError> {
     let tx = client
         .build_transaction()
         .isolation_level(IsolationLevel::RepeatableRead)
@@ -579,12 +632,7 @@ async fn begin_usage_analytics(
         .start()
         .await
         .map_err(database_error)?;
-    tx.query_one(
-        "SELECT set_config('statement_timeout',$1,true)",
-        &[&format!("{}ms", statement_timeout.as_millis())],
-    )
-    .await
-    .map_err(database_error)?;
+    configure_usage_transaction(&tx, statement_timeout, server_timezone).await?;
     if let Err(error) = check_filter_key(&tx, user_id, api_key_id).await {
         tx.commit().await.map_err(database_error)?;
         return Err(error);
@@ -599,8 +647,16 @@ async fn usage_analytics(
     period: &str,
     analytics: UsageAnalytics<'_>,
     statement_timeout: Duration,
+    server_timezone: &str,
 ) -> Result<Value, UsageListError> {
-    let tx = begin_usage_analytics(client, user_id, filters.api_key_id, statement_timeout).await?;
+    let tx = begin_usage_analytics(
+        client,
+        user_id,
+        filters.api_key_id,
+        statement_timeout,
+        server_timezone,
+    )
+    .await?;
     let has_period = !period.trim().is_empty();
     let mut params = Vec::from(filters.params(&user_id));
     params.extend_from_slice(&[&period, &has_period]);
@@ -652,7 +708,8 @@ const ANALYTICS_TOTALS: &str = "COUNT(*) AS requests,
 const ANALYTICS_DATE_FILTER: &str = "AND created_at >= (SELECT first_at FROM bounds)
     AND created_at < (SELECT last_at FROM bounds)";
 
-const DASHBOARD_TODAY: &str = "date_trunc('day', transaction_timestamp(), 'Asia/Shanghai')";
+const DASHBOARD_TODAY: &str =
+    "date_trunc('day', transaction_timestamp(), current_setting('sub2api.server_timezone'))";
 
 async fn overview(
     tx: &deadpool_postgres::Transaction<'_>,
@@ -841,13 +898,13 @@ async fn daily_key_usage(
     }
     let rows = tx.query(
         &format!(r#"WITH zone AS (
-                       SELECT COALESCE((SELECT name FROM pg_timezone_names WHERE name=$3::text), 'Asia/Shanghai') AS tz
+                       SELECT COALESCE((SELECT name FROM pg_timezone_names WHERE name=$3::text), current_setting('sub2api.server_timezone')) AS tz
                    ), clock AS (
                        SELECT (transaction_timestamp() AT TIME ZONE tz)::date AS today,tz FROM zone
                    ), bounds AS (
                        SELECT today-($4::int-1) AS first_day,today,tz FROM clock
                    ), points AS (
-                       SELECT to_char(created_at AT TIME ZONE 'Asia/Shanghai','YYYY-MM-DD') AS date,
+                       SELECT to_char(created_at AT TIME ZONE current_setting('sub2api.server_timezone'),'YYYY-MM-DD') AS date,
                               {ANALYTICS_TOTALS}
                        FROM public.usage_logs CROSS JOIN bounds
                        WHERE user_id=$1 AND api_key_id=$2
@@ -897,7 +954,7 @@ async fn trend(
         .query(
             &format!(
                 r#"{ANALYTICS_RANGE}, points AS (
-                       SELECT to_char(created_at AT TIME ZONE 'Asia/Shanghai',$15) AS date,
+                       SELECT to_char(created_at AT TIME ZONE current_setting('sub2api.server_timezone'),$15) AS date,
                               {ANALYTICS_TOTALS}
                        {FILTERS} {ANALYTICS_DATE_FILTER}
                        GROUP BY date ORDER BY date LIMIT 1001

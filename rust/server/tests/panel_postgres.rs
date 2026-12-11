@@ -149,6 +149,16 @@ async fn panel_request(
     token: &str,
     language: &str,
 ) -> (StatusCode, serde_json::Value) {
+    panel_request_with_config(panel_config(), method, path, token, language).await
+}
+
+async fn panel_request_with_config(
+    config: RuntimeConfig,
+    method: axum::http::Method,
+    path: &str,
+    token: &str,
+    language: &str,
+) -> (StatusCode, serde_json::Value) {
     let mut request = Request::builder()
         .method(method)
         .uri(path)
@@ -159,11 +169,7 @@ async fn panel_request(
     request
         .extensions_mut()
         .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
-    let response = application(panel_config())
-        .unwrap()
-        .oneshot(request)
-        .await
-        .unwrap();
+    let response = application(config).unwrap().oneshot(request).await.unwrap();
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let body = if bytes.is_empty() {
@@ -2924,6 +2930,49 @@ async fn usage_error_list_filters_client_errors_and_pages_visible_fields() {
             serde_json::json!({"code":400,"message":"Invalid api_key_id"})
         )
     );
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn configured_timezone_drives_usage_and_public_settings() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let token = signed_token(owner, &email, "user", version);
+    let (key, account) = usage_dependencies(&mut f, owner, 0).await;
+    insert_usage(&f, owner, key, account, "custom-zone", 0.0).await;
+    f.db.execute(
+        "UPDATE public.usage_logs SET created_at='2026-07-05 23:45:00+00' WHERE user_id=$1",
+        &[&owner],
+    )
+    .await
+    .unwrap();
+    let config = RuntimeConfig::from_json(&serde_json::to_vec(&serde_json::json!({
+        "timezone":"Pacific/Honolulu",
+        "panel":{
+            "database_url":"host=127.0.0.1 port=55432 user=postgres dbname=sub2api_rust_panel_test",
+            "jwt_secret":SECRET
+        }
+    })).unwrap());
+    let Ok(config) = config else {
+        f.cleanup().await;
+        panic!("RuntimeConfig must accept a configured server timezone");
+    };
+    let request =
+        |path| panel_request_with_config(config.clone(), axum::http::Method::GET, path, &token, "");
+    let list =
+        request("/api/v1/usage?start_date=2026-07-05&end_date=2026-07-05&timezone=Unknown%2FZone")
+            .await;
+    let trend = request("/api/v1/usage/dashboard/trend?start_date=2026-07-05&end_date=2026-07-05&timezone=UTC&granularity=hour").await;
+    let settings = request("/api/v1/settings/public").await;
+    f.cleanup().await;
+
+    assert_eq!(list.0, StatusCode::OK, "{}", list.1);
+    assert_eq!(list.1["data"]["total"], 1);
+    assert_eq!(trend.0, StatusCode::OK, "{}", trend.1);
+    assert_eq!(trend.1["data"]["trend"][0]["date"], "2026-07-05 13:00");
+    assert_eq!(settings.0, StatusCode::OK, "{}", settings.1);
+    assert_eq!(settings.1["data"]["server_timezone"], "Pacific/Honolulu");
+    assert_eq!(settings.1["data"]["server_utc_offset"], "-10:00");
 }
 
 #[tokio::test]

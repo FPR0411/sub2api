@@ -34,7 +34,7 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
     config.validate()?;
     let transport = gateway::Transport::new(&mut config)?;
     let panel = match config.panel.as_ref() {
-        Some(value) => Some(panel::Panel::open(value)?),
+        Some(value) => Some(panel::Panel::open(value, &config.timezone)?),
         None => None,
     };
     let key_hashes = config

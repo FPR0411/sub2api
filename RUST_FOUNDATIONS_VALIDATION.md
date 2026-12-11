@@ -217,3 +217,7 @@ With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_post
 ## Daily API key usage — P3.8
 
 With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked daily_key_usage_scopes -- --ignored --test-threads=1` failed with HTTP 404 instead of 200 before implementation. The test passed after adding the route and query. It covers the half-open Los Angeles date window, Shanghai buckets, both cost fields, cache-write naming, default days, empty results, tombstones, malformed arguments and owner isolation. The serial panel suite passed **33/33**.
+
+## Configurable server timezone — P3.9
+
+With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked configured_timezone_drives -- --ignored --test-threads=1` first failed because runtime configuration rejected `timezone`. After implementation the fixture verified a configured `Pacific/Honolulu` fallback for an invalid request timezone, UTC date bounds with local hourly buckets, and the `-10:00` public UTC offset. The serial panel suite passed **34/34**, and the real-PostgreSQL public-settings suite passed **4/4**.
