@@ -19,3 +19,5 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 ```
 
 The fixture verifies the database name, user, address, port and migration count, and refuses to overwrite existing setting keys. It cleans inserted keys before asserting the response. Database tests remain opt-in; ordinary workspace tests do not exercise PostgreSQL. These corrections are not a claim of full public-settings parity: several OAuth, login-agreement, server-timezone and other upstream behaviors remain incomplete or unverified, and the Rust backend as a whole is experimental and not production-ready.
+
+The `public_registration_email_suffixes_match_go` fixture reproduced a type mismatch: `["@a.com",1]` was returned unchanged instead of `[]`. The same disposable PostgreSQL suite passed 3/3 after normalization. The new test also covers ignored nulls, simple lowercase, invalid labels, wildcard retention, first-occurrence deduplication and invalid JSON. This is public DTO projection only, not registration enforcement.

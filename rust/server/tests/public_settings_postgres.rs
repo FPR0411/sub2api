@@ -229,3 +229,35 @@ async fn unconfigured_panel_does_not_invent_public_settings() {
     assert!(body.get("data").is_none());
     assert_eq!(body["code"], 503);
 }
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn public_registration_email_suffixes_match_go() {
+    let cases: &[(&str, &[&str])] = &[
+        (r#"["@a.com",1]"#, &[]),
+        (r#"["@a.com",{"unused":"value"}]"#, &[]),
+        (r#"["@A.COM",null]"#, &["@a.com"]),
+        (
+            r#"[" Example.COM ","@example.com","*.EDU.CN","bad_domain","-bad.com","bad-.com","@a","a.com.","","K.İO"]"#,
+            &["@example.com", "*.edu.cn", "@k.io"],
+        ),
+        ("null", &[]),
+        ("{}", &[]),
+        ("[", &[]),
+    ];
+    let mut actual = Vec::with_capacity(cases.len());
+    for &(raw, _) in cases {
+        let mut f = Fixture::new().await;
+        f.set("registration_email_suffix_whitelist", raw).await;
+        let (status, body) = get_public().await;
+        f.cleanup().await;
+        actual.push((
+            status,
+            body["data"]["registration_email_suffix_whitelist"].clone(),
+        ));
+    }
+    for ((status, suffixes), &(raw, expected)) in actual.into_iter().zip(cases) {
+        assert_eq!(status, StatusCode::OK, "input: {raw}");
+        assert_eq!(suffixes, serde_json::json!(expected), "input: {raw}");
+    }
+}

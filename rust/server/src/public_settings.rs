@@ -128,12 +128,41 @@ fn text(values: &sub2api_store::settings::SettingsValues, key: &str) -> String {
 fn trimmed_text(values: &sub2api_store::settings::SettingsValues, key: &str) -> String {
     values.get(key).unwrap_or_default().trim().to_owned()
 }
-fn json_array(values: &sub2api_store::settings::SettingsValues, key: &str) -> serde_json::Value {
-    values
-        .get(key)
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.trim()).ok())
-        .filter(serde_json::Value::is_array)
-        .unwrap_or_else(|| serde_json::json!([]))
+fn registration_email_suffixes(raw: &str) -> Vec<String> {
+    // Go unmarshals into []string: null acts like an empty string, but any
+    // other non-string element rejects the entire persisted value.
+    let Ok(items) = serde_json::from_str::<Vec<Option<String>>>(raw.trim()) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    items
+        .into_iter()
+        .flatten()
+        .filter_map(|raw| {
+            // Go applies simple (single-codepoint) Unicode lowercase.
+            let value: String = raw
+                .trim()
+                .chars()
+                .filter_map(|ch| ch.to_lowercase().next())
+                .collect();
+            let (prefix, domain) = match value.strip_prefix("*.") {
+                Some(domain) => ("*.", domain),
+                None => ("@", value.strip_prefix('@').unwrap_or(&value)),
+            };
+            let valid = domain.contains('.')
+                && domain.split('.').all(|label| {
+                    let bytes = label.as_bytes();
+                    bytes.len() <= 63
+                        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+                        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+                        && bytes
+                            .iter()
+                            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+                });
+            valid.then(|| format!("{prefix}{domain}"))
+        })
+        .filter(|suffix| seen.insert(suffix.clone()))
+        .collect()
 }
 // Decode into the original public DTOs rather than returning raw JSON from the
 // settings table. Unknown fields must not be exposed to unauthenticated users.
@@ -255,7 +284,11 @@ fn project(panel: &Panel, values: &sub2api_store::settings::SettingsValues) -> s
     bool_field!("force_email_on_third_party_signup");
     out.insert(
         "registration_email_suffix_whitelist".into(),
-        json_array(values, "registration_email_suffix_whitelist"),
+        serde_json::json!(registration_email_suffixes(
+            values
+                .get("registration_email_suffix_whitelist")
+                .unwrap_or_default()
+        )),
     );
     bool_field!("registration_email_domain_quota_enabled");
     bool_field!(
