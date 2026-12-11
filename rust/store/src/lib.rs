@@ -8,6 +8,7 @@ pub mod key_create;
 pub mod key_delete;
 pub mod key_detail;
 pub mod key_list;
+pub mod key_update;
 pub mod settings;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use std::{net::IpAddr, sync::Arc, time::Duration};

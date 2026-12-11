@@ -81,7 +81,9 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
         )
         .route(
             "/api/v1/keys/{id}",
-            get(panel::read_key_detail).delete(panel::delete_key),
+            get(panel::read_key_detail)
+                .put(panel::update_key)
+                .delete(panel::delete_key),
         )
         .route("/api/v1/auth/login", post(auth_http::login))
         .route("/api/v1/auth/refresh", post(auth_http::refresh))

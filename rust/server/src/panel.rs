@@ -665,6 +665,151 @@ pub(super) async fn read_key_list(
     ).into_response()
 }
 
+#[derive(serde::Deserialize)]
+struct UpdateKeyInput {
+    name: Option<String>,
+    status: Option<String>,
+    quota: Option<f64>,
+    reset_quota: Option<bool>,
+    expires_at: Option<String>,
+    group_id: Option<i64>,
+    ip_whitelist: Option<Vec<String>>,
+    ip_blacklist: Option<Vec<String>>,
+    rate_limit_5h: Option<f64>,
+    rate_limit_1d: Option<f64>,
+    rate_limit_7d: Option<f64>,
+    reset_rate_limit_usage: Option<bool>,
+}
+
+pub(super) async fn update_key(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    use std::time::{Duration, SystemTime};
+    use sub2api_store::key_update::{KeyPatch, KeyUpdateError};
+    let headers = request.headers().clone();
+    let peer = peer_ip(&request);
+    let agent = user_agent(&headers);
+    let auth = match authenticate(&state, &headers, &peer, &agent).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let Ok(id) = id.parse::<i64>() else {
+        return handler_error(StatusCode::BAD_REQUEST, 400, "Invalid key ID");
+    };
+    let Some(panel) = state.panel.as_ref() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "Panel backend is not configured",
+        );
+    };
+    let bytes = match tokio::time::timeout(
+        Duration::from_secs(2),
+        axum::body::to_bytes(request.into_body(), 16384),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => {
+            return handler_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                413,
+                "Request body exceeds limit",
+            );
+        }
+        Err(_) => return handler_error(StatusCode::REQUEST_TIMEOUT, 408, "Request body timed out"),
+    };
+    let Ok(input) = serde_json::from_slice::<UpdateKeyInput>(&bytes) else {
+        return handler_error(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Invalid request: malformed key payload",
+        );
+    };
+    let expiry = match input.expires_at.as_deref() {
+        None => None,
+        Some("") => Some(None),
+        Some(value) => match chrono::DateTime::parse_from_rfc3339(value) {
+            Ok(value) => Some(Some(SystemTime::from(value))),
+            Err(_) => {
+                return handler_error(StatusCode::BAD_REQUEST, 400, "Invalid expires_at format");
+            }
+        },
+    };
+    let rates = [
+        input.rate_limit_5h,
+        input.rate_limit_1d,
+        input.rate_limit_7d,
+    ];
+    let rules = [&input.ip_whitelist, &input.ip_blacklist];
+    if rates
+        .into_iter()
+        .flatten()
+        .any(|rate| !rate.is_finite() || rate < 0.0)
+    {
+        return handler_error(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Invalid request: rate limits must be finite and non-negative",
+        );
+    }
+    if input.group_id.is_some()
+        || rules
+            .into_iter()
+            .any(|rules| rules.as_ref().is_some_and(|rules| !rules.is_empty()))
+        || rates.into_iter().flatten().any(|rate| rate > 0.0)
+        || input.reset_rate_limit_usage.unwrap_or(false)
+    {
+        return handler_error(
+            StatusCode::NOT_IMPLEMENTED,
+            501,
+            "Group changes, non-empty IP rules, positive spending-rate limits and rate-usage resets are not supported in this build",
+        );
+    }
+    let name = input
+        .name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(escaped_key_name);
+    let patch = KeyPatch {
+        name: name.as_deref(),
+        status: input.status.as_deref().filter(|s| !s.is_empty()),
+        quota: input.quota,
+        reset_quota: input.reset_quota.unwrap_or(false),
+        clear_ip: rules.map(Option::is_some),
+        clear_rates: rates.map(|rate| rate.is_some()),
+        expiry,
+    };
+    let result = match panel.store.update_owned_key(auth.user.id, id, patch).await {
+        Ok(value) => value,
+        Err(KeyUpdateError::Missing) => return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"code":404,"message":"api key not found","reason":"API_KEY_NOT_FOUND"})),
+        ).into_response(),
+        Err(KeyUpdateError::Invalid) => return handler_error(StatusCode::BAD_REQUEST, 400, "Invalid request: key name, status or quota"),
+        Err(KeyUpdateError::OutcomeUnknown) => return handler_error(StatusCode::INTERNAL_SERVER_ERROR, 500, "Update outcome could not be confirmed; reload key state"),
+        Err(KeyUpdateError::Store(_) | KeyUpdateError::DataLimit) => return handler_error(StatusCode::INTERNAL_SERVER_ERROR, 500, "internal error"),
+    };
+    let data = match project_key_detail(result, None, "") {
+        Ok(data) => data,
+        Err(()) => {
+            return handler_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                500,
+                "Key was updated but could not be displayed; reload key state",
+            );
+        }
+    };
+    (
+        StatusCode::OK,
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({"code":0,"message":"success","data":data})),
+    )
+        .into_response()
+}
+
 pub(super) async fn delete_key(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,

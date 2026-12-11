@@ -969,3 +969,104 @@ async fn generated_key_limits_include_deleted_rows_and_serialize_writers() {
     assert_eq!(c.0, StatusCode::FORBIDDEN);
     assert_eq!(c.1["reason"], "API_KEY_COUNT_EXCEEDED");
 }
+
+async fn put_key(
+    id: i64,
+    token: &str,
+    payload: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let response = application(panel_config())
+        .unwrap()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/keys/{id}"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn key_update_preserves_usage_unless_requested_and_audits_the_change() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let (other, foreign_email, foreign_version) = f.user("user").await;
+    let secret = format!("synthetic-{}", f.prefix);
+    let key: i64 = f.db.query_one("INSERT INTO public.api_keys(user_id,key,name,status,quota,quota_used,rate_limit_5h,usage_5h,window_5h_start,expires_at) VALUES($1,$2,'Synthetic update','quota_exhausted',2,3,4,1,NOW(),NOW()+INTERVAL '1 day') RETURNING id", &[&owner,&secret]).await.unwrap().get(0);
+    let token = signed_token(owner, &email, "user", version);
+    let foreign = signed_token(other, &foreign_email, "user", foreign_version);
+    let denied = put_key(key, &foreign, serde_json::json!({"name":"Not mine"})).await;
+    let unsupported = put_key(
+        key,
+        &token,
+        serde_json::json!({"name":"must not apply","ip_whitelist":["192.0.2.0/24"]}),
+    )
+    .await;
+    let invalid = put_key(key, &token, serde_json::json!({"expires_at":"yesterday"})).await;
+    let expanded = put_key(
+        key,
+        &token,
+        serde_json::json!({"name":"<Changed>","quota":5}),
+    )
+    .await;
+    let reset = put_key(
+        key,
+        &token,
+        serde_json::json!({"reset_quota":true,"expires_at":"","status":"inactive","group_id":null,"ip_whitelist":[],"ip_blacklist":[],"rate_limit_5h":0,"rate_limit_1d":0,"rate_limit_7d":0}),
+    )
+    .await;
+    let row = f.db.query_one("SELECT key,name,status,quota::float8,quota_used::float8,usage_5h::float8,expires_at IS NULL FROM public.api_keys WHERE id=$1", &[&key]).await.unwrap();
+    let audits = f.db.query("SELECT status_code,extra->'params'->>'id',request_body,credential_masked FROM public.audit_logs WHERE actor_user_id=$1 AND action='keys.update'", &[&owner]).await.unwrap();
+    let invalidations: i64 = f.db.query_one("SELECT count(*) FROM public.auth_cache_invalidation_outbox WHERE cache_key=encode(sha256(convert_to($1,'UTF8')),'hex')", &[&secret]).await.unwrap().get(0);
+    f.db.execute("DELETE FROM public.api_keys WHERE id=$1", &[&key])
+        .await
+        .unwrap();
+    f.db.execute("DELETE FROM public.auth_cache_invalidation_outbox WHERE cache_key=encode(sha256(convert_to($1,'UTF8')),'hex')", &[&secret]).await.unwrap();
+    f.db.execute(
+        "DELETE FROM public.audit_logs WHERE actor_user_id IN ($1,$2)",
+        &[&owner, &other],
+    )
+    .await
+    .unwrap();
+    f.cleanup().await;
+    assert_eq!(expanded.0, StatusCode::OK);
+    assert_eq!(expanded.1["data"]["quota_used"], 3.0);
+    assert_eq!(expanded.1["data"]["status"], "active");
+    assert_eq!(expanded.1["data"]["usage_5h"], 1.0);
+    assert_eq!(reset.0, StatusCode::OK);
+    assert_eq!(reset.1["data"]["status"], "inactive");
+    assert_eq!(reset.1["data"]["quota_used"], 0.0);
+    assert_eq!(reset.1["data"]["rate_limit_5h"], 0.0);
+    assert_eq!(reset.1["data"]["ip_whitelist"], serde_json::json!([]));
+    assert_eq!(reset.1["data"]["expires_at"], serde_json::Value::Null);
+    assert_eq!(denied.0, StatusCode::NOT_FOUND);
+    assert!(!denied.1.to_string().contains(&secret));
+    assert_eq!(unsupported.0, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(invalid.0, StatusCode::BAD_REQUEST);
+    assert!(row.get::<_, String>(0) == secret);
+    assert_eq!(row.get::<_, String>(1), "&lt;Changed&gt;");
+    assert_eq!(row.get::<_, String>(2), "inactive");
+    assert_eq!(row.get::<_, f64>(3), 5.0);
+    assert_eq!(row.get::<_, f64>(4), 0.0);
+    assert_eq!(row.get::<_, f64>(5), 1.0);
+    assert!(row.get::<_, bool>(6));
+    assert_eq!(audits.len(), 2);
+    assert_eq!(invalidations, 2);
+    for audit in audits {
+        assert_eq!(audit.get::<_, i32>(0), 200);
+        assert_eq!(audit.get::<_, String>(1), key.to_string());
+        assert!(audit.get::<_, String>(2).is_empty());
+        assert!(audit.get::<_, String>(3).is_empty());
+    }
+}
