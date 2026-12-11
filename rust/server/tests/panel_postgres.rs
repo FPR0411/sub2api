@@ -139,7 +139,12 @@ async fn get(path: &str, token: &str) -> (StatusCode, serde_json::Value) {
         .unwrap();
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    (status, serde_json::from_slice(&bytes).unwrap())
+    let body = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, body)
 }
 
 fn signed_token(id: i64, email: &str, role: &str, version: i64) -> String {
@@ -338,4 +343,89 @@ async fn avatar_and_auth_identities_are_read_from_the_database() {
         f.db.execute("DELETE FROM public.user_avatars WHERE user_id=$1", &[&id])
             .await;
     f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn user_group_rates_are_scoped_to_the_signed_in_user() {
+    let mut f = Fixture::new().await;
+    let (id, email, version) = f.user("user").await;
+    let (other_id, _, _) = f.user("user").await;
+    let (empty_id, empty_email, empty_version) = f.user("user").await;
+    let groups: Vec<i64> = f.db.query(
+        "INSERT INTO public.groups(name) SELECT $1::text || '-rates-' || i::text FROM generate_series(1,3) AS i RETURNING id",
+        &[&f.prefix],
+    ).await.unwrap().iter().map(|row| row.get(0)).collect();
+    f.db.execute(
+        "INSERT INTO public.user_group_rate_multipliers(user_id,group_id,rate_multiplier,rpm_override) VALUES($1,$3,1.125,NULL),($1,$4,NULL,17),($2,$5,2.75,NULL)",
+        &[&id, &other_id, &groups[0], &groups[1], &groups[2]],
+    ).await.unwrap();
+    let token = signed_token(id, &email, "user", version);
+    let empty_token = signed_token(empty_id, &empty_email, "user", empty_version);
+    let (status, body) = get("/api/v1/groups/rates", &token).await;
+    let (empty_status, empty_body) = get("/api/v1/groups/rates", &empty_token).await;
+    f.db.execute(
+        "DELETE FROM public.user_group_rate_multipliers WHERE user_id IN ($1,$2)",
+        &[&id, &other_id],
+    )
+    .await
+    .unwrap();
+    f.db.execute("DELETE FROM public.groups WHERE id=ANY($1)", &[&groups])
+        .await
+        .unwrap();
+    f.cleanup().await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "route should serve the actual user rates: {body}"
+    );
+    assert_eq!(
+        body,
+        serde_json::json!({"code":0,"message":"success","data":{(groups[0].to_string()):1.125}})
+    );
+    assert_eq!(
+        empty_status,
+        StatusCode::OK,
+        "user without overrides: {empty_body}"
+    );
+    assert_eq!(empty_body["data"], serde_json::json!({}));
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn over_limit_user_group_rates_never_return_a_partial_map() {
+    let mut f = Fixture::new().await;
+    let (id, email, version) = f.user("user").await;
+    let group_prefix = format!("{}-rate-cap-", f.prefix);
+    let token = signed_token(id, &email, "user", version);
+    f.db.execute(
+        "WITH g AS (INSERT INTO public.groups(name) SELECT $2::text || i::text FROM generate_series(1,1024) AS i RETURNING id) INSERT INTO public.user_group_rate_multipliers(user_id,group_id,rate_multiplier) SELECT $1,g.id,1 FROM g",
+        &[&id, &group_prefix],
+    ).await.unwrap();
+    let (limit_status, limit_body) = get("/api/v1/groups/rates", &token).await;
+    f.db.execute(
+        "WITH g AS (INSERT INTO public.groups(name) VALUES($2::text || 'overflow') RETURNING id) INSERT INTO public.user_group_rate_multipliers(user_id,group_id,rate_multiplier) SELECT $1,g.id,1 FROM g",
+        &[&id, &group_prefix],
+    ).await.unwrap();
+    let (status, body) = get("/api/v1/groups/rates", &token).await;
+    f.db.execute(
+        "DELETE FROM public.user_group_rate_multipliers WHERE user_id=$1",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    f.db.execute(
+        "DELETE FROM public.groups WHERE starts_with(name,$1)",
+        &[&group_prefix],
+    )
+    .await
+    .unwrap();
+    f.cleanup().await;
+    assert_eq!(limit_status, StatusCode::OK);
+    assert_eq!(limit_body["data"].as_object().unwrap().len(), 1024);
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        body,
+        serde_json::json!({"code":500,"message":"Failed to load user group rates"})
+    );
 }

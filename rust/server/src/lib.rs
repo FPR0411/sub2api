@@ -69,6 +69,7 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
         .route("/v1/chat/completions", post(gateway::relay))
         .route("/api/v1/auth/me", get(panel::read_profile))
         .route("/api/v1/user/profile", get(panel::read_profile))
+        .route("/api/v1/groups/rates", get(panel::read_group_rates))
         .route("/api/v1/auth/login", post(auth_http::login))
         .route("/api/v1/auth/refresh", post(auth_http::refresh))
         .route("/api/v1/auth/logout", post(auth_http::logout))

@@ -325,6 +325,40 @@ pub(super) async fn read_profile(State(state): State<Arc<AppState>>, request: Re
         .into_response()
 }
 
+/// Read only the authenticated user's rate overrides; query parameters cannot
+/// choose a user, and RPM overrides are not rate data.
+pub(super) async fn read_group_rates(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    let peer = peer_ip(&request);
+    let agent = user_agent(request.headers());
+    let headers = request.headers().clone();
+    let auth = match authenticate(&state, &headers, &peer, &agent).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let Some(panel) = state.panel.as_ref() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "Panel backend is not configured",
+        );
+    };
+    match panel.store.user_group_rates(auth.user.id).await {
+        Ok(rates) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"code":0,"message":"success","data":rates})),
+        )
+            .into_response(),
+        Err(_) => handler_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            500,
+            "Failed to load user group rates",
+        ),
+    }
+}
+
 fn sub2api_server_profile_keys() -> &'static [&'static str] {
     crate::profile::BINDING_SETTING_KEYS
 }
