@@ -497,13 +497,11 @@ pub(super) async fn create_key(State(state): State<Arc<AppState>>, request: Requ
             "Invalid request: key name, quota, limits or expiration",
         );
     }
-    if input.custom_key.as_ref().is_some_and(|key| !key.is_empty())
-        || rates.into_iter().flatten().any(|value| value > 0.0)
-    {
+    if input.custom_key.as_ref().is_some_and(|key| !key.is_empty()) {
         return handler_error(
             StatusCode::NOT_IMPLEMENTED,
             501,
-            "Custom keys and spending-rate windows are not supported in this build",
+            "Custom keys are not supported in this build",
         );
     }
     if input
@@ -543,6 +541,7 @@ pub(super) async fn create_key(State(state): State<Arc<AppState>>, request: Requ
         expires_in_days: input.expires_in_days,
         ip_whitelist: input.ip_whitelist.as_deref(),
         ip_blacklist: input.ip_blacklist.as_deref(),
+        rate_limits: rates,
     };
     let detail = match panel.store.create_generated_key(auth.user.id, key).await {
         Ok(detail) => detail,

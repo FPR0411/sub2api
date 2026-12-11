@@ -832,11 +832,6 @@ async fn key_create_generates_an_owned_key_and_rejects_unsupported_controls() {
         serde_json::json!({"name":"no access","group_id":group}),
     )
     .await;
-    let (unsupported, _) = post_key(
-        &token,
-        serde_json::json!({"name":"unsupported","rate_limit_5h":1}),
-    )
-    .await;
     let (custom, _) = post_key(
         &token,
         serde_json::json!({"name":"custom","custom_key":"synthetic-not-a-real-key"}),
@@ -860,10 +855,10 @@ async fn key_create_generates_an_owned_key_and_rejects_unsupported_controls() {
     .await;
     let (status, body) = post_key(
         &token,
-        serde_json::json!({"name":"<Test>&","group_id":group,"quota":12.5,"expires_in_days":2,"ip_whitelist":["192.0.2.128/24","2001:db8::/48"],"ip_blacklist":["192.0.2.30"]}),
+        serde_json::json!({"name":"<Test>&","group_id":group,"quota":12.5,"expires_in_days":2,"rate_limit_5h":1.5,"rate_limit_1d":2.5,"rate_limit_7d":3.5,"ip_whitelist":["192.0.2.128/24","2001:db8::/48"],"ip_blacklist":["192.0.2.30"]}),
     )
     .await;
-    let live = f.db.query("SELECT id,key,name,quota::float8,group_id,(expires_at > created_at) FROM public.api_keys WHERE user_id=$1", &[&id]).await.unwrap();
+    let live = f.db.query("SELECT id,key,name,quota::float8,group_id,(expires_at > created_at),rate_limit_5h::float8,rate_limit_1d::float8,rate_limit_7d::float8 FROM public.api_keys WHERE user_id=$1", &[&id]).await.unwrap();
     let audits = f.db.query("SELECT action,extra->'params'->>'id',request_body,credential_masked FROM public.audit_logs WHERE actor_user_id=$1", &[&id]).await.unwrap();
     let hashes: Vec<String> = f.db.query("SELECT encode(sha256(convert_to(key,'UTF8')),'hex') FROM public.api_keys WHERE user_id=$1", &[&id]).await.unwrap().iter().map(|row| row.get(0)).collect();
     f.db.execute("DELETE FROM public.api_keys WHERE user_id=$1", &[&id])
@@ -888,7 +883,6 @@ async fn key_create_generates_an_owned_key_and_rejects_unsupported_controls() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(_denied, StatusCode::FORBIDDEN);
     assert_eq!(_denied_body["reason"], "GROUP_NOT_ALLOWED");
-    assert_eq!(unsupported, StatusCode::NOT_IMPLEMENTED);
     assert_eq!(custom, StatusCode::NOT_IMPLEMENTED);
     assert_eq!(invalid, StatusCode::BAD_REQUEST);
     assert_eq!(live.len(), 1);
@@ -906,6 +900,9 @@ async fn key_create_generates_an_owned_key_and_rejects_unsupported_controls() {
     assert_eq!(body["data"]["group_id"], group);
     assert_eq!(body["data"]["name"], "&lt;Test&gt;&amp;");
     assert_eq!(body["data"]["quota"], 12.5);
+    assert_eq!(body["data"]["rate_limit_5h"], 1.5);
+    assert_eq!(body["data"]["rate_limit_1d"], 2.5);
+    assert_eq!(body["data"]["rate_limit_7d"], 3.5);
     assert_eq!(
         body["data"]["ip_whitelist"],
         serde_json::json!(["192.0.2.128/24", "2001:db8::/48"])
@@ -922,6 +919,9 @@ async fn key_create_generates_an_owned_key_and_rejects_unsupported_controls() {
             .is_some_and(|v| v.ends_with('Z'))
     );
     assert!(live[0].get::<_, bool>(5));
+    assert_eq!(live[0].get::<_, f64>(6), 1.5);
+    assert_eq!(live[0].get::<_, f64>(7), 2.5);
+    assert_eq!(live[0].get::<_, f64>(8), 3.5);
     assert_eq!(audits[0].get::<_, String>(0), "keys.create");
     assert_eq!(audits[0].get::<_, String>(1), key_id.to_string());
     assert!(audits[0].get::<_, String>(2).is_empty());

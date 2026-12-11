@@ -14,6 +14,7 @@ pub struct GeneratedKey<'a> {
     pub expires_in_days: Option<i32>,
     pub ip_whitelist: Option<&'a [String]>,
     pub ip_blacklist: Option<&'a [String]>,
+    pub rate_limits: [Option<f64>; 3],
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -57,6 +58,11 @@ impl LocalStore {
             || key
                 .expires_in_days
                 .is_some_and(|days| !(1..=36500).contains(&days))
+            || key
+                .rate_limits
+                .into_iter()
+                .flatten()
+                .any(|rate| !rate.is_finite() || rate < 0.0)
         {
             return Err(KeyCreateError::Invalid);
         }
@@ -134,9 +140,10 @@ async fn create(
     }
     let query = format!(
         r#"WITH inserted AS (
-        INSERT INTO public.api_keys(user_id,key,name,group_id,status,quota,expires_at,created_at,updated_at,ip_whitelist,ip_blacklist)
+        INSERT INTO public.api_keys(user_id,key,name,group_id,status,quota,expires_at,created_at,updated_at,ip_whitelist,ip_blacklist,rate_limit_5h,rate_limit_1d,rate_limit_7d)
         VALUES($1,$2,$3,$4,'active',$5::float8::numeric,
-               statement_timestamp()+make_interval(days => $6::int),statement_timestamp(),statement_timestamp(),$7::text::jsonb,$8::text::jsonb)
+               statement_timestamp()+make_interval(days => $6::int),statement_timestamp(),statement_timestamp(),$7::text::jsonb,$8::text::jsonb,
+               COALESCE($9::float8::numeric,0),COALESCE($10::float8::numeric,0),COALESCE($11::float8::numeric,0))
         RETURNING *
     ) SELECT id,to_jsonb(data)::text FROM (SELECT {KEY_FIELDS} FROM inserted) data"#
     );
@@ -152,6 +159,9 @@ async fn create(
                 &key.expires_in_days,
                 &whitelist_json,
                 &blacklist_json,
+                &key.rate_limits[0],
+                &key.rate_limits[1],
+                &key.rate_limits[2],
             ],
         )
         .await
