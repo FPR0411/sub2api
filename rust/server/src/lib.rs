@@ -74,6 +74,10 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
         .route("/api/v1/usage", get(panel::read_usage_list))
         .route("/api/v1/usage/stats", get(panel::read_usage_stats))
         .route(
+            "/api/v1/usage/dashboard/stats",
+            get(panel::read_usage_overview),
+        )
+        .route(
             "/api/v1/usage/dashboard/trend",
             get(panel::read_usage_trend),
         )

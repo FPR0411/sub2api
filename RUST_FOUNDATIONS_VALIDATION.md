@@ -201,3 +201,7 @@ With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_post
 ## Dashboard batch key costs — P3.6d
 
 With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked usage_dashboard_batch_key_costs -- --ignored --test-threads=1` failed with HTTP 404 and passed after implementation. The test verifies Go's today and 30-day cost windows, idle keys, duplicate IDs, deleted and foreign keys, inconsistent historical ownership, empty maps, and the 100-ID input limit. The serial PostgreSQL suite passed **29/29**. The workspace suite, formatting check, strict Clippy and release build also passed.
+
+## Dashboard overview — P3.6e
+
+With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked usage_dashboard_overview_counts -- --ignored --test-threads=1` failed with HTTP 404 and passed after implementation. The test verifies live and active key counts, cumulative and current-day tokens and costs, duration averaging, five-minute RPM/TPM, owner isolation, group precedence and composite account fallback, zero-cost exclusion from platform totals, and omission of the empty platform breakdown. The serial panel suite passed **30/30**.

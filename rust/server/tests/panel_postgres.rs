@@ -2603,6 +2603,96 @@ async fn usage_dashboard_batch_key_costs_match_go_windows_and_key_scope() {
 
 #[tokio::test]
 #[ignore = "requires opted-in disposable PostgreSQL"]
+async fn usage_dashboard_overview_counts_live_keys_and_scoped_platform_totals() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let (other, _, _) = f.user("user").await;
+    let (idle, idle_email, idle_version) = f.user("user").await;
+    let token = signed_token(owner, &email, "user", version);
+    let idle_token = signed_token(idle, &idle_email, "user", idle_version);
+    let (key, account) = usage_dependencies(&mut f, owner, 0).await;
+    let (inactive_key, _) = usage_dependencies(&mut f, owner, 1).await;
+    let (deleted_key, _) = usage_dependencies(&mut f, owner, 2).await;
+    let (other_key, other_account) = usage_dependencies(&mut f, other, 3).await;
+    f.db.execute(
+        "UPDATE public.api_keys SET status='inactive' WHERE id=$1",
+        &[&inactive_key],
+    )
+    .await
+    .unwrap();
+    f.db.execute(
+        "UPDATE public.api_keys SET deleted_at=NOW() WHERE id=$1",
+        &[&deleted_key],
+    )
+    .await
+    .unwrap();
+    let mut groups = Vec::new();
+    for platform in ["anthropic", "composite"] {
+        let group: i64 =
+            f.db.query_one(
+                "INSERT INTO public.groups(name,platform) VALUES($1,$2) RETURNING id",
+                &[&format!("{}-{platform}", f.prefix), &platform],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        groups.push(group);
+    }
+    for model in [
+        "group-platform",
+        "composite-fallback",
+        "zero-price",
+        "today-a",
+        "today-b",
+        "old",
+    ] {
+        insert_usage(&f, owner, key, account, model, 0.0).await;
+    }
+    insert_usage(&f, other, other_key, other_account, "overview-foreign", 0.0).await;
+    f.db.execute(
+        "UPDATE public.usage_logs SET
+          created_at=CASE WHEN requested_model='old' THEN NOW()-interval '2 days' ELSE NOW()+interval '1 hour' END,
+          group_id=CASE requested_model WHEN 'group-platform' THEN $2::bigint WHEN 'composite-fallback' THEN $3::bigint END,
+          cache_read_tokens=3,cache_creation_tokens=2,
+          duration_ms=CASE requested_model WHEN 'old' THEN 400 WHEN 'group-platform' THEN 200 END,
+          actual_cost=CASE requested_model WHEN 'zero-price' THEN 0 WHEN 'group-platform' THEN 2 ELSE 0.25 END
+         WHERE user_id=$1", &[&owner,&groups[0],&groups[1]],
+    ).await.unwrap();
+    let url = "/api/v1/usage/dashboard/stats";
+    let overview = get(&format!("{url}?user_id={other}&api_key_id=invalid"), &token).await;
+    let empty = get(url, &idle_token).await;
+    f.cleanup().await;
+    f.db.execute("DELETE FROM public.groups WHERE id=ANY($1)", &[&groups])
+        .await
+        .unwrap();
+
+    assert_eq!(overview.0, StatusCode::OK, "{}", overview.1);
+    assert_eq!(
+        overview.1,
+        serde_json::json!({"code":0,"message":"success","data":{
+            "total_api_keys":2,"active_api_keys":1,"total_requests":6,
+            "total_input_tokens":66,"total_output_tokens":42,"total_cache_creation_tokens":12,"total_cache_read_tokens":18,
+            "total_tokens":138,"total_cost":1.5,"total_actual_cost":3.0,
+            "today_requests":5,"today_input_tokens":55,"today_output_tokens":35,"today_cache_creation_tokens":10,
+            "today_cache_read_tokens":15,"today_tokens":115,"today_cost":1.25,"today_actual_cost":2.75,
+            "average_duration_ms":300.0,"rpm":1,"tpm":18,
+            "by_platform":[
+              {"platform":"anthropic","total_requests":1,"total_tokens":23,"total_actual_cost":2.0,
+               "today_requests":1,"today_tokens":23,"today_actual_cost":2.0},
+              {"platform":"openai","total_requests":4,"total_tokens":92,"total_actual_cost":1.0,
+               "today_requests":3,"today_tokens":69,"today_actual_cost":0.75}
+            ]
+        }})
+    );
+    assert_eq!(empty.0, StatusCode::OK, "{}", empty.1);
+    let data = empty.1["data"].as_object().unwrap();
+    assert!(!data.contains_key("by_platform"));
+    assert_eq!(data.len(), 21);
+    assert!(data.values().all(|field| field.as_f64() == Some(0.0)));
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
 async fn usage_request_and_billing_filters_include_legacy_rows() {
     let mut f = Fixture::new().await;
     let (owner, email, version) = f.user("user").await;

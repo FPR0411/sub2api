@@ -246,6 +246,29 @@ impl LocalStore {
         result
     }
 
+    pub async fn user_usage_overview(&self, user_id: i64) -> Result<Value, UsageListError> {
+        if user_id <= 0 {
+            return Err(UsageListError::DataLimit);
+        }
+        let (_admitted, mut lease) = self.usage_client().await?;
+        let result = tokio::time::timeout(self.limits.operation_timeout, async {
+            let tx = begin_usage_analytics(
+                lease.object.as_mut().expect("owned until drop"),
+                user_id,
+                None,
+                self.limits.statement_timeout,
+            )
+            .await?;
+            let data = overview(&tx, user_id).await?;
+            tx.commit().await.map_err(database_error)?;
+            Ok(data)
+        })
+        .await
+        .map_err(|_| UsageListError::Timeout)?;
+        lease.clean = result.is_ok();
+        result
+    }
+
     /// Distinguish a missing row from a foreign row using only its owner ID.
     pub async fn user_usage_detail(&self, user_id: i64, id: i64) -> Result<Value, UsageListError> {
         let (_admitted, mut lease) = self.usage_client().await?;
@@ -621,6 +644,119 @@ const ANALYTICS_TOTALS: &str = "COUNT(*) AS requests,
 
 const ANALYTICS_DATE_FILTER: &str = "AND created_at >= (SELECT first_at FROM bounds)
     AND created_at < (SELECT last_at FROM bounds)";
+
+const DASHBOARD_TODAY: &str = "date_trunc('day', transaction_timestamp(), 'Asia/Shanghai')";
+
+async fn overview(
+    tx: &deadpool_postgres::Transaction<'_>,
+    user_id: i64,
+) -> Result<Value, UsageListError> {
+    let totals = tx.query_one(
+        &format!(r#"WITH key_counts AS (
+               SELECT count(*) AS total_api_keys, count(*) FILTER (WHERE status='active') AS active_api_keys
+               FROM public.api_keys WHERE user_id=$1 AND deleted_at IS NULL
+           ), usage_totals AS (
+               SELECT {ANALYTICS_TOTALS},
+                      COALESCE(AVG(duration_ms),0)::float8 AS average_duration_ms,
+                      COUNT(*) FILTER (WHERE today) AS today_requests,
+                      COALESCE(SUM(input_tokens) FILTER (WHERE today),0)::bigint AS today_input_tokens,
+                      COALESCE(SUM(output_tokens) FILTER (WHERE today),0)::bigint AS today_output_tokens,
+                      COALESCE(SUM(cache_creation_tokens) FILTER (WHERE today),0)::bigint AS today_cache_creation_tokens,
+                      COALESCE(SUM(cache_read_tokens) FILTER (WHERE today),0)::bigint AS today_cache_read_tokens,
+                      COALESCE(SUM(total_cost) FILTER (WHERE today),0)::float8 AS today_cost,
+                      COALESCE(SUM(actual_cost) FILTER (WHERE today),0)::float8 AS today_actual_cost,
+                      COUNT(*) FILTER (WHERE recent) / 5 AS rpm,
+                      COALESCE(SUM(input_tokens::bigint + output_tokens) FILTER (WHERE recent),0)::bigint / 5 AS tpm
+               FROM (SELECT input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens,
+                            total_cost,actual_cost,duration_ms,
+                            created_at >= {DASHBOARD_TODAY} AS today,
+                            created_at >= transaction_timestamp() - interval '5 minutes' AS recent
+                     FROM public.usage_logs WHERE user_id=$1) AS scoped
+           )
+           SELECT * FROM key_counts CROSS JOIN usage_totals"#),
+        &[&user_id],
+    ).await.map_err(database_error)?;
+    let today_input: i64 = totals.get("today_input_tokens");
+    let today_output: i64 = totals.get("today_output_tokens");
+    let today_creation: i64 = totals.get("today_cache_creation_tokens");
+    let today_read: i64 = totals.get("today_cache_read_tokens");
+    let today_tokens = [today_input, today_output, today_creation, today_read]
+        .into_iter()
+        .try_fold(0_i64, i64::checked_add)
+        .ok_or(UsageListError::DataLimit)?;
+    let mut data = json!({
+        "total_api_keys": totals.get::<_, i64>("total_api_keys"),
+        "active_api_keys": totals.get::<_, i64>("active_api_keys"),
+        "total_requests": totals.get::<_, i64>("requests"),
+        "total_input_tokens": totals.get::<_, i64>("input_tokens"),
+        "total_output_tokens": totals.get::<_, i64>("output_tokens"),
+        "total_cache_creation_tokens": totals.get::<_, i64>("cache_creation_tokens"),
+        "total_cache_read_tokens": totals.get::<_, i64>("cache_read_tokens"),
+        "total_tokens": totals.get::<_, i64>("tokens"),
+        "total_cost": totals.get::<_, f64>("cost"),
+        "total_actual_cost": totals.get::<_, f64>("actual_cost"),
+        "today_requests": totals.get::<_, i64>("today_requests"),
+        "today_input_tokens": today_input,
+        "today_output_tokens": today_output,
+        "today_cache_creation_tokens": today_creation,
+        "today_cache_read_tokens": today_read,
+        "today_tokens": today_tokens,
+        "today_cost": totals.get::<_, f64>("today_cost"),
+        "today_actual_cost": totals.get::<_, f64>("today_actual_cost"),
+        "average_duration_ms": totals.get::<_, f64>("average_duration_ms"),
+        "rpm": totals.get::<_, i64>("rpm"),
+        "tpm": totals.get::<_, i64>("tpm"),
+    });
+    let rows = tx.query(
+        &format!(r#"WITH scoped AS (
+               SELECT CASE WHEN g.platform='composite' THEN a.platform
+                           ELSE COALESCE(NULLIF(g.platform,''),a.platform) END AS platform,
+                      u.actual_cost,
+                      u.input_tokens::bigint + u.output_tokens + u.cache_creation_tokens + u.cache_read_tokens AS tokens,
+                      u.created_at >= {DASHBOARD_TODAY} AS today
+               FROM public.usage_logs u
+               LEFT JOIN public.groups g ON g.id=u.group_id
+               LEFT JOIN public.accounts a ON a.id=u.account_id
+               WHERE u.user_id=$1 AND u.actual_cost > 0
+           )
+           SELECT platform, COUNT(*) AS total_requests, COALESCE(SUM(tokens),0)::bigint AS total_tokens,
+                  SUM(actual_cost)::float8 AS total_actual_cost,
+                  COUNT(*) FILTER (WHERE today) AS today_requests,
+                  COALESCE(SUM(tokens) FILTER (WHERE today),0)::bigint AS today_tokens,
+                  COALESCE(SUM(actual_cost) FILTER (WHERE today),0)::float8 AS today_actual_cost
+           FROM scoped WHERE platform <> ''
+           GROUP BY platform ORDER BY SUM(actual_cost) DESC, platform COLLATE "C" LIMIT 1001"#),
+        &[&user_id],
+    ).await.map_err(database_error)?;
+    if rows.len() > 1000 {
+        return Err(UsageListError::DataLimit);
+    }
+    if !rows.is_empty() {
+        let platforms = rows
+            .iter()
+            .map(|row| {
+                json!({
+                    "platform": row.get::<_, &str>("platform"),
+                    "total_requests": row.get::<_, i64>("total_requests"),
+                    "total_tokens": row.get::<_, i64>("total_tokens"),
+                    "total_actual_cost": row.get::<_, f64>("total_actual_cost"),
+                    "today_requests": row.get::<_, i64>("today_requests"),
+                    "today_tokens": row.get::<_, i64>("today_tokens"),
+                    "today_actual_cost": row.get::<_, f64>("today_actual_cost"),
+                })
+            })
+            .collect();
+        data["by_platform"] = Value::Array(platforms);
+    }
+    if serde_json::to_vec(&data)
+        .map_err(|_| UsageListError::DataLimit)?
+        .len()
+        > MAX_PAGE_BYTES
+    {
+        return Err(UsageListError::DataLimit);
+    }
+    Ok(data)
+}
 
 async fn stats(
     tx: &deadpool_postgres::Transaction<'_>,

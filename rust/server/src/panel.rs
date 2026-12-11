@@ -762,6 +762,30 @@ async fn read_usage_analytics(
     }
 }
 
+pub(super) async fn read_usage_overview(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    let headers = request.headers();
+    let auth = match authenticate(&state, headers, &peer_ip(&request), &user_agent(headers)).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let Some(panel) = state.panel.as_ref() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "Panel backend is not configured",
+        );
+    };
+    match panel.store.user_usage_overview(auth.user.id).await {
+        Ok(data) => {
+            Json(serde_json::json!({"code":0,"message":"success","data":data})).into_response()
+        }
+        Err(error) => usage_read_error(error, "Failed to load dashboard statistics"),
+    }
+}
+
 pub(super) async fn read_batch_key_costs(
     State(state): State<Arc<AppState>>,
     request: Request,
