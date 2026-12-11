@@ -621,8 +621,19 @@ pub(super) async fn read_usage_stats(
     State(state): State<Arc<AppState>>,
     request: Request,
 ) -> Response {
+    read_usage_analytics(&state, request, false).await
+}
+
+pub(super) async fn read_usage_trend(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    read_usage_analytics(&state, request, true).await
+}
+
+async fn read_usage_analytics(state: &AppState, request: Request, trend: bool) -> Response {
     let headers = request.headers();
-    let auth = match authenticate(&state, headers, &peer_ip(&request), &user_agent(headers)).await {
+    let auth = match authenticate(state, headers, &peer_ip(&request), &user_agent(headers)).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -642,11 +653,19 @@ pub(super) async fn read_usage_stats(
         );
     };
     let period = args.get("period").map_or("", String::as_str);
-    match panel
-        .store
-        .user_usage_stats(auth.user.id, filters, period)
-        .await
-    {
+    let result = if trend {
+        let granularity = args.get("granularity").map_or("day", String::as_str);
+        panel
+            .store
+            .user_usage_trend(auth.user.id, filters, period, granularity)
+            .await
+    } else {
+        panel
+            .store
+            .user_usage_stats(auth.user.id, filters, period)
+            .await
+    };
+    match result {
         Ok(data) => {
             Json(serde_json::json!({"code":0,"message":"success","data":data})).into_response()
         }

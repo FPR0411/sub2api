@@ -2265,6 +2265,68 @@ async fn usage_stats_aggregates_owned_rows_with_go_dates_and_public_endpoints() 
 
 #[tokio::test]
 #[ignore = "requires opted-in disposable PostgreSQL"]
+async fn usage_dashboard_trend_groups_owned_rows_in_the_server_timezone() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let (other, _, _) = f.user("user").await;
+    let token = signed_token(owner, &email, "user", version);
+    let (key, account) = usage_dependencies(&mut f, owner, 0).await;
+    let (other_key, other_account) = usage_dependencies(&mut f, other, 1).await;
+    for name in ["trend-first", "trend-second", "trend-outside"] {
+        insert_usage(&f, owner, key, account, name, 0.0).await;
+    }
+    insert_usage(&f, other, other_key, other_account, "trend-foreign", 0.0).await;
+    f.db.execute(
+        "UPDATE public.usage_logs SET created_at=CASE requested_model
+             WHEN 'trend-first' THEN '2026-01-05 15:59:59+00'::timestamptz
+             WHEN 'trend-outside' THEN '2026-01-06 08:00:00+00'::timestamptz
+             ELSE '2026-01-05 16:00:00+00'::timestamptz END,
+         cache_creation_tokens=2,cache_read_tokens=3,model='trend-mapped'
+         WHERE user_id IN ($1,$2)",
+        &[&owner, &other],
+    )
+    .await
+    .unwrap();
+
+    let range = "/api/v1/usage/dashboard/trend?start_date=2026-01-05&end_date=2026-01-05&timezone=America%2FLos_Angeles";
+    let hour = get(&format!("{range}&granularity=hour&user_id={other}"), &token).await;
+    let week = get(&format!("{range}&granularity=week"), &token).await;
+    let fallback = get(
+        &format!("{range}&granularity=unsupported&model=trend-second"),
+        &token,
+    )
+    .await;
+    let empty = get(&format!("{range}&model=trend-mapped"), &token).await;
+    let foreign = get(&format!("{range}&api_key_id={other_key}"), &token).await;
+    f.cleanup().await;
+
+    assert_eq!(hour.0, StatusCode::OK, "{}", hour.1);
+    assert_eq!(
+        hour.1,
+        serde_json::json!({"code":0,"message":"success","data":{
+            "start_date":"2026-01-05","end_date":"2026-01-05","granularity":"hour",
+            "trend":[
+                {"date":"2026-01-05 23:00","requests":1,"input_tokens":11,"output_tokens":7,
+                 "cache_creation_tokens":2,"cache_read_tokens":3,"total_tokens":23,"cost":0.25,"actual_cost":0.2},
+                {"date":"2026-01-06 00:00","requests":1,"input_tokens":11,"output_tokens":7,
+                 "cache_creation_tokens":2,"cache_read_tokens":3,"total_tokens":23,"cost":0.25,"actual_cost":0.2}
+            ]
+        }})
+    );
+    assert_eq!(week.0, StatusCode::OK);
+    assert_eq!(week.1["data"]["trend"][0]["date"], "2026-02");
+    assert_eq!(week.1["data"]["trend"][0]["requests"], 2);
+    assert_eq!(fallback.0, StatusCode::OK);
+    assert_eq!(fallback.1["data"]["granularity"], "unsupported");
+    assert_eq!(fallback.1["data"]["trend"].as_array().unwrap().len(), 1);
+    assert_eq!(fallback.1["data"]["trend"][0]["date"], "2026-01-06");
+    assert_eq!(empty.0, StatusCode::OK);
+    assert_eq!(empty.1["data"]["trend"], serde_json::json!([]));
+    assert_eq!(foreign.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
 async fn usage_request_and_billing_filters_include_legacy_rows() {
     let mut f = Fixture::new().await;
     let (owner, email, version) = f.user("user").await;

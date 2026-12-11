@@ -185,3 +185,7 @@ The serial panel suite passed **24/24** and `cargo test -p sub2api-server --test
 ## User usage statistics — P3.5
 
 With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked usage_stats_aggregates -- --ignored --test-threads=1` failed with HTTP 404 and passed after the route was implemented. The test covers owner isolation, exact token and cost sums, null durations, empty results, requested-model and API key filters, the `week` upper bound, and inclusive local dates in `America/Los_Angeles`. The serial panel suite passed **25/25**.
+
+## Dashboard usage trend — P3.6a
+
+With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked usage_dashboard_trend_groups -- --ignored --test-threads=1` failed with HTTP 404 and passed after implementation. The fixture spans midnight in `Asia/Shanghai` while remaining on the same date in `America/Los_Angeles`. Assertions cover hour, ISO-week and daily fallback buckets, date labels, owner scope, foreign API key rejection and an empty series. The full serial panel suite passed **26/26**.

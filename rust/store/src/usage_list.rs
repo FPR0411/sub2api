@@ -152,17 +152,40 @@ impl LocalStore {
         filters: UsageFilters,
         period: &str,
     ) -> Result<Value, UsageListError> {
+        self.user_usage_analytics(user_id, filters, period, None)
+            .await
+    }
+
+    pub async fn user_usage_trend(
+        &self,
+        user_id: i64,
+        filters: UsageFilters,
+        period: &str,
+        granularity: &str,
+    ) -> Result<Value, UsageListError> {
+        self.user_usage_analytics(user_id, filters, period, Some(granularity))
+            .await
+    }
+
+    async fn user_usage_analytics(
+        &self,
+        user_id: i64,
+        filters: UsageFilters,
+        period: &str,
+        granularity: Option<&str>,
+    ) -> Result<Value, UsageListError> {
         if user_id <= 0 {
             return Err(UsageListError::DataLimit);
         }
         let (_admitted, mut lease) = self.usage_client().await?;
         let result = tokio::time::timeout(
             self.limits.operation_timeout,
-            stats(
+            usage_analytics(
                 lease.object.as_mut().expect("owned until drop"),
                 user_id,
                 filters,
                 period,
+                granularity,
                 self.limits.statement_timeout,
             ),
         )
@@ -448,13 +471,32 @@ async fn list(
     Ok(UsagePage { items, total })
 }
 
-async fn stats(
+// Go's AddDate normalizes an overflowing day into the following month.
+const ANALYTICS_RANGE: &str = r#"WITH zone AS (
+    SELECT COALESCE((SELECT name FROM pg_timezone_names WHERE name=$12::text),
+                    'Asia/Shanghai') AS tz
+), clock AS (
+    SELECT tz, transaction_timestamp() AT TIME ZONE tz AS local_now FROM zone
+), bounds AS (
+    SELECT (CASE WHEN $10::text IS NOT NULL THEN $10::text::date::timestamp
+                 WHEN $13::text='today' THEN date_trunc('day',local_now)
+                 WHEN $13='week' THEN local_now - interval '7 days'
+                 WHEN $13='month' THEN date_trunc('month',local_now) - interval '1 month'
+                                       + (local_now - date_trunc('month',local_now))
+                 ELSE date_trunc('day',local_now) - interval '7 days' END)
+                 AT TIME ZONE tz AS first_at,
+           CASE WHEN $11::text IS NOT NULL THEN (($11::text::date+1)::timestamp AT TIME ZONE tz)
+                WHEN $14::boolean THEN transaction_timestamp()
+                ELSE (date_trunc('day',local_now) + interval '1 day') AT TIME ZONE tz END AS last_at
+    FROM clock
+)"#;
+
+async fn begin_usage_analytics(
     client: &mut deadpool_postgres::Object,
     user_id: i64,
-    filters: UsageFilters,
-    period: &str,
+    api_key_id: Option<i64>,
     statement_timeout: Duration,
-) -> Result<Value, UsageListError> {
+) -> Result<deadpool_postgres::Transaction<'_>, UsageListError> {
     let tx = client
         .build_transaction()
         .isolation_level(IsolationLevel::RepeatableRead)
@@ -468,57 +510,73 @@ async fn stats(
     )
     .await
     .map_err(database_error)?;
-    if let Err(error) = check_filter_key(&tx, user_id, filters.api_key_id).await {
+    if let Err(error) = check_filter_key(&tx, user_id, api_key_id).await {
         tx.commit().await.map_err(database_error)?;
         return Err(error);
     }
+    Ok(tx)
+}
+
+async fn usage_analytics(
+    client: &mut deadpool_postgres::Object,
+    user_id: i64,
+    filters: UsageFilters,
+    period: &str,
+    granularity: Option<&str>,
+    statement_timeout: Duration,
+) -> Result<Value, UsageListError> {
+    let tx = begin_usage_analytics(client, user_id, filters.api_key_id, statement_timeout).await?;
     let has_period = !period.trim().is_empty();
     let mut params = Vec::from(filters.params(&user_id));
     params.extend_from_slice(&[&period, &has_period]);
-    // Go's AddDate normalizes an overflowing day into the following month.
+    let data = match granularity {
+        Some(granularity) => trend(&tx, &params, granularity).await?,
+        None => stats(&tx, &params).await?,
+    };
+    if serde_json::to_vec(&data)
+        .map_err(|_| UsageListError::DataLimit)?
+        .len()
+        > MAX_PAGE_BYTES
+    {
+        return Err(UsageListError::DataLimit);
+    }
+    tx.commit().await.map_err(database_error)?;
+    Ok(data)
+}
+
+const ANALYTICS_TOTALS: &str = "COUNT(*) AS requests,
+    COALESCE(SUM(input_tokens),0)::bigint AS input_tokens,
+    COALESCE(SUM(output_tokens),0)::bigint AS output_tokens,
+    COALESCE(SUM(cache_creation_tokens),0)::bigint AS cache_creation_tokens,
+    COALESCE(SUM(cache_read_tokens),0)::bigint AS cache_read_tokens,
+    COALESCE(SUM(input_tokens::bigint + output_tokens + cache_creation_tokens + cache_read_tokens),0)::bigint AS tokens,
+    COALESCE(SUM(total_cost),0)::float8 AS cost,
+    COALESCE(SUM(actual_cost),0)::float8 AS actual_cost";
+
+const ANALYTICS_DATE_FILTER: &str = "AND created_at >= (SELECT first_at FROM bounds)
+    AND created_at < (SELECT last_at FROM bounds)";
+
+async fn stats(
+    tx: &deadpool_postgres::Transaction<'_>,
+    params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+) -> Result<Value, UsageListError> {
     let rows = tx
         .query(
             &format!(
-                r#"WITH zone AS (
-                       SELECT COALESCE((SELECT name FROM pg_timezone_names WHERE name=$12::text),
-                                       'Asia/Shanghai') AS tz
-                   ), clock AS (
-                       SELECT tz, transaction_timestamp() AT TIME ZONE tz AS local_now FROM zone
-                   ), bounds AS (
-                       SELECT (CASE WHEN $10::text IS NOT NULL THEN $10::text::date::timestamp
-                                    WHEN $13::text='today' THEN date_trunc('day',local_now)
-                                    WHEN $13='week' THEN local_now - interval '7 days'
-                                    WHEN $13='month' THEN date_trunc('month',local_now) - interval '1 month'
-                                                          + (local_now - date_trunc('month',local_now))
-                                    ELSE date_trunc('day',local_now) - interval '7 days' END)
-                                    AT TIME ZONE tz AS first_at,
-                              CASE WHEN $11::text IS NOT NULL THEN (($11::text::date+1)::timestamp AT TIME ZONE tz)
-                                   WHEN $14::boolean THEN transaction_timestamp()
-                                   ELSE (date_trunc('day',local_now) + interval '1 day') AT TIME ZONE tz END AS last_at
-                       FROM clock
-                   ), scoped AS (
+                r#"{ANALYTICS_RANGE}, scoped AS (
                        SELECT COALESCE(NULLIF(TRIM(inbound_endpoint),''),'unknown') AS endpoint,
                               input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens,
                               total_cost,actual_cost,duration_ms
-                       {FILTERS}
-                       AND created_at >= (SELECT first_at FROM bounds)
-                       AND created_at < (SELECT last_at FROM bounds)
+                       {FILTERS} {ANALYTICS_DATE_FILTER}
                    )
-                   SELECT endpoint, COUNT(*) AS requests,
-                          COALESCE(SUM(input_tokens),0)::bigint AS input_tokens,
-                          COALESCE(SUM(output_tokens),0)::bigint AS output_tokens,
-                          COALESCE(SUM(cache_creation_tokens),0)::bigint AS cache_creation_tokens,
-                          COALESCE(SUM(cache_read_tokens),0)::bigint AS cache_read_tokens,
+                   SELECT endpoint, {ANALYTICS_TOTALS},
                           COALESCE(SUM(cache_creation_tokens::bigint + cache_read_tokens),0)::bigint AS cache_tokens,
-                          COALESCE(SUM(input_tokens::bigint + output_tokens + cache_creation_tokens + cache_read_tokens),0)::bigint AS tokens,
-                          COALESCE(SUM(total_cost),0)::float8 AS cost,
-                          COALESCE(SUM(actual_cost),0)::float8 AS actual_cost,
                           COALESCE(AVG(duration_ms),0)::float8 AS average_duration_ms
                    FROM scoped GROUP BY GROUPING SETS ((),(endpoint))
                    ORDER BY endpoint IS NOT NULL, requests DESC, endpoint COLLATE "C"
                    LIMIT 1002"#
             ),
-            &params,
+            params,
         )
         .await
         .map_err(database_error)?;
@@ -554,15 +612,62 @@ async fn stats(
             .collect();
         data["endpoints"] = Value::Array(endpoints);
     }
-    if serde_json::to_vec(&data)
-        .map_err(|_| UsageListError::DataLimit)?
-        .len()
-        > MAX_PAGE_BYTES
-    {
+    Ok(data)
+}
+
+async fn trend(
+    tx: &deadpool_postgres::Transaction<'_>,
+    params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    granularity: &str,
+) -> Result<Value, UsageListError> {
+    let date_format = match granularity {
+        "hour" => "YYYY-MM-DD HH24:00",
+        "week" => "IYYY-IW",
+        "month" => "YYYY-MM",
+        _ => "YYYY-MM-DD",
+    };
+    let mut trend_params = params.to_vec();
+    trend_params.push(&date_format);
+    let rows = tx.query(
+        &format!(r#"{ANALYTICS_RANGE}, points AS (
+                       SELECT to_char(created_at AT TIME ZONE 'Asia/Shanghai',$15) AS date,
+                              {ANALYTICS_TOTALS}
+                       {FILTERS} {ANALYTICS_DATE_FILTER}
+                       GROUP BY date ORDER BY date LIMIT 1001
+                   )
+                   SELECT to_char(first_at AT TIME ZONE tz,'YYYY-MM-DD') AS start_date,
+                          to_char((last_at - interval '24 hours') AT TIME ZONE tz,'YYYY-MM-DD') AS end_date,
+                          points.*
+                   FROM bounds CROSS JOIN zone LEFT JOIN points ON true
+                   ORDER BY points.date"#),
+        &trend_params,
+    ).await.map_err(database_error)?;
+    if rows.len() > 1000 {
         return Err(UsageListError::DataLimit);
     }
-    tx.commit().await.map_err(database_error)?;
-    Ok(data)
+    let first = rows.first().ok_or(UsageListError::DataLimit)?;
+    let mut points = Vec::with_capacity(rows.len());
+    for row in &rows {
+        if let Some(date) = row.get::<_, Option<&str>>("date") {
+            points.push(json!({
+                "date": date,
+                "requests": row.get::<_, i64>("requests"),
+                "input_tokens": row.get::<_, i64>("input_tokens"),
+                "output_tokens": row.get::<_, i64>("output_tokens"),
+                "cache_creation_tokens": row.get::<_, i64>("cache_creation_tokens"),
+                "cache_read_tokens": row.get::<_, i64>("cache_read_tokens"),
+                "total_tokens": row.get::<_, i64>("tokens"),
+                "cost": row.get::<_, f64>("cost"),
+                "actual_cost": row.get::<_, f64>("actual_cost"),
+            }));
+        }
+    }
+    Ok(json!({
+        "start_date": first.get::<_, &str>("start_date"),
+        "end_date": first.get::<_, &str>("end_date"),
+        "granularity": granularity,
+        "trend": points,
+    }))
 }
 
 const USAGE_FIELDS: &str = r#"id,user_id,api_key_id,account_id,request_id,model,requested_model,
