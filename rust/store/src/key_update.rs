@@ -12,7 +12,8 @@ pub struct KeyPatch<'a> {
     pub group_id: Option<i64>,
     pub quota: Option<f64>,
     pub reset_quota: bool,
-    pub clear_ip: [bool; 2],
+    pub ip_whitelist: Option<&'a [String]>,
+    pub ip_blacklist: Option<&'a [String]>,
     pub clear_rates: [bool; 3],
     // None keeps the stored expiry, Some(None) clears it.
     pub expiry: Option<Option<SystemTime>>,
@@ -94,6 +95,16 @@ async fn update(
     patch: KeyPatch<'_>,
     timeout: Duration,
 ) -> Result<KeyDetail, KeyUpdateError> {
+    let whitelist_json = patch
+        .ip_whitelist
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| KeyUpdateError::Invalid)?;
+    let blacklist_json = patch
+        .ip_blacklist
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| KeyUpdateError::Invalid)?;
     let tx = client.transaction().await.map_err(database_error)?;
     tx.batch_execute(&format!("SET LOCAL search_path=pg_catalog, public; SET LOCAL TIME ZONE 'UTC'; SET LOCAL statement_timeout={};", timeout.as_millis())).await.map_err(database_error)?;
     if let Some(group_id) = patch.group_id {
@@ -124,7 +135,7 @@ async fn update(
         ), patched AS (
             UPDATE public.api_keys k SET
                 name=COALESCE($3,k.name),
-                group_id=COALESCE($14,k.group_id),
+                group_id=COALESCE($16,k.group_id),
                 quota=COALESCE($5::float8::numeric,k.quota),
                 quota_used=CASE WHEN $6 THEN 0 ELSE k.quota_used END,
                 expires_at=CASE WHEN $7 THEN $8::timestamptz ELSE k.expires_at END,
@@ -135,11 +146,11 @@ async fn update(
                          ($8 IS NULL OR $8>statement_timestamp()) THEN 'active'
                     ELSE COALESCE($4,k.status)
                 END,
-                ip_whitelist=CASE WHEN $9 THEN '[]'::jsonb ELSE k.ip_whitelist END,
-                ip_blacklist=CASE WHEN $10 THEN '[]'::jsonb ELSE k.ip_blacklist END,
-                rate_limit_5h=CASE WHEN $11 THEN 0 ELSE k.rate_limit_5h END,
-                rate_limit_1d=CASE WHEN $12 THEN 0 ELSE k.rate_limit_1d END,
-                rate_limit_7d=CASE WHEN $13 THEN 0 ELSE k.rate_limit_7d END,
+                ip_whitelist=CASE WHEN $9 THEN COALESCE($10::text::jsonb, '[]'::jsonb) ELSE k.ip_whitelist END,
+                ip_blacklist=CASE WHEN $11 THEN COALESCE($12::text::jsonb, '[]'::jsonb) ELSE k.ip_blacklist END,
+                rate_limit_5h=CASE WHEN $13 THEN 0 ELSE k.rate_limit_5h END,
+                rate_limit_1d=CASE WHEN $14 THEN 0 ELSE k.rate_limit_1d END,
+                rate_limit_7d=CASE WHEN $15 THEN 0 ELSE k.rate_limit_7d END,
                 updated_at=statement_timestamp()
             FROM current_key c WHERE c.id=k.id
             RETURNING k.*, c.role AS actor_role, (k.status IS DISTINCT FROM c.status OR
@@ -167,8 +178,10 @@ async fn update(
                 &patch.reset_quota,
                 &patch.expiry.is_some(),
                 &patch.expiry.flatten(),
-                &patch.clear_ip[0],
-                &patch.clear_ip[1],
+                &patch.ip_whitelist.is_some(),
+                &whitelist_json,
+                &patch.ip_blacklist.is_some(),
+                &blacklist_json,
                 &patch.clear_rates[0],
                 &patch.clear_rates[1],
                 &patch.clear_rates[2],

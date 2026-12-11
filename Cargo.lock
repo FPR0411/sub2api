@@ -1465,6 +1465,7 @@ name = "sub2api-store"
 version = "0.1.0-alpha.1"
 dependencies = [
  "deadpool-postgres",
+ "serde_json",
  "sha2 0.10.9",
  "sub2api-billing",
  "thiserror",

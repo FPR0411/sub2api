@@ -827,14 +827,14 @@ async fn key_create_generates_an_owned_key_and_rejects_unsupported_controls() {
         .await
         .unwrap()
         .get(0);
-    let (denied, denied_body) = post_key(
+    let (_denied, _denied_body) = post_key(
         &token,
         serde_json::json!({"name":"no access","group_id":group}),
     )
     .await;
     let (unsupported, _) = post_key(
         &token,
-        serde_json::json!({"name":"unsupported","ip_whitelist":["192.0.2.0/24"]}),
+        serde_json::json!({"name":"unsupported","rate_limit_5h":1}),
     )
     .await;
     let (custom, _) = post_key(
@@ -853,9 +853,14 @@ async fn key_create_generates_an_owned_key_and_rejects_unsupported_controls() {
     )
     .await
     .unwrap();
+    let malformed_ip = post_key(
+        &token,
+        serde_json::json!({"name":"invalid ACL","ip_blacklist":["2001:db8::/129"]}),
+    )
+    .await;
     let (status, body) = post_key(
         &token,
-        serde_json::json!({"name":"<Test>&","group_id":group,"quota":12.5,"expires_in_days":2}),
+        serde_json::json!({"name":"<Test>&","group_id":group,"quota":12.5,"expires_in_days":2,"ip_whitelist":["192.0.2.128/24","2001:db8::/48"],"ip_blacklist":["192.0.2.30"]}),
     )
     .await;
     let live = f.db.query("SELECT id,key,name,quota::float8,group_id,(expires_at > created_at) FROM public.api_keys WHERE user_id=$1", &[&id]).await.unwrap();
@@ -881,8 +886,8 @@ async fn key_create_generates_an_owned_key_and_rejects_unsupported_controls() {
         .await
         .unwrap();
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(denied, StatusCode::FORBIDDEN);
-    assert_eq!(denied_body["reason"], "GROUP_NOT_ALLOWED");
+    assert_eq!(_denied, StatusCode::FORBIDDEN);
+    assert_eq!(_denied_body["reason"], "GROUP_NOT_ALLOWED");
     assert_eq!(unsupported, StatusCode::NOT_IMPLEMENTED);
     assert_eq!(custom, StatusCode::NOT_IMPLEMENTED);
     assert_eq!(invalid, StatusCode::BAD_REQUEST);
@@ -901,6 +906,16 @@ async fn key_create_generates_an_owned_key_and_rejects_unsupported_controls() {
     assert_eq!(body["data"]["group_id"], group);
     assert_eq!(body["data"]["name"], "&lt;Test&gt;&amp;");
     assert_eq!(body["data"]["quota"], 12.5);
+    assert_eq!(
+        body["data"]["ip_whitelist"],
+        serde_json::json!(["192.0.2.128/24", "2001:db8::/48"])
+    );
+    assert_eq!(
+        body["data"]["ip_blacklist"],
+        serde_json::json!(["192.0.2.30"])
+    );
+    assert_eq!(malformed_ip.0, StatusCode::BAD_REQUEST);
+    assert_eq!(malformed_ip.1["message"], "Invalid IP or CIDR pattern");
     assert!(
         body["data"]["expires_at"]
             .as_str()
@@ -1010,7 +1025,7 @@ async fn key_update_preserves_usage_unless_requested_and_audits_the_change() {
     let unsupported = put_key(
         key,
         &token,
-        serde_json::json!({"name":"must not apply","ip_whitelist":["192.0.2.0/24"]}),
+        serde_json::json!({"name":"must not apply","reset_rate_limit_usage":true}),
     )
     .await;
     let invalid = put_key(key, &token, serde_json::json!({"expires_at":"yesterday"})).await;
@@ -1069,6 +1084,100 @@ async fn key_update_preserves_usage_unless_requested_and_audits_the_change() {
         assert!(audit.get::<_, String>(2).is_empty());
         assert!(audit.get::<_, String>(3).is_empty());
     }
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn key_acl_edits_preserve_unspecified_rules_and_take_effect_in_the_gateway() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let (other, other_email, other_version) = f.user("user").await;
+    let token = signed_token(owner, &email, "user", version);
+    let foreign = signed_token(other, &other_email, "user", other_version);
+    let secret = format!("synthetic-acl-{}", f.prefix);
+    let key: i64 = f.db.query_one(
+        r#"INSERT INTO public.api_keys(user_id,key,name,ip_blacklist) VALUES($1,$2,'ACL fixture','["127.0.0.1"]'::jsonb) RETURNING id"#,
+        &[&owner, &secret],
+    ).await.unwrap().get(0);
+    let app = application(panel_config()).unwrap();
+    let gateway = |addr: [u8; 4]| {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("Authorization", format!("Bearer {secret}"))
+            .extension(ConnectInfo(SocketAddr::from((addr, 40000))))
+            .body(Body::empty())
+            .unwrap();
+        let app = app.clone();
+        async move { app.oneshot(request).await.unwrap().status() }
+    };
+    let private = put_key(key, &foreign, serde_json::json!({"ip_blacklist":[]})).await;
+    let updated = put_key(
+        key,
+        &token,
+        serde_json::json!({"ip_whitelist":["127.0.0.0/8"]}),
+    )
+    .await;
+    let still_denied = gateway([127, 0, 0, 1]).await;
+    let invalid = put_key(
+        key,
+        &token,
+        serde_json::json!({"ip_whitelist":["127.0.0.1/33"],"ip_blacklist":[]}),
+    )
+    .await;
+    let after_rejection = gateway([127, 0, 0, 1]).await;
+    let cleared = put_key(
+        key,
+        &token,
+        serde_json::json!({"ip_whitelist":null,"ip_blacklist":[]}),
+    )
+    .await;
+    let now_allowed = gateway([127, 0, 0, 1]).await;
+    let outside = gateway([192, 0, 2, 1]).await;
+    let persisted = get(&format!("/api/v1/keys/{key}"), &token).await;
+    let audits: i64 = f.db.query_one("SELECT count(*) FROM public.audit_logs WHERE actor_user_id IN ($1,$2) AND action='keys.update' AND request_body=''", &[&owner,&other]).await.unwrap().get(0);
+    let events: i64 = f.db.query_one("SELECT count(*) FROM public.auth_cache_invalidation_outbox WHERE cache_key=encode(sha256(convert_to($1,'UTF8')),'hex')", &[&secret]).await.unwrap().get(0);
+    f.db.execute("DELETE FROM public.api_keys WHERE id=$1", &[&key])
+        .await
+        .unwrap();
+    f.db.execute("DELETE FROM public.auth_cache_invalidation_outbox WHERE cache_key=encode(sha256(convert_to($1,'UTF8')),'hex')", &[&secret]).await.unwrap();
+    f.db.execute(
+        "DELETE FROM public.audit_logs WHERE actor_user_id IN ($1,$2)",
+        &[&owner, &other],
+    )
+    .await
+    .unwrap();
+    f.cleanup().await;
+    assert_eq!(updated.0, StatusCode::OK);
+    assert_eq!(
+        updated.1["data"]["ip_whitelist"],
+        serde_json::json!(["127.0.0.0/8"])
+    );
+    assert_eq!(
+        updated.1["data"]["ip_blacklist"],
+        serde_json::json!(["127.0.0.1"])
+    );
+    assert_eq!(private.0, StatusCode::NOT_FOUND);
+    assert_eq!(still_denied, StatusCode::FORBIDDEN);
+    assert_eq!(invalid.0, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid.1["reason"], "INVALID_IP_PATTERN");
+    assert_eq!(after_rejection, StatusCode::FORBIDDEN);
+    assert_eq!(cleared.0, StatusCode::OK);
+    assert_eq!(now_allowed, StatusCode::SERVICE_UNAVAILABLE); // No upstream configured.
+    assert_eq!(outside, StatusCode::FORBIDDEN);
+    assert_eq!(persisted.0, StatusCode::OK);
+    assert_eq!(
+        persisted.1["data"]["ip_whitelist"],
+        serde_json::json!(["127.0.0.0/8"])
+    );
+    assert!(
+        persisted.1["data"]["ip_blacklist"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+            || persisted.1["data"]["ip_blacklist"].is_null()
+    );
+    assert_eq!(audits, 2);
+    assert_eq!(events, 2);
 }
 
 #[tokio::test]

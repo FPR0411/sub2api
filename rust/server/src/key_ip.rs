@@ -58,6 +58,12 @@ impl Network {
     }
 }
 
+pub(super) fn valid_rules(rules: &[String]) -> bool {
+    rules
+        .iter()
+        .all(|value| !value.trim().is_empty() && Network::parse(value.trim()).is_some())
+}
+
 pub(super) fn permits(
     peer: Option<IpAddr>,
     whitelist: Option<&str>,

@@ -12,6 +12,8 @@ pub struct GeneratedKey<'a> {
     pub group_id: Option<i64>,
     pub quota: f64,
     pub expires_in_days: Option<i32>,
+    pub ip_whitelist: Option<&'a [String]>,
+    pub ip_blacklist: Option<&'a [String]>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -93,6 +95,16 @@ async fn create(
     key: GeneratedKey<'_>,
     timeout: Duration,
 ) -> Result<KeyDetail, KeyCreateError> {
+    let whitelist_json = key
+        .ip_whitelist
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| KeyCreateError::Invalid)?;
+    let blacklist_json = key
+        .ip_blacklist
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| KeyCreateError::Invalid)?;
     let tx = client.transaction().await.map_err(database_error)?;
     tx.batch_execute(&format!("SET LOCAL search_path=pg_catalog, public; SET LOCAL TIME ZONE 'UTC'; SET LOCAL statement_timeout={};", timeout.as_millis())).await.map_err(database_error)?;
     let owner = tx.query_opt("SELECT role, restrict_public_groups FROM public.users WHERE id=$1 AND deleted_at IS NULL AND status='active' FOR NO KEY UPDATE", &[&owner_id]).await.map_err(database_error)?.ok_or(KeyCreateError::MissingUser)?;
@@ -122,9 +134,9 @@ async fn create(
     }
     let query = format!(
         r#"WITH inserted AS (
-        INSERT INTO public.api_keys(user_id,key,name,group_id,status,quota,expires_at,created_at,updated_at)
+        INSERT INTO public.api_keys(user_id,key,name,group_id,status,quota,expires_at,created_at,updated_at,ip_whitelist,ip_blacklist)
         VALUES($1,$2,$3,$4,'active',$5::float8::numeric,
-               statement_timestamp()+make_interval(days => $6::int),statement_timestamp(),statement_timestamp())
+               statement_timestamp()+make_interval(days => $6::int),statement_timestamp(),statement_timestamp(),$7::text::jsonb,$8::text::jsonb)
         RETURNING *
     ) SELECT id,to_jsonb(data)::text FROM (SELECT {KEY_FIELDS} FROM inserted) data"#
     );
@@ -138,6 +150,8 @@ async fn create(
                 &key.group_id,
                 &key.quota,
                 &key.expires_in_days,
+                &whitelist_json,
+                &blacklist_json,
             ],
         )
         .await

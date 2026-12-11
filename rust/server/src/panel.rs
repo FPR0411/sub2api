@@ -498,21 +498,28 @@ pub(super) async fn create_key(State(state): State<Arc<AppState>>, request: Requ
         );
     }
     if input.custom_key.as_ref().is_some_and(|key| !key.is_empty())
-        || input
-            .ip_whitelist
-            .as_ref()
-            .is_some_and(|rules| !rules.is_empty())
-        || input
-            .ip_blacklist
-            .as_ref()
-            .is_some_and(|rules| !rules.is_empty())
         || rates.into_iter().flatten().any(|value| value > 0.0)
     {
         return handler_error(
             StatusCode::NOT_IMPLEMENTED,
             501,
-            "Custom keys, IP rules and spending-rate windows are not supported in this build",
+            "Custom keys and spending-rate windows are not supported in this build",
         );
+    }
+    if input
+        .ip_whitelist
+        .as_deref()
+        .is_some_and(|rules| !crate::key_ip::valid_rules(rules))
+        || input
+            .ip_blacklist
+            .as_deref()
+            .is_some_and(|rules| !crate::key_ip::valid_rules(rules))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"code":400,"message":"Invalid IP or CIDR pattern","reason":"INVALID_IP_PATTERN"})),
+        )
+            .into_response();
     }
     let mut random = [0u8; 32];
     if getrandom::fill(&mut random).is_err() {
@@ -534,6 +541,8 @@ pub(super) async fn create_key(State(state): State<Arc<AppState>>, request: Requ
         group_id: input.group_id,
         quota,
         expires_in_days: input.expires_in_days,
+        ip_whitelist: input.ip_whitelist.as_deref(),
+        ip_blacklist: input.ip_blacklist.as_deref(),
     };
     let detail = match panel.store.create_generated_key(auth.user.id, key).await {
         Ok(detail) => detail,
@@ -743,7 +752,6 @@ pub(super) async fn update_key(
         input.rate_limit_1d,
         input.rate_limit_7d,
     ];
-    let rules = [&input.ip_whitelist, &input.ip_blacklist];
     if rates
         .into_iter()
         .flatten()
@@ -755,16 +763,28 @@ pub(super) async fn update_key(
             "Invalid request: rate limits must be finite and non-negative",
         );
     }
-    if rules
-        .into_iter()
-        .any(|rules| rules.as_ref().is_some_and(|rules| !rules.is_empty()))
-        || rates.into_iter().flatten().any(|rate| rate > 0.0)
+    if input
+        .ip_whitelist
+        .as_deref()
+        .is_some_and(|rules| !crate::key_ip::valid_rules(rules))
+        || input
+            .ip_blacklist
+            .as_deref()
+            .is_some_and(|rules| !crate::key_ip::valid_rules(rules))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"code":400,"message":"Invalid IP or CIDR pattern","reason":"INVALID_IP_PATTERN"})),
+        )
+            .into_response();
+    }
+    if rates.into_iter().flatten().any(|rate| rate > 0.0)
         || input.reset_rate_limit_usage.unwrap_or(false)
     {
         return handler_error(
             StatusCode::NOT_IMPLEMENTED,
             501,
-            "Non-empty IP rules, positive spending-rate limits and rate-usage resets are not supported in this build",
+            "Positive spending-rate limits and rate-usage resets are not supported in this build",
         );
     }
     let name = input
@@ -778,7 +798,8 @@ pub(super) async fn update_key(
         quota: input.quota,
         reset_quota: input.reset_quota.unwrap_or(false),
         group_id: input.group_id,
-        clear_ip: rules.map(Option::is_some),
+        ip_whitelist: input.ip_whitelist.as_deref(),
+        ip_blacklist: input.ip_blacklist.as_deref(),
         clear_rates: rates.map(|rate| rate.is_some()),
         expiry,
     };
