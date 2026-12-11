@@ -175,3 +175,9 @@ The serial `panel_postgres` suite passed **22/22**, `panel_auth` passed **3/3**,
 With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked usage_list_embed -- --ignored --test-threads=1` reproduced two behavioral failures. The API key relation was missing and `user.allowed_groups` was an empty array where Go's shallow association returns null. Both tests then passed.
 
 The full serial panel suite (`cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1`) passed **23/23**. Coverage includes localization, foreign or deleted relation omission, hidden internal fields, and response-model precedence through the upstream response model, upstream routed model, and stored model. An equal model and boolean-false or string-valued channel flags leave the response field absent.
+
+## Usage detail and ownership — P3.4
+
+With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked usage_detail_returns_only -- --ignored --test-threads=1` failed with HTTP 404 for the owned record and then passed after implementing the route. Coverage includes requested and final models, scalar values, omitted private fields and list relations, and Go-compatible error envelopes for malformed, missing and foreign IDs.
+
+The serial panel suite passed **24/24** and `cargo test -p sub2api-server --test panel_auth --offline --locked` passed **3/3**, including authentication before usage ID parsing. Workspace tests, `cargo fmt --all --check`, strict all-target Clippy and the release server build passed.

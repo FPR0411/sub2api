@@ -60,6 +60,10 @@ pub enum UsageListError {
     ApiKeyNotFound,
     #[error("the selected API key belongs to another user")]
     ForeignApiKey,
+    #[error("usage log not found")]
+    MissingRecord,
+    #[error("usage record belongs to another user")]
+    ForeignRecord,
     #[error("usage page exceeds resource limit")]
     DataLimit,
     #[error("usage read timed out")]
@@ -108,6 +112,97 @@ impl LocalStore {
         );
         result
     }
+    /// Distinguish a missing row from a foreign row using only its owner ID.
+    pub async fn user_usage_detail(&self, user_id: i64, id: i64) -> Result<Value, UsageListError> {
+        let _admitted = self
+            .admission
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StoreError::Busy)?;
+        let object = tokio::time::timeout(self.limits.acquire_timeout, self.pool.get())
+            .await
+            .map_err(|_| StoreError::AcquireTimeout)?
+            .map_err(|_| StoreError::Unavailable)?;
+        let mut lease = QuarantinedClient {
+            object: Some(object),
+            clean: false,
+        };
+        let result = tokio::time::timeout(
+            self.limits.operation_timeout,
+            detail(
+                lease.object.as_mut().expect("owned until drop"),
+                user_id,
+                id,
+                self.limits.statement_timeout,
+            ),
+        )
+        .await
+        .map_err(|_| UsageListError::Timeout)?;
+        lease.clean = matches!(
+            &result,
+            Ok(_) | Err(UsageListError::MissingRecord | UsageListError::ForeignRecord)
+        );
+        result
+    }
+}
+
+async fn detail(
+    client: &mut deadpool_postgres::Object,
+    user_id: i64,
+    id: i64,
+    statement_timeout: Duration,
+) -> Result<Value, UsageListError> {
+    let tx = client
+        .build_transaction()
+        .isolation_level(IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
+        .await
+        .map_err(database_error)?;
+    tx.query_one(
+        "SELECT set_config('statement_timeout',$1,true)",
+        &[&format!("{}ms", statement_timeout.as_millis())],
+    )
+    .await
+    .map_err(database_error)?;
+    let owner = tx
+        .query_opt("SELECT user_id FROM public.usage_logs WHERE id=$1", &[&id])
+        .await
+        .map_err(database_error)?
+        .map(|row| row.get::<_, i64>(0));
+    if owner != Some(user_id) {
+        tx.commit().await.map_err(database_error)?;
+        return Err(if owner.is_some() {
+            UsageListError::ForeignRecord
+        } else {
+            UsageListError::MissingRecord
+        });
+    }
+    let row = tx
+        .query_one(
+            &format!(
+                r#"SELECT {USAGE_FIELDS}, {RESPONSE_MODEL_FIELDS}
+                   FROM public.usage_logs record
+                   LEFT JOIN LATERAL (
+                     SELECT features_config -> 'expose_response_model' = 'true'::jsonb AS expose_response_model
+                     FROM public.channels WHERE id=record.channel_id
+                   ) channel ON true
+                   WHERE record.id=$1 AND record.user_id=$2"#
+            ),
+            &[&id, &user_id],
+        )
+        .await
+        .map_err(database_error)?;
+    let item = project_usage_row(&row);
+    if serde_json::to_vec(&item)
+        .map_err(|_| UsageListError::DataLimit)?
+        .len()
+        > MAX_PAGE_BYTES
+    {
+        return Err(UsageListError::DataLimit);
+    }
+    tx.commit().await.map_err(database_error)?;
+    Ok(item)
 }
 
 async fn list(
@@ -206,23 +301,7 @@ async fn list(
         .query(
             &format!(
                 r#"WITH page AS MATERIALIZED (
-                    SELECT id,user_id,api_key_id,account_id,request_id,model,requested_model,
-                    {sort_value} AS sort_value,channel_id,upstream_response_model,upstream_model,
-                    group_id,subscription_id,input_tokens,output_tokens,cache_creation_tokens,
-                    cache_read_tokens,cache_creation_5m_tokens,cache_creation_1h_tokens,
-                    cache_creation_30m_tokens,cache_creation_12h_tokens,
-                    input_cost::float8 AS input_cost,output_cost::float8 AS output_cost,
-                    cache_creation_cost::float8 AS cache_creation_cost,cache_read_cost::float8 AS cache_read_cost,
-                    total_cost::float8 AS total_cost,actual_cost::float8 AS actual_cost,
-                    rate_multiplier::float8 AS rate_multiplier,billing_type,request_type,stream,openai_ws_mode,
-                    native_compaction_v2,duration_ms,first_token_ms,long_context_billing_applied,
-                    COALESCE(image_count,0)::bigint AS image_count,image_size,image_input_size,image_output_size,image_input_tokens,
-                    image_input_cost::float8 AS image_input_cost,image_output_tokens,
-                    image_output_cost::float8 AS image_output_cost,image_size_source,
-                    image_size_breakdown::text AS image_size_breakdown,user_agent,ip_address,
-                    service_tier,reasoning_effort,requested_reasoning_effort,
-                    inbound_endpoint,cache_ttl_overridden,session_id,billing_mode,
-                    RTRIM(RTRIM(to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US'),'0'),'.') || 'Z' AS created_at
+                    SELECT {USAGE_FIELDS}, {sort_value} AS sort_value
                     {FILTERS} ORDER BY sort_value {sort_order}, id {sort_order} LIMIT $13 OFFSET $14
                  ), related AS MATERIALIZED (
                     SELECT page.*, k.payload AS key_json, g.payload AS group_json,
@@ -280,9 +359,7 @@ async fn list(
                         CASE WHEN sized.fits THEN related.key_json END AS key_json,
                         CASE WHEN sized.fits THEN related.group_json END AS group_json,
                         CASE WHEN sized.fits THEN related.subscription_json END AS subscription_json,
-                        CASE WHEN expose_response_model THEN upstream_response_model END AS response_model_candidate,
-                        CASE WHEN expose_response_model THEN upstream_model END AS upstream_model_candidate,
-                        COALESCE(expose_response_model,false) AS expose_response_model
+                        {RESPONSE_MODEL_FIELDS}
                  FROM related CROSS JOIN sized ORDER BY sort_value {sort_order}, id {sort_order}"#
             ),
             &[
@@ -314,62 +391,103 @@ async fn list(
         let api_key: Option<String> = row.get("key_json");
         let group: Option<String> = row.get("group_json");
         let subscription: Option<String> = row.get("subscription_json");
-        let raw_model: String = row.get("model");
-        let requested_model: Option<String> = row.get("requested_model");
-        let model = requested_model
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or(&raw_model);
-        let raw_request_type = row.get::<_, i16>("request_type");
-        let raw_stream = row.get::<_, bool>("stream");
-        let raw_ws_mode = row.get::<_, bool>("openai_ws_mode");
-        let (request_type, stream, openai_ws_mode) = match raw_request_type {
-            1 => ("sync", false, false),
-            2 => ("stream", true, false),
-            3 => ("ws_v2", true, true),
-            4 => ("cyber", raw_stream, raw_ws_mode),
-            5 => ("live", raw_stream, raw_ws_mode),
-            _ if raw_ws_mode => ("ws_v2", true, true),
-            _ if raw_stream => ("stream", true, false),
-            _ => ("sync", false, false),
-        };
-        let requested_reasoning_effort = row
-            .get::<_, Option<String>>("requested_reasoning_effort")
-            .and_then(|value| {
-                let value = value.trim();
-                (!value.is_empty()).then(|| value.to_owned())
-            });
-        let reasoning_effort =
-            requested_reasoning_effort.or_else(|| row.get::<_, Option<String>>("reasoning_effort"));
-        let image_size_breakdown = row
-            .get::<_, Option<String>>("image_size_breakdown")
-            .and_then(|raw| {
-                serde_json::from_str::<std::collections::HashMap<String, i64>>(&raw).ok()
-            })
-            .filter(|values| !values.is_empty())
-            .map(|values| json!(values))
-            .unwrap_or(Value::Null);
-        let mut item = json!({
-            "id": row.get::<_, i64>("id"),
-            "user_id": row.get::<_, i64>("user_id"),
-            "api_key_id": row.get::<_, i64>("api_key_id"),
-            "account_id": row.get::<_, i64>("account_id"),
-            "request_id": row.get::<_, Option<String>>("request_id").unwrap_or_default(),
-            "model": model,
-            "group_id": row.get::<_, Option<i64>>("group_id"),
-            "subscription_id": row.get::<_, Option<i64>>("subscription_id"),
-            "input_tokens": row.get::<_, i32>("input_tokens"),
-            "output_tokens": row.get::<_, i32>("output_tokens"),
-            "cache_creation_tokens": row.get::<_, i32>("cache_creation_tokens"),
-            "cache_read_tokens": row.get::<_, i32>("cache_read_tokens"),
-            "cache_creation_5m_tokens": row.get::<_, i32>("cache_creation_5m_tokens"),
-            "cache_creation_1h_tokens": row.get::<_, i32>("cache_creation_1h_tokens"),
-            "cache_creation_30m_tokens": row.get::<_, i32>("cache_creation_30m_tokens"),
-            "cache_creation_12h_tokens": row.get::<_, i32>("cache_creation_12h_tokens"),
+        let item = project_usage_row(&row);
+        bytes = bytes.saturating_add(
+            serde_json::to_vec(&item)
+                .map_err(|_| UsageListError::DataLimit)?
+                .len(),
+        );
+        if bytes > MAX_PAGE_BYTES {
+            return Err(UsageListError::DataLimit);
+        }
+        items.push(UsageListItem {
+            data: item,
+            api_key,
+            group,
+            subscription,
         });
-        item.as_object_mut()
-            .expect("JSON object created above")
-            .extend(
+    }
+    tx.commit().await.map_err(database_error)?;
+    Ok(UsagePage { items, total })
+}
+
+const USAGE_FIELDS: &str = r#"id,user_id,api_key_id,account_id,request_id,model,requested_model,
+    channel_id,upstream_response_model,upstream_model,
+    group_id,subscription_id,input_tokens,output_tokens,cache_creation_tokens,
+    cache_read_tokens,cache_creation_5m_tokens,cache_creation_1h_tokens,
+    cache_creation_30m_tokens,cache_creation_12h_tokens,
+    input_cost::float8 AS input_cost,output_cost::float8 AS output_cost,
+    cache_creation_cost::float8 AS cache_creation_cost,cache_read_cost::float8 AS cache_read_cost,
+    total_cost::float8 AS total_cost,actual_cost::float8 AS actual_cost,
+    rate_multiplier::float8 AS rate_multiplier,billing_type,request_type,stream,openai_ws_mode,
+    native_compaction_v2,duration_ms,first_token_ms,long_context_billing_applied,
+    COALESCE(image_count,0)::bigint AS image_count,image_size,image_input_size,image_output_size,image_input_tokens,
+    image_input_cost::float8 AS image_input_cost,image_output_tokens,
+    image_output_cost::float8 AS image_output_cost,image_size_source,
+    image_size_breakdown::text AS image_size_breakdown,user_agent,ip_address,
+    service_tier,reasoning_effort,requested_reasoning_effort,
+    inbound_endpoint,cache_ttl_overridden,session_id,billing_mode,
+    RTRIM(RTRIM(to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US'),'0'),'.') || 'Z' AS created_at"#;
+
+const RESPONSE_MODEL_FIELDS: &str = r#"CASE WHEN expose_response_model THEN upstream_response_model END AS response_model_candidate,
+    CASE WHEN expose_response_model THEN upstream_model END AS upstream_model_candidate,
+    COALESCE(expose_response_model,false) AS expose_response_model"#;
+
+fn project_usage_row(row: &tokio_postgres::Row) -> Value {
+    let raw_model: String = row.get("model");
+    let requested_model: Option<String> = row.get("requested_model");
+    let model = requested_model
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(&raw_model);
+    let raw_request_type = row.get::<_, i16>("request_type");
+    let raw_stream = row.get::<_, bool>("stream");
+    let raw_ws_mode = row.get::<_, bool>("openai_ws_mode");
+    let (request_type, stream, openai_ws_mode) = match raw_request_type {
+        1 => ("sync", false, false),
+        2 => ("stream", true, false),
+        3 => ("ws_v2", true, true),
+        4 => ("cyber", raw_stream, raw_ws_mode),
+        5 => ("live", raw_stream, raw_ws_mode),
+        _ if raw_ws_mode => ("ws_v2", true, true),
+        _ if raw_stream => ("stream", true, false),
+        _ => ("sync", false, false),
+    };
+    let requested_reasoning_effort = row
+        .get::<_, Option<String>>("requested_reasoning_effort")
+        .and_then(|value| {
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_owned())
+        });
+    let reasoning_effort =
+        requested_reasoning_effort.or_else(|| row.get::<_, Option<String>>("reasoning_effort"));
+    let image_size_breakdown = row
+        .get::<_, Option<String>>("image_size_breakdown")
+        .and_then(|raw| serde_json::from_str::<std::collections::HashMap<String, i64>>(&raw).ok())
+        .filter(|values| !values.is_empty())
+        .map(|values| json!(values))
+        .unwrap_or(Value::Null);
+    let mut item = json!({
+        "id": row.get::<_, i64>("id"),
+        "user_id": row.get::<_, i64>("user_id"),
+        "api_key_id": row.get::<_, i64>("api_key_id"),
+        "account_id": row.get::<_, i64>("account_id"),
+        "request_id": row.get::<_, Option<String>>("request_id").unwrap_or_default(),
+        "model": model,
+        "group_id": row.get::<_, Option<i64>>("group_id"),
+        "subscription_id": row.get::<_, Option<i64>>("subscription_id"),
+        "input_tokens": row.get::<_, i32>("input_tokens"),
+        "output_tokens": row.get::<_, i32>("output_tokens"),
+        "cache_creation_tokens": row.get::<_, i32>("cache_creation_tokens"),
+        "cache_read_tokens": row.get::<_, i32>("cache_read_tokens"),
+        "cache_creation_5m_tokens": row.get::<_, i32>("cache_creation_5m_tokens"),
+        "cache_creation_1h_tokens": row.get::<_, i32>("cache_creation_1h_tokens"),
+        "cache_creation_30m_tokens": row.get::<_, i32>("cache_creation_30m_tokens"),
+        "cache_creation_12h_tokens": row.get::<_, i32>("cache_creation_12h_tokens"),
+    });
+    item.as_object_mut()
+        .expect("JSON object created above")
+        .extend(
             json!({
                 "input_cost": row.get::<_, f64>("input_cost"),
                 "output_cost": row.get::<_, f64>("output_cost"),
@@ -391,76 +509,60 @@ async fn list(
             .unwrap()
             .clone(),
         );
-        item.as_object_mut()
-            .expect("JSON object created above")
-            .extend(
-                json!({
-                    "image_count": row.get::<_, i64>("image_count"),
-                    "image_size": row.get::<_, Option<String>>("image_size"),
-                    "image_input_size": row.get::<_, Option<String>>("image_input_size"),
-                    "image_output_size": row.get::<_, Option<String>>("image_output_size"),
-                    "image_input_tokens": row.get::<_, i32>("image_input_tokens"),
-                    "image_input_cost": row.get::<_, f64>("image_input_cost"),
-                    "image_output_tokens": row.get::<_, i32>("image_output_tokens"),
-                    "image_output_cost": row.get::<_, f64>("image_output_cost"),
-                    "image_size_source": row.get::<_, Option<String>>("image_size_source"),
-                    "image_size_breakdown": image_size_breakdown,
-                    "media_type": Value::Null,
-                    "user_agent": row.get::<_, Option<String>>("user_agent"),
-                    "cache_ttl_overridden": row.get::<_, bool>("cache_ttl_overridden"),
-                    "created_at": row.get::<_, String>("created_at"),
-                })
-                .as_object()
-                .unwrap()
-                .clone(),
-            );
-        let object = item.as_object_mut().expect("JSON object created above");
-        for (field, value) in [
-            ("service_tier", row.get::<_, Option<String>>("service_tier")),
-            ("reasoning_effort", reasoning_effort),
-            (
-                "inbound_endpoint",
-                row.get::<_, Option<String>>("inbound_endpoint"),
-            ),
-            ("ip_address", row.get::<_, Option<String>>("ip_address")),
-            ("session_id", row.get::<_, Option<String>>("session_id")),
-            ("billing_mode", row.get::<_, Option<String>>("billing_mode")),
-        ] {
-            if let Some(value) = value {
-                object.insert(field.to_owned(), json!(value));
-            }
-        }
-        if row.get::<_, bool>("expose_response_model") {
-            let response_model: Option<String> = row.get("response_model_candidate");
-            let upstream_model: Option<String> = row.get("upstream_model_candidate");
-            let final_model = [
-                response_model.as_deref(),
-                upstream_model.as_deref(),
-                Some(&raw_model),
-            ]
-            .into_iter()
-            .flatten()
-            .map(str::trim)
-            .find(|value| !value.is_empty());
-            if let Some(final_model) = final_model.filter(|value| *value != model) {
-                object.insert("response_model".to_owned(), json!(final_model));
-            }
-        }
-        bytes = bytes.saturating_add(
-            serde_json::to_vec(&item)
-                .map_err(|_| UsageListError::DataLimit)?
-                .len(),
+    item.as_object_mut()
+        .expect("JSON object created above")
+        .extend(
+            json!({
+                "image_count": row.get::<_, i64>("image_count"),
+                "image_size": row.get::<_, Option<String>>("image_size"),
+                "image_input_size": row.get::<_, Option<String>>("image_input_size"),
+                "image_output_size": row.get::<_, Option<String>>("image_output_size"),
+                "image_input_tokens": row.get::<_, i32>("image_input_tokens"),
+                "image_input_cost": row.get::<_, f64>("image_input_cost"),
+                "image_output_tokens": row.get::<_, i32>("image_output_tokens"),
+                "image_output_cost": row.get::<_, f64>("image_output_cost"),
+                "image_size_source": row.get::<_, Option<String>>("image_size_source"),
+                "image_size_breakdown": image_size_breakdown,
+                "media_type": Value::Null,
+                "user_agent": row.get::<_, Option<String>>("user_agent"),
+                "cache_ttl_overridden": row.get::<_, bool>("cache_ttl_overridden"),
+                "created_at": row.get::<_, String>("created_at"),
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
         );
-        if bytes > MAX_PAGE_BYTES {
-            return Err(UsageListError::DataLimit);
+    let object = item.as_object_mut().expect("JSON object created above");
+    for (field, value) in [
+        ("service_tier", row.get::<_, Option<String>>("service_tier")),
+        ("reasoning_effort", reasoning_effort),
+        (
+            "inbound_endpoint",
+            row.get::<_, Option<String>>("inbound_endpoint"),
+        ),
+        ("ip_address", row.get::<_, Option<String>>("ip_address")),
+        ("session_id", row.get::<_, Option<String>>("session_id")),
+        ("billing_mode", row.get::<_, Option<String>>("billing_mode")),
+    ] {
+        if let Some(value) = value {
+            object.insert(field.to_owned(), json!(value));
         }
-        items.push(UsageListItem {
-            data: item,
-            api_key,
-            group,
-            subscription,
-        });
     }
-    tx.commit().await.map_err(database_error)?;
-    Ok(UsagePage { items, total })
+    if row.get::<_, bool>("expose_response_model") {
+        let response_model: Option<String> = row.get("response_model_candidate");
+        let upstream_model: Option<String> = row.get("upstream_model_candidate");
+        let final_model = [
+            response_model.as_deref(),
+            upstream_model.as_deref(),
+            Some(&raw_model),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty());
+        if let Some(final_model) = final_model.filter(|value| *value != model) {
+            object.insert("response_model".to_owned(), json!(final_model));
+        }
+    }
+    item
 }

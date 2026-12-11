@@ -607,6 +607,47 @@ pub(super) async fn read_usage_list(
     }
 }
 
+/// Read a single usage log after checking that it belongs to the signed-in user.
+pub(super) async fn read_usage_detail(
+    State(state): State<Arc<AppState>>,
+    Path(path): Path<String>,
+    request: Request,
+) -> Response {
+    use sub2api_store::usage_list::UsageListError;
+
+    // These static paths are reserved by Go for endpoints still pending in Rust.
+    if matches!(path.as_str(), "stats" | "errors") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let headers = request.headers();
+    let auth = match authenticate(&state, headers, &peer_ip(&request), &user_agent(headers)).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let Ok(id) = path.parse::<i64>() else {
+        return handler_error(StatusCode::BAD_REQUEST, 400, "Invalid usage ID");
+    };
+    let Some(panel) = state.panel.as_ref() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "Panel backend is not configured",
+        );
+    };
+    match panel.store.user_usage_detail(auth.user.id, id).await {
+        Ok(data) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"code":0,"message":"success","data":data})),
+        ).into_response(),
+        Err(UsageListError::MissingRecord) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"code":404,"message":"usage log not found","reason":"USAGE_LOG_NOT_FOUND"})),
+        ).into_response(),
+        Err(UsageListError::ForeignRecord) => handler_error(StatusCode::FORBIDDEN, 403, "Not authorized to access this record"),
+        Err(_) => handler_error(StatusCode::INTERNAL_SERVER_ERROR, 500, "Failed to load usage record"),
+    }
+}
+
 fn project_usage_items(
     items: Vec<sub2api_store::usage_list::UsageListItem>,
     user: &Identity,

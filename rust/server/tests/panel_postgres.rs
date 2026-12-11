@@ -2102,6 +2102,93 @@ async fn usage_list_embeds_owned_api_key_group_subscription_and_gated_response_m
 
 #[tokio::test]
 #[ignore = "requires opted-in disposable PostgreSQL"]
+async fn usage_detail_returns_only_the_owned_row_or_the_go_error_envelope() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let (other, _, _) = f.user("user").await;
+    let token = signed_token(owner, &email, "user", version);
+    let (key, account) = usage_dependencies(&mut f, owner, 0).await;
+    let (other_key, other_account) = usage_dependencies(&mut f, other, 1).await;
+    insert_usage(&f, owner, key, account, "detail-owned", 0.0).await;
+    insert_usage(&f, other, other_key, other_account, "detail-foreign", 0.0).await;
+    let channel: i64 = f.db.query_one(
+        "INSERT INTO public.channels(name,features_config) VALUES($1,'{\"expose_response_model\":true}'::jsonb) RETURNING id",
+        &[&format!("{}-usage-detail",f.prefix)],
+    ).await.unwrap().get(0);
+    let id: i64 = f.db.query_one(
+        "UPDATE public.usage_logs SET channel_id=$2,upstream_response_model=' final-detail-model ',model_mapping_chain='private-detail-chain' WHERE user_id=$1 RETURNING id",
+        &[&owner, &channel],
+    ).await.unwrap().get(0);
+    let other_id: i64 =
+        f.db.query_one(
+            "SELECT id FROM public.usage_logs WHERE user_id=$1",
+            &[&other],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    let (status, body) = get(&format!("/api/v1/usage/{id}"), &token).await;
+    let missing = get("/api/v1/usage/9223372036854775807", &token).await;
+    let foreign = get(&format!("/api/v1/usage/{other_id}"), &token).await;
+    let bad = get("/api/v1/usage/9223372036854775808", &token).await;
+    let zero = get("/api/v1/usage/0", &token).await;
+    let stats = get("/api/v1/usage/stats", &token).await;
+    f.cleanup().await;
+    f.db.execute("DELETE FROM public.channels WHERE id=$1", &[&channel])
+        .await
+        .unwrap();
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["code"], 0);
+    assert_eq!(body["message"], "success");
+    let item = &body["data"];
+    assert_eq!(item["id"], id);
+    assert_eq!(item["user_id"], owner);
+    assert_eq!(item["api_key_id"], key);
+    assert_eq!(item["model"], "detail-owned");
+    assert_eq!(item["response_model"], "final-detail-model");
+    assert_eq!(item["input_tokens"], 11);
+    assert_eq!(item["actual_cost"], 0.2);
+    for field in [
+        "user",
+        "api_key",
+        "group",
+        "subscription",
+        "channel_id",
+        "upstream_response_model",
+        "model_mapping_chain",
+        "account_rate_multiplier",
+    ] {
+        assert!(item.get(field).is_none(), "{field}");
+    }
+    assert_eq!(
+        foreign,
+        (
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"code":403,"message":"Not authorized to access this record"})
+        )
+    );
+    assert_eq!(
+        missing,
+        (
+            StatusCode::NOT_FOUND,
+            serde_json::json!({"code":404,"message":"usage log not found","reason":"USAGE_LOG_NOT_FOUND"})
+        )
+    );
+    assert_eq!(zero, missing);
+    assert_eq!(
+        bad,
+        (
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"code":400,"message":"Invalid usage ID"})
+        )
+    );
+    assert_eq!(stats.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
 async fn usage_request_and_billing_filters_include_legacy_rows() {
     let mut f = Fixture::new().await;
     let (owner, email, version) = f.user("user").await;

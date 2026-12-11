@@ -82,9 +82,13 @@ Added the Go regular-user flat usage fields, including request-type/legacy flag 
 
 The list returns owned API key and subscription relations and localizes the historical usage group with `Accept-Language`. Deleted relations are omitted. Channel configuration is read in the same database snapshot. A boolean `features_config.expose_response_model` enables the final model when it differs from the displayed request model. The serial panel PostgreSQL suite passed 23/23.
 
-### Active slice — P3.4 usage detail and ownership
+### Closed slice — P3.4 usage detail and ownership
 
-Port `GET /api/v1/usage/:id`, checking Go's status codes for malformed, missing, and foreign records. Reuse the scalar DTO and response-model projection for the owned row. Go's detail repository reads the log without loading the list relations.
+`GET /api/v1/usage/:id` follows Go's 400, 404 and 403 responses for malformed, missing and foreign records. A read-only snapshot checks the owner before reading the record and its channel configuration. The detail reuses the scalar and response-model projection with Go's detail DTO shape. The serial panel PostgreSQL suite passed 24/24.
+
+### Active slice — P3.5 user usage statistics
+
+Port `GET /api/v1/usage/stats` with the list's owner and request filters, Go's period and timezone defaults, and public inbound-endpoint totals. Verify aggregate arithmetic, empty responses and omission of upstream and account costs before moving to dashboard endpoints.
 
 ## Delivery gates
 
