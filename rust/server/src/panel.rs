@@ -503,6 +503,40 @@ pub(super) async fn read_key_list(
     ).into_response()
 }
 
+pub(super) async fn delete_key(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    use sub2api_store::key_delete::KeyDeleteError;
+    let headers = request.headers().clone();
+    let peer = peer_ip(&request);
+    let agent = user_agent(&headers);
+    let auth = match authenticate(&state, &headers, &peer, &agent).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let Ok(id) = id.parse::<i64>() else {
+        return handler_error(StatusCode::BAD_REQUEST, 400, "Invalid key ID");
+    };
+    let Some(panel) = state.panel.as_ref() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "Panel backend is not configured",
+        );
+    };
+    match panel.store.delete_owned_key(auth.user.id, id).await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"code":0,"message":"success","data":{"message":"API key deleted successfully"}}))).into_response(),
+        Err(KeyDeleteError::Missing) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"code":404,"message":"api key not found","reason":"API_KEY_NOT_FOUND"})),
+        ).into_response(),
+        Err(KeyDeleteError::OutcomeUnknown) => handler_error(StatusCode::INTERNAL_SERVER_ERROR, 500, "Deletion outcome could not be confirmed; reload key state"),
+        Err(KeyDeleteError::Store(_)) => handler_error(StatusCode::INTERNAL_SERVER_ERROR, 500, "internal error"),
+    }
+}
+
 pub(super) async fn read_key_detail(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,

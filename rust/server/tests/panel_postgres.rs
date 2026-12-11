@@ -132,7 +132,17 @@ async fn get_in_language(
     token: &str,
     language: &str,
 ) -> (StatusCode, serde_json::Value) {
+    panel_request(axum::http::Method::GET, path, token, language).await
+}
+
+async fn panel_request(
+    method: axum::http::Method,
+    path: &str,
+    token: &str,
+    language: &str,
+) -> (StatusCode, serde_json::Value) {
     let mut request = Request::builder()
+        .method(method)
         .uri(path)
         .header("authorization", format!("Bearer {token}"))
         .header("accept-language", language);
@@ -667,4 +677,116 @@ async fn key_list_pages_the_current_users_keys_with_stable_sort_and_recent_ip() 
         empty["data"],
         serde_json::json!({"items":[],"total":0,"page":9000,"page_size":2,"pages":1})
     );
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn key_delete_atomically_tombstones_and_records_audit() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let (other, other_email, other_version) = f.user("user").await;
+    let secret = format!("synthetic-{}", f.prefix);
+    let key: i64 = f.db.query_one("INSERT INTO public.api_keys(user_id,key,name) VALUES($1,$2,'Synthetic delete') RETURNING id", &[&owner,&secret]).await.unwrap().get(0);
+    let path = format!("/api/v1/keys/{key}");
+    let token = signed_token(owner, &email, "user", version);
+    let foreign_token = signed_token(other, &other_email, "user", other_version);
+    let (foreign, _) = panel_request(axum::http::Method::DELETE, &path, &foreign_token, "").await;
+    let (status, body) = panel_request(axum::http::Method::DELETE, &path, &token, "").await;
+    let (again, _) = panel_request(axum::http::Method::DELETE, &path, &token, "").await;
+    let row =
+        f.db.query_one(
+            "SELECT key, deleted_at IS NOT NULL FROM public.api_keys WHERE id=$1",
+            &[&key],
+        )
+        .await
+        .unwrap();
+    let tombstone: String = row.get(0);
+    let marker: bool = row.get(1);
+    let audit = f.db.query("SELECT action,method,path,auth_method,status_code,extra->'params'->>'id',credential_masked,request_body FROM public.audit_logs WHERE actor_user_id=$1 ORDER BY id", &[&owner]).await.unwrap();
+    let enqueued: i64 = f.db.query_one("SELECT count(*) FROM public.auth_cache_invalidation_outbox WHERE cache_key=encode(sha256(convert_to($1,'UTF8')),'hex')", &[&secret]).await.unwrap().get(0);
+    f.db.execute("DELETE FROM public.api_keys WHERE id=$1", &[&key])
+        .await
+        .unwrap();
+    f.db.execute("DELETE FROM public.auth_cache_invalidation_outbox WHERE cache_key IN (encode(sha256(convert_to($1,'UTF8')),'hex'),encode(sha256(convert_to($2,'UTF8')),'hex'))", &[&secret,&tombstone]).await.unwrap();
+    f.db.execute(
+        "DELETE FROM public.audit_logs WHERE actor_user_id IN ($1,$2)",
+        &[&owner, &other],
+    )
+    .await
+    .unwrap();
+    f.cleanup().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        serde_json::json!({"code":0,"message":"success","data":{"message":"API key deleted successfully"}})
+    );
+    assert_eq!(foreign, StatusCode::NOT_FOUND);
+    assert_eq!(again, StatusCode::NOT_FOUND);
+    assert!(marker);
+    assert!(tombstone.starts_with(&format!("__deleted__{key}__")));
+    assert!(secret != tombstone);
+    assert_eq!(enqueued, 1);
+    assert_eq!(audit.len(), 1);
+    let row = &audit[0];
+    assert_eq!(row.get::<_, String>(0), "keys.delete");
+    assert_eq!(row.get::<_, String>(1), "DELETE");
+    assert_eq!(row.get::<_, String>(2), "/api/v1/keys/:id");
+    assert_eq!(row.get::<_, String>(3), "jwt");
+    assert_eq!(row.get::<_, i32>(4), 200);
+    assert_eq!(row.get::<_, String>(5), key.to_string());
+    assert_eq!(row.get::<_, String>(6), "");
+    assert_eq!(row.get::<_, String>(7), "");
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn key_delete_rolls_back_when_audit_is_unavailable() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let secret = format!("synthetic-{}", f.prefix);
+    let key: i64 = f.db.query_one("INSERT INTO public.api_keys(user_id,key,name) VALUES($1,$2,'Synthetic rollback') RETURNING id", &[&owner,&secret]).await.unwrap().get(0);
+    let path = format!("/api/v1/keys/{key}");
+    let token = signed_token(owner, &email, "user", version);
+    let tx = f.db.transaction().await.unwrap();
+    // Deny the audit insert on a separate connection without changing schema.
+    // The application must time out, not report success or commit revocation.
+    tx.batch_execute("LOCK TABLE public.audit_logs IN ACCESS EXCLUSIVE MODE NOWAIT")
+        .await
+        .unwrap();
+    let (status, _) = panel_request(axum::http::Method::DELETE, &path, &token, "").await;
+    tx.rollback().await.unwrap();
+    let row =
+        f.db.query_one(
+            "SELECT key, deleted_at IS NULL FROM public.api_keys WHERE id=$1",
+            &[&key],
+        )
+        .await
+        .unwrap();
+    let stored: String = row.get(0);
+    let still_live: bool = row.get(1);
+    let audit_count: i64 =
+        f.db.query_one(
+            "SELECT count(*) FROM public.audit_logs WHERE actor_user_id=$1",
+            &[&owner],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let enqueued: i64 = f.db.query_one("SELECT count(*) FROM public.auth_cache_invalidation_outbox WHERE cache_key=encode(sha256(convert_to($1,'UTF8')),'hex')", &[&secret]).await.unwrap().get(0);
+    f.db.execute("DELETE FROM public.api_keys WHERE id=$1", &[&key])
+        .await
+        .unwrap();
+    f.db.execute("DELETE FROM public.auth_cache_invalidation_outbox WHERE cache_key IN (encode(sha256(convert_to($1,'UTF8')),'hex'),encode(sha256(convert_to($2,'UTF8')),'hex'))", &[&secret,&stored]).await.unwrap();
+    f.db.execute(
+        "DELETE FROM public.audit_logs WHERE actor_user_id=$1",
+        &[&owner],
+    )
+    .await
+    .unwrap();
+    f.cleanup().await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(still_live);
+    assert!(stored == secret);
+    assert_eq!(audit_count, 0);
+    assert_eq!(enqueued, 0);
 }
