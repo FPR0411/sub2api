@@ -762,6 +762,70 @@ async fn read_usage_analytics(
     }
 }
 
+pub(super) async fn read_batch_key_costs(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    use sub2api_store::usage_list::MAX_BATCH_KEY_IDS;
+
+    #[derive(serde::Deserialize)]
+    struct BatchKeyInput {
+        api_key_ids: Vec<i64>,
+    }
+
+    let headers = request.headers();
+    let auth = match authenticate(&state, headers, &peer_ip(&request), &user_agent(headers)).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let Some(panel) = state.panel.as_ref() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "Panel backend is not configured",
+        );
+    };
+    let bytes = match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        axum::body::to_bytes(request.into_body(), 16384),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => {
+            return handler_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                413,
+                "Request body exceeds limit",
+            );
+        }
+        Err(_) => return handler_error(StatusCode::REQUEST_TIMEOUT, 408, "Request body timed out"),
+    };
+    let Ok(input) = serde_json::from_slice::<BatchKeyInput>(&bytes) else {
+        return handler_error(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Invalid request: api_key_ids must be an array of integers",
+        );
+    };
+    if input.api_key_ids.len() > MAX_BATCH_KEY_IDS {
+        return handler_error(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Too many API key IDs (maximum 100 allowed)",
+        );
+    }
+    match panel
+        .store
+        .user_batch_key_costs(auth.user.id, &input.api_key_ids)
+        .await
+    {
+        Ok(stats) => Json(serde_json::json!({"code":0,"message":"success","data":{"stats":stats}}))
+            .into_response(),
+        Err(error) => usage_read_error(error, "Failed to load API key usage statistics"),
+    }
+}
+
 /// Read a single usage log after checking that it belongs to the signed-in user.
 pub(super) async fn read_usage_detail(
     State(state): State<Arc<AppState>>,

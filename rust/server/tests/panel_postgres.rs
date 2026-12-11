@@ -800,12 +800,20 @@ async fn key_delete_rolls_back_when_audit_is_unavailable() {
 }
 
 async fn post_key(token: &str, payload: serde_json::Value) -> (StatusCode, serde_json::Value) {
+    post_json("/api/v1/keys", token, payload).await
+}
+
+async fn post_json(
+    path: &str,
+    token: &str,
+    payload: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
     let response = application(panel_config())
         .unwrap()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/v1/keys")
+                .uri(path)
                 .header("authorization", format!("Bearer {token}"))
                 .header("content-type", "application/json")
                 .body(Body::from(payload.to_string()))
@@ -2502,6 +2510,95 @@ async fn usage_dashboard_snapshot_shares_the_range_and_respects_section_flags() 
         )
     );
     assert_eq!(foreign.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn usage_dashboard_batch_key_costs_match_go_windows_and_key_scope() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let (other, _, _) = f.user("user").await;
+    let token = signed_token(owner, &email, "user", version);
+    let (key, account) = usage_dependencies(&mut f, owner, 0).await;
+    let (idle, _) = usage_dependencies(&mut f, owner, 1).await;
+    let (deleted, _) = usage_dependencies(&mut f, owner, 2).await;
+    let (foreign, foreign_account) = usage_dependencies(&mut f, other, 3).await;
+    for model in ["key-today", "key-30days", "key-old", "key-future"] {
+        insert_usage(&f, owner, key, account, model, 0.0).await;
+    }
+    insert_usage(&f, owner, deleted, account, "key-deleted", 0.0).await;
+    insert_usage(&f, other, foreign, foreign_account, "key-foreign", 0.0).await;
+    insert_usage(&f, other, key, foreign_account, "key-wrong-owner", 0.0).await;
+    f.db.execute(
+        "UPDATE public.api_keys SET deleted_at=NOW() WHERE id=$1",
+        &[&deleted],
+    )
+    .await
+    .unwrap();
+    f.db.execute(
+        "UPDATE public.usage_logs SET created_at=CASE requested_model
+          WHEN 'key-today' THEN date_trunc('day',NOW(),'Asia/Shanghai')
+          WHEN 'key-30days' THEN NOW()-interval '29 days'
+          WHEN 'key-old' THEN NOW()-interval '31 days'
+          WHEN 'key-future' THEN NOW()+interval '1 hour'
+          ELSE NOW() END,
+          actual_cost=CASE requested_model WHEN 'key-today' THEN 1.25 WHEN 'key-30days' THEN 2.50
+          WHEN 'key-future' THEN 0.75 ELSE 50 END
+          WHERE user_id IN ($1,$2)",
+        &[&owner, &other],
+    )
+    .await
+    .unwrap();
+    let url = "/api/v1/usage/dashboard/api-keys-usage";
+    let response = post_json(
+        url,
+        &token,
+        serde_json::json!({"api_key_ids":[key, foreign, key, idle, deleted, -1, i64::MAX]}),
+    )
+    .await;
+    let empty = post_json(url, &token, serde_json::json!({"api_key_ids":[]})).await;
+    let foreign_only = post_json(
+        url,
+        &token,
+        serde_json::json!({"api_key_ids":[foreign, deleted]}),
+    )
+    .await;
+    let invalid = post_json(url, &token, serde_json::json!({"api_key_ids":null})).await;
+    let limit = post_json(
+        url,
+        &token,
+        serde_json::json!({"api_key_ids":vec![key; 101]}),
+    )
+    .await;
+    let unauthorized = post_json(url, "invalid", serde_json::json!({"api_key_ids":[key]})).await;
+    f.cleanup().await;
+
+    assert_eq!(response.0, StatusCode::OK, "{}", response.1);
+    assert_eq!(
+        response.1,
+        serde_json::json!({"code":0,"message":"success","data":{"stats":{
+            (key.to_string()):{"api_key_id":key,"today_actual_cost":2.0,"total_actual_cost":3.75},
+            (idle.to_string()):{"api_key_id":idle,"today_actual_cost":0.0,"total_actual_cost":0.0}
+        }}})
+    );
+    for result in [empty, foreign_only] {
+        assert_eq!(
+            result,
+            (
+                StatusCode::OK,
+                serde_json::json!({"code":0,"message":"success","data":{"stats":{}}})
+            )
+        );
+    }
+    assert_eq!(invalid.0, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        limit,
+        (
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"code":400,"message":"Too many API key IDs (maximum 100 allowed)"})
+        )
+    );
+    assert_eq!(unauthorized.0, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

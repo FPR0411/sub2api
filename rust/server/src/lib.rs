@@ -85,6 +85,10 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
             "/api/v1/usage/dashboard/snapshot-v2",
             get(panel::read_usage_snapshot),
         )
+        .route(
+            "/api/v1/usage/dashboard/api-keys-usage",
+            post(panel::read_batch_key_costs),
+        )
         .route("/api/v1/usage/{id}", get(panel::read_usage_detail))
         .route(
             "/api/v1/groups/available",

@@ -9,6 +9,7 @@ use tokio_postgres::IsolationLevel;
 
 pub const MAX_PAGE_SIZE: i64 = 1000;
 pub const MAX_PAGE_BYTES: usize = 1024 * 1024;
+pub const MAX_BATCH_KEY_IDS: usize = 100;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UsageSortBy {
@@ -186,6 +187,62 @@ impl LocalStore {
             &result,
             Ok(_) | Err(UsageListError::ApiKeyNotFound | UsageListError::ForeignApiKey)
         );
+        result
+    }
+
+    pub async fn user_batch_key_costs(
+        &self,
+        user_id: i64,
+        key_ids: &[i64],
+    ) -> Result<Value, UsageListError> {
+        if user_id <= 0 || key_ids.len() > MAX_BATCH_KEY_IDS {
+            return Err(UsageListError::DataLimit);
+        }
+        if key_ids.is_empty() {
+            return Ok(json!({}));
+        }
+        let (_admitted, mut lease) = self.usage_client().await?;
+        let result = tokio::time::timeout(self.limits.operation_timeout, async {
+            let tx = begin_usage_analytics(
+                lease.object.as_mut().expect("owned until drop"),
+                user_id,
+                None,
+                self.limits.statement_timeout,
+            )
+            .await?;
+            let rows = tx.query(
+                r#"WITH clock AS (
+                       SELECT transaction_timestamp() AS now_at,
+                              transaction_timestamp() AT TIME ZONE 'Asia/Shanghai' AS local_now
+                   ), bounds AS (
+                       SELECT now_at,
+                              (local_now - interval '30 days') AT TIME ZONE 'Asia/Shanghai' AS first_at,
+                              date_trunc('day',local_now) AT TIME ZONE 'Asia/Shanghai' AS today_at
+                       FROM clock
+                   )
+                   SELECT k.id,
+                          COALESCE(SUM(u.actual_cost) FILTER (WHERE u.created_at >= b.first_at AND u.created_at < b.now_at),0)::float8 AS total,
+                          COALESCE(SUM(u.actual_cost) FILTER (WHERE u.created_at >= b.today_at),0)::float8 AS today
+                   FROM public.api_keys k CROSS JOIN bounds b
+                   LEFT JOIN public.usage_logs u ON u.api_key_id=k.id AND u.user_id=k.user_id
+                        AND u.created_at >= LEAST(b.first_at,b.today_at)
+                   WHERE k.user_id=$1 AND k.deleted_at IS NULL AND k.id > 0 AND k.id=ANY($2)
+                   GROUP BY k.id"#,
+                &[&user_id, &key_ids],
+            ).await.map_err(database_error)?;
+            let mut stats = serde_json::Map::new();
+            for row in rows {
+                let id = row.get::<_, i64>("id");
+                stats.insert(id.to_string(), json!({
+                    "api_key_id": id,
+                    "today_actual_cost": row.get::<_, f64>("today"),
+                    "total_actual_cost": row.get::<_, f64>("total"),
+                }));
+            }
+            tx.commit().await.map_err(database_error)?;
+            Ok(Value::Object(stats))
+        }).await.map_err(|_| UsageListError::Timeout)?;
+        lease.clean = result.is_ok();
         result
     }
 

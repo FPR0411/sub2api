@@ -197,3 +197,7 @@ With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_post
 ## Dashboard snapshot and group totals — P3.6c
 
 With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked usage_dashboard_snapshot_shares -- --ignored --test-threads=1` failed with HTTP 404 and passed after implementation. The test compares the bundled charts with the standalone endpoints and verifies independent section flags, RFC 3339 generation time, historical group names, ungrouped rows, empty arrays, and rejection of a foreign API key in a metadata-only request. The serial panel suite passed **28/28**. The workspace suite, formatting check, strict Clippy and release build also passed.
+
+## Dashboard batch key costs — P3.6d
+
+With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked usage_dashboard_batch_key_costs -- --ignored --test-threads=1` failed with HTTP 404 and passed after implementation. The test verifies Go's today and 30-day cost windows, idle keys, duplicate IDs, deleted and foreign keys, inconsistent historical ownership, empty maps, and the 100-ID input limit. The serial PostgreSQL suite passed **29/29**. The workspace suite, formatting check, strict Clippy and release build also passed.
