@@ -417,14 +417,25 @@ fn project(panel: &Panel, values: &sub2api_store::settings::SettingsValues) -> s
         "channel_monitor_enabled",
         !is_false(values.get("channel_monitor_enabled"))
     );
-    text_field!("channel_monitor_mode");
+    let monitor_mode = if values
+        .get("channel_monitor_mode")
+        .is_some_and(|raw| raw.trim().eq_ignore_ascii_case("v2"))
+    {
+        "v2"
+    } else {
+        "v1"
+    };
+    text_field!("channel_monitor_mode", monitor_mode.into());
+    let interval = integer(values, "channel_monitor_default_interval_seconds", 60);
+    // Original semantics: nonpositive stored values mean not provided.
+    let interval = if interval <= 0 {
+        0
+    } else {
+        interval.clamp(15, 3600)
+    };
     out.insert(
         "channel_monitor_default_interval_seconds".into(),
-        serde_json::Value::from(integer(
-            values,
-            "channel_monitor_default_interval_seconds",
-            60,
-        )),
+        serde_json::Value::from(interval),
     );
     bool_field!(
         "channel_monitor_hide_throughput",

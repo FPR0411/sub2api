@@ -261,3 +261,50 @@ async fn public_registration_email_suffixes_match_go() {
         assert_eq!(suffixes, serde_json::json!(expected), "input: {raw}");
     }
 }
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn public_channel_monitor_settings_match_go() {
+    let cases = [
+        (" V2 ", " +3 ", "v2", 15),
+        ("experimental", "9000", "v1", 3600),
+        ("v1", "-9", "v1", 0),
+        ("v1", "0", "v1", 0),
+        ("", "", "v1", 60),
+        (" V2", "NaN", "v2", 60),
+        ("v2", "9223372036854775808", "v2", 60),
+        ("v2", "35", "v2", 35),
+    ];
+    for (mode, interval, expected_mode, expected_interval) in cases {
+        let mut f = Fixture::new().await;
+        f.set("channel_monitor_default_interval_seconds", interval)
+            .await;
+        // Migration 195 seeds v1. Override only that known disposable row and
+        // restore the value without changing its identity or timestamp.
+        let changed = f.db.execute(
+            "UPDATE public.settings SET value=$1 WHERE key='channel_monitor_mode' AND value='v1'",
+            &[&mode],
+        ).await.unwrap();
+        if changed != 1 {
+            f.cleanup().await;
+            panic!("expected the untouched migration 195 channel monitor default");
+        }
+        let result = tokio::spawn(get_public()).await;
+        let restored = f.db.execute(
+            "UPDATE public.settings SET value='v1' WHERE key='channel_monitor_mode' AND value=$1",
+            &[&mode],
+        ).await;
+        f.cleanup().await;
+        assert_eq!(restored.unwrap(), 1);
+        let (status, body) = result.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["data"]["channel_monitor_mode"], expected_mode,
+            "mode input: {mode:?}"
+        );
+        assert_eq!(
+            body["data"]["channel_monitor_default_interval_seconds"], expected_interval,
+            "interval input: {interval:?}"
+        );
+    }
+}
