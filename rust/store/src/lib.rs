@@ -11,6 +11,7 @@ mod key_group;
 pub mod key_list;
 pub mod key_update;
 pub mod settings;
+pub mod usage_list;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use std::{net::IpAddr, sync::Arc, time::Duration};
 use sub2api_billing::{BillingCommand, BillingError};

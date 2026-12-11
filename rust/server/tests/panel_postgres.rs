@@ -33,6 +33,7 @@ struct Fixture {
     driver: JoinHandle<()>,
     prefix: String,
     users: Vec<i64>,
+    accounts: Vec<i64>,
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -71,6 +72,7 @@ impl Fixture {
                     .as_nanos()
             ),
             users: Vec::new(),
+            accounts: Vec::new(),
         }
     }
     async fn user(&mut self, role: &str) -> (i64, String, i64) {
@@ -104,6 +106,12 @@ impl Fixture {
             let _ = self
                 .db
                 .execute("DELETE FROM public.users WHERE id=$1", &[&id])
+                .await;
+        }
+        for id in self.accounts.drain(..) {
+            let _ = self
+                .db
+                .execute("DELETE FROM public.accounts WHERE id=$1", &[&id])
                 .await;
         }
     }
@@ -1314,4 +1322,110 @@ async fn key_rebinding_enforces_group_permissions_before_mutating() {
     assert_eq!(row.get::<_, String>(1), "Original");
     assert_eq!(audits, 2);
     assert_eq!(events, 2);
+}
+
+async fn usage_dependencies(f: &mut Fixture, user_id: i64, index: usize) -> (i64, i64) {
+    let account = f
+        .db
+        .query_one(
+            "INSERT INTO public.accounts(name,platform,type) VALUES($1,'openai','apikey') RETURNING id",
+            &[&format!("{}-usage-account-{index}", f.prefix)],
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0);
+    f.accounts.push(account);
+    let key =
+        f.db.query_one(
+            "INSERT INTO public.api_keys(user_id,key,name) VALUES($1,$2,$3) RETURNING id",
+            &[
+                &user_id,
+                &format!("sk-usage-{}-{index}", f.prefix),
+                &format!("usage-key-{index}"),
+            ],
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0);
+    (key, account)
+}
+
+async fn insert_usage(
+    f: &Fixture,
+    user_id: i64,
+    api_key_id: i64,
+    account_id: i64,
+    model: &str,
+    age_minutes: f64,
+) {
+    f.db.execute(
+        "INSERT INTO public.usage_logs(user_id,api_key_id,account_id,request_id,model,requested_model,upstream_model,input_tokens,output_tokens,total_cost,actual_cost,stream,created_at,account_rate_multiplier) VALUES($1,$2,$3,$4,$5,$5,'private-upstream-model',11,7,0.25,0.2,true,date_trunc('second',NOW())-($6 * INTERVAL '1 minute')+INTERVAL '123400 microseconds',8.5)",
+        &[&user_id,&api_key_id,&account_id,&format!("request-{model}"),&model,&age_minutes],
+    ).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn usage_list_is_paginated_and_scoped_to_authenticated_user() {
+    let mut f = Fixture::new().await;
+    let (owner, owner_email, owner_version) = f.user("user").await;
+    let (other, _, _) = f.user("user").await;
+    let token = signed_token(owner, &owner_email, "user", owner_version);
+    let (owner_key, owner_account) = usage_dependencies(&mut f, owner, 0).await;
+    let (other_key, other_account) = usage_dependencies(&mut f, other, 1).await;
+    insert_usage(&f, owner, owner_key, owner_account, "owned-old", 2.0).await;
+    insert_usage(&f, owner, owner_key, owner_account, "owned-middle", 1.0).await;
+    insert_usage(&f, owner, owner_key, owner_account, "owned-new", 0.0).await;
+    insert_usage(&f, other, other_key, other_account, "foreign-secret", -1.0).await;
+
+    let (status, defaults) = get("/api/v1/usage", &token).await;
+    assert_eq!(status, StatusCode::OK, "{defaults}");
+    assert_eq!(defaults["data"]["page"], 1);
+    assert_eq!(defaults["data"]["page_size"], 20);
+    assert_eq!(defaults["data"]["items"].as_array().unwrap().len(), 3);
+
+    let (status, body) = get("/api/v1/usage?page=1&page_size=2", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["code"], 0);
+    assert_eq!(body["data"]["total"], 3);
+    assert_eq!(body["data"]["page"], 1);
+    assert_eq!(body["data"]["page_size"], 2);
+    assert_eq!(body["data"]["pages"], 2);
+    let items = body["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["model"], "owned-new");
+    assert_eq!(items[1]["model"], "owned-middle");
+    assert!(
+        items[1]["created_at"].as_str().unwrap().ends_with(".1234Z"),
+        "Go's RFC3339Nano timestamp should trim trailing fractional zeros"
+    );
+    assert!(!body.to_string().contains("foreign-secret"));
+    assert!(items.iter().all(|item| item["user_id"] == owner));
+    assert!(
+        items
+            .iter()
+            .all(|item| item.get("upstream_model").is_none())
+    );
+    assert!(
+        items
+            .iter()
+            .all(|item| item.get("account_rate_multiplier").is_none())
+    );
+
+    let (status, page_two) = get("/api/v1/usage?page=2&page_size=2", &token).await;
+    assert_eq!(status, StatusCode::OK, "{page_two}");
+    assert_eq!(page_two["data"]["items"][0]["model"], "owned-old");
+    assert!(page_two["data"]["items"][1].is_null());
+
+    let (status, limit_alias) = get("/api/v1/usage?limit=2", &token).await;
+    assert_eq!(status, StatusCode::OK, "{limit_alias}");
+    assert_eq!(limit_alias["data"]["page_size"], 2);
+
+    let (status, unsupported) = get("/api/v1/usage?model=owned", &token).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{unsupported}");
+    assert_eq!(
+        unsupported["message"],
+        "Usage query filter is not supported yet"
+    );
+    f.cleanup().await;
 }

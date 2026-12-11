@@ -31,6 +31,31 @@ This branch is a complete-backend rewrite effort, not a claim that a small proxy
 
 Single-process modular Rust service is the default; do not create extra services merely to look modular. Keep the Vue frontend and the existing PostgreSQL schema initially. Decide optional Redis/single-node coordination only after compatibility tests; do not remove a safety boundary to reduce the footprint.
 
+## Master phase plan (source of truth for forward progress)
+
+Work is tracked by **closed deliverables**, not by edits or test-count percentages. A phase closes only when its exit checks pass; later work must not re-open it unless a regression or newly discovered baseline behavior is recorded against that phase. Only the active cursor below is worked on at a time. Detailed route and business acceptance cases remain in `RUST_FEATURE_MATRIX.md`; data-specific contracts/evidence remain in `RUST_DATA_COMPATIBILITY.md`, `RUST_DB_VALIDATION.md`, and `RUST_FOUNDATIONS_VALIDATION.md`.
+
+| Phase | Scope and exit condition | State |
+|---|---|---|
+| P0 — frozen baseline and compatibility ledger | Pin the exact Go/Vue baseline; enumerate endpoint patterns and feature families; record current Rust route coverage, major config families and data/migration risks. | **Closed** — source identity checked against the pinned commit; current route delta and config/data boundaries recorded in `RUST_FEATURE_MATRIX.md`. |
+| P1 — bounded runtime foundation | Safe experimental config, bounded request/response/SSE handling, admission/cancellation and deterministic loopback mock behavior; explicitly keep production relay off. | **Closed for this boundary** — the loopback/mock path is tested. Slow-connection and whole-service hardening are intentionally reserved for P7, not silently treated as done. |
+| P2 — PostgreSQL compatibility substrate | Original migration semantics and reusable bounded DB/repository/transaction primitives verified with disposable PostgreSQL; no production data or rollout claim. | **Closed for this substrate only** — all 306 original SQL migrations and focused store primitives have local test evidence. Application startup migration, remote-DB/TLS policy and existing-data rollout remain P7 gates. |
+| P3 — identity and user self-service APIs | Complete each authenticated user workflow against original ownership, DTO, pagination, errors and persistence contracts; close one endpoint family before advancing. | **In progress** — auth/profile, key and group routes are partial; P3.1 is closed, with P3.2 as the sole active cursor. |
+| P4 — durable usage and billing integration | Join provider usage extraction to idempotent PostgreSQL settlement, usage-log writes, retry/reconciliation and quota/window updates; prove no billable work is silently lost. | Not started end-to-end — tested billing repository primitives are not connected to HTTP requests. |
+| P5 — account scheduling and production provider gateway | Account selection/locks/failover, credentials and OAuth refresh, then protocol/provider adapters behind the P4 billing gate. No real provider calls during tests. | Not started — current gateway is loopback mock only. |
+| P6 — remaining user/admin/business surface | Finish user APIs, admin scopes and workflows, subscriptions, payment, monitoring, audit, backup, MCP/plugin and background-job parity, or document any deliberate unsupported capability. | Not started. |
+| P7 — migration, hardening and release acceptance | Test startup/upgrade/rollback on disposable copies; whole-stack resource and recovery acceptance; unchanged Vue end-to-end; publish only an honestly scoped pre-release. | Not started; no deployment is authorized. |
+
+### Closed cursor — P3.1 user usage-list core
+
+Added authenticated `GET /api/v1/usage` with page/limit pagination, `created_at DESC,id DESC`, owner-scoped count and rows in a read-only Repeatable Read transaction, and a bounded regular-user projection. Unsupported filters return explicit `400`; they are not silently ignored. Evidence: RED/GREEN and exact checks in `RUST_FOUNDATIONS_VALIDATION.md`; current limitations are in `README_RUST.md` and `RUST_FEATURE_MATRIX.md`.
+
+### Active cursor — P3.2 user usage-list filters
+
+**Only this slice:** implement the fixed Go `parseUserUsageFilters`/list contract for model, API key, group, request type/stream, native compaction, billing type/mode, start/end dates with timezone semantics, and Go-compatible `sort_by`/`sort_order`. Keep the authenticated user ID mandatory and intersect every filter with it. Use real-PostgreSQL HTTP tests for valid filters, invalid values, half-open date boundaries and ownership isolation before implementation. Do not extend the user DTO, add `/usage/:id`, errors, aggregates or dashboards in this slice; those remain later P3 work.
+
+Queued after P3.2: P3.3 will complete the regular-user DTO projection (including legacy fields, nullability, response-model exposure policy and related joins); P3.4 will cover usage detail and ownership. Only advance after each slice's contract tests pass.
+
 ## Delivery gates
 
 ### G0 — repository and reproducibility
@@ -38,7 +63,7 @@ Single-process modular Rust service is the default; do not create extra services
 - [x] Official fork, fixed compatibility baseline and isolated development branch.
 - [x] Install local Rust/Git tools without changing global PATH.
 - [x] Record manifests, lockfile, build and unit-test commands in CI (Windows 2025 and Ubuntu 24.04 checks verified in run 48483308857).
-- [ ] Produce route/config/schema compatibility inventory from pinned sources.
+- [x] Produce route/config/schema compatibility inventory from pinned sources; current Rust route delta and known configuration/data gaps are recorded in `RUST_FEATURE_MATRIX.md`, `RUST_DATA_COMPATIBILITY.md`, and `RUST_FOUNDATIONS_VALIDATION.md`.
 
 ### G1 — bounded first request path
 
@@ -93,4 +118,4 @@ The local host is Windows. A portable Rust MSVC toolchain and existing Visual St
 
 ## Current verification
 
-Local Windows checks passed: 67 unit tests, 2 documentation tests, formatting, strict Clippy and release build. Real local upstream tests cover raw JSON/SSE, admission, unknown-length caps, cancellation propagation and polled read deadlines. Full connection/slow-peer protection, usage persistence and production parity are still pending. The focused source-level data contract is in RUST_DATA_COMPATIBILITY.md; its SQL has not been run. See README_RUST.md and subsequent CI runs for outcomes; none are whole-stack resource measurements.
+Latest local Windows checkpoint (P3.1): default workspace tests, all 17 opted-in panel PostgreSQL HTTP tests, formatting, strict Clippy and the server Release build passed. See `RUST_FOUNDATIONS_VALIDATION.md` for the exact commands and boundaries and `RUST_DB_VALIDATION.md` for earlier PostgreSQL migration/settlement evidence. Loopback-only relay, full connection/slow-peer protection, usage-write integration and production parity remain separate gates. None of these tests is a whole-stack resource measurement.

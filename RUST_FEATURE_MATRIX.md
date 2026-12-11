@@ -1,12 +1,12 @@
 # Sub2API Rust feature-parity audit
 
-Root integration update: 2026-12-10. The initial audit below was read-only; later local execution evidence is recorded separately in `RUST_DB_VALIDATION.md`. Route-level status counts are unchanged. Shortened server/handler/service/repository/setup/pkg/domain/config paths refer to `backend/internal/`; `ent/schema/` refers to `backend/ent/schema/`.
+Root integration update: 2026-12-11. The original v0.2.28 endpoint and business inventory remains the target contract. The initial audit's route-status snapshot is superseded by the current integrated delta in section 0.1; detailed endpoint patterns below remain the exhaustive baseline inventory. `RUST_REWRITE.md` is the phase/cursor source of truth. Shortened server/handler/service/repository/setup/pkg/domain/config paths refer to `backend/internal/`; `ent/schema/` refers to `backend/ent/schema/`.
 
 ## Scope, evidence and decision
 
 - Compatibility target: **v0.2.28, `aa5d53fe81509314f371d53e3b3aa6495ac88b00`**, as specified by `AGENTS.md:4`. Preserve the Vue application unchanged; replace **all** backend/core business behavior with Rust. An indefinitely retained Go proxy is not completion.
 - Audit date: 2026-12-10. This is a **read-only source audit**, not a test run, production certification, benchmark, security certification or deployment. Only this document is owned/changed by this audit. No networking, CLI, migrations or application execution was used.
-- The original backend files in this checkout are the inspected compatibility reference. Their identity against the pinned commit was **not independently checked with Git** in this audit; lead must verify that before freezing the contract. Counts describe these inspected sources, not an independently downloaded tag. Other agents can change Rust concurrently, so this is a source snapshot and must be refreshed after integration.
+- The checked-in original Go and Vue sources were independently verified against the pinned baseline during the 2026-12-11 integration update: `git diff --exit-code aa5d53fe81509314f371d53e3b3aa6495ac88b00 -- backend frontend` returned 0 and both source trees have no working-tree changes. Endpoint counts describe the pinned source; current Rust coverage is recorded in section 0.1.
 - Router assembly: `backend/internal/server/router.go:116-136`. All ten production registration sources, setup registration and page registration were read. Handler/service wiring: `backend/internal/handler/wire.go:12-235`, `backend/internal/service/wire.go:21-1106`. Endpoint enumeration below is exhaustive for these registration sources; implementation review is grouped, not a claim to have line-reviewed every Go service/test.
 
 ### Status meanings
@@ -17,50 +17,67 @@ Root integration update: 2026-12-10. The initial audit below was read-only; late
 | **partial** | Some relevant code exists, but essential behavior, integration, persistence, variants or acceptance evidence is missing. A helper, mock relay, DTO, route returning an error or unexecuted test does not establish production parity. |
 | **not implemented** | No corresponding reachable Rust implementation was found in inspected router/modules. Normal framework 404/405 is not feature implementation. |
 
-### Endpoint counts (method + registered path pattern)
+### Baseline endpoint counts (method + registered path pattern)
 
-| Registration source | Normal-mode endpoint patterns | VERIFIED Rust | partial | not implemented |
-|---|---:|---:|---:|---:|
-| `server/routes/common.go` | 3 | 1 | 0 | 2 |
-| `server/routes/auth.go` | 59 | 0 | 0 | 59 |
-| `server/routes/user.go` | 66 | 0 | 0 | 66 |
-| `server/routes/admin.go` | 432 | 0 | 0 | 432 |
-| `server/routes/custom_admin_keys.go` | 6 | 0 | 0 | 6 |
-| `server/routes/mcp.go` | 9 | 0 | 0 | 9 |
-| `server/routes/model_plaza.go` | 1 | 0 | 0 | 1 |
-| `server/routes/gateway.go` | 125 | 0 | 1 | 124 |
-| `server/routes/payment.go` | 36 | 0 | 0 | 36 |
-| `handler/page_handler.go` | 3 | 0 | 0 | 3 |
-| **Normal-mode total** | **740** | **1** | **1** | **738** |
-| Setup-only additional unique patterns | 3 | 0 | 0 | 3 |
-| **Union across normal/setup modes** | **743** | **1** | **1** | **741** |
+The original route ledger contains 743 unique normal/setup endpoint patterns. Current Rust route registration and behavior status are overlaid below; registration is not proof of behavior parity.
 
-Counting rules: one wildcard registration is one pattern, not every concrete ID/action/subpath. Different verbs and aliases count separately. Gateway has 116 explicit registration statements; the three Seedance statements expand over four prefixes, adding nine patterns: **125**. MCP's one `Handle` statement expands to three methods. User MCP's five conditional routes are included in the available-feature contract. The private MCP dispatch router reuses routes and is **not** double-counted. CORS-generated OPTIONS, static frontend paths and internal provider URLs are not in these counts. `GET /setup/status` exists in both modes and is counted once in the union. Rust-only `GET /readyz` is additional, not baseline parity.
+| Registration source | Baseline patterns | Rust registered now | Contract verified | Partial | Not registered |
+|---|---:|---:|---:|---:|---:|
+| `server/routes/common.go` | 3 | 3 | 3 | 0 | 0 |
+| `server/routes/auth.go` | 59 | 6 | 0 | 6 | 53 |
+| `server/routes/user.go` | 66 | 9 | 0 | 9 | 57 |
+| `server/routes/admin.go` | 432 | 0 | 0 | 0 | 432 |
+| `server/routes/custom_admin_keys.go` | 6 | 0 | 0 | 0 | 6 |
+| `server/routes/mcp.go` | 9 | 0 | 0 | 0 | 9 |
+| `server/routes/model_plaza.go` | 1 | 0 | 0 | 0 | 1 |
+| `server/routes/gateway.go` | 125 | 1 | 0 | 1 | 124 |
+| `server/routes/payment.go` | 36 | 0 | 0 | 0 | 36 |
+| `handler/page_handler.go` | 3 | 0 | 0 | 0 | 3 |
+| Setup-only additional unique patterns | 3 | 0 | 0 | 0 | 3 |
+| **Union across normal/setup modes** | **743** | **19** | **3** | **16** | **724** |
 
-**Bottom line:** only the health contract is source-verified end-to-end at route level. The one chat route is an explicitly gated, local-mock transport, **not** a usable production replacement. Authentication, durable accounting and the entire Vue management API remain release blockers.
+
+Counting rules: one wildcard registration is one pattern, not every concrete ID/action/subpath. Different verbs and aliases count separately. Gateway has 116 explicit registration statements; the three Seedance statements expand over four prefixes, adding nine patterns: **125**. MCP's one `Handle` statement expands to three methods. User MCP's five conditional routes are included in the available-feature contract. The private MCP dispatch router reuses routes and is **not** double-counted. CORS-generated OPTIONS, static frontend paths and internal provider URLs are not in these counts. `GET /setup/status` exists in both modes and is counted once in the union. Rust-only `GET /readyz` is an extra route and not baseline coverage.
+
+### 0.1 Current integrated delta
+
+The 19 baseline method/path patterns registered in the current Rust router (`rust/server/src/lib.rs:51-95`) are: `GET /health`, `POST /api/event_logging/batch`, `GET /setup/status`; `POST /v1/chat/completions`; `GET /api/v1/auth/me`, `GET /api/v1/user/profile`; `GET /api/v1/usage`; `GET /api/v1/groups/available`, `GET /api/v1/groups/rates`; `GET,POST /api/v1/keys`; `GET,PUT,DELETE /api/v1/keys/{id}`; `POST /api/v1/auth/{login,refresh,logout,register}`; and `GET /api/v1/settings/public`. The first three common routes have focused tests matching their baseline responses. The other 16 are **partial**, even where narrow real-PostgreSQL tests pass. 724 baseline patterns remain unregistered. Rust-only `GET /readyz` is intentionally `503 not_ready` and is not compatibility coverage.
+
+Configuration inventory: the original Go `Config` has 42 top-level groups/values in `backend/internal/config/config.go:71-115`, covering server/logging/CORS/security, DB/Redis/operations, JWT/TOTP/WebAuthn/OAuth/captcha, pricing/billing/rate limits, gateway/providers, caches/maintenance/concurrency, image storage/plugins and run-mode/timezone. Rust currently accepts only experimental listener/relay/static-key/upstream/resource-limit/panel settings (`rust/server/src/config.rs:6-14,27-38`); it is **not** a compatible replacement config or environment parser. The detailed data/migration scope and known mismatches are recorded in `RUST_DATA_COMPATIBILITY.md`; local execution evidence and the no-rollout limits are in `RUST_DB_VALIDATION.md` and `RUST_FOUNDATIONS_VALIDATION.md`.
+
+
+**Current conclusion:** Rust has 19 of 743 baseline endpoint patterns mounted (3 verified common contracts, 16 partial); route count is not a feature-completion percentage. No production provider relay is enabled. Database-backed authentication/profile, usage-list core and key/group panel slices now exist, but full Vue, advanced usage filters, billing, provider, admin and business parity remain release blockers.
 
 ## 1. What Rust actually exposes
 
-Evidence: `rust/server/src/lib.rs:18-84,96-190`; `rust/server/src/gateway.rs:1-415`; `rust/server/src/config.rs:6-185`.
+Evidence: `rust/server/src/lib.rs:51-95`; `rust/server/src/gateway.rs`; `rust/server/src/panel.rs`; `rust/server/src/config.rs`.
 
 | Endpoint | Status | Concrete evidence / limits |
 |---|---|---|
-| `GET /health` | **VERIFIED Rust** | Returns `200 {"status":"ok"}` matching `common.go:12-14`; assertion `health_has_original_sub2api_contract_without_database_or_credentials` in `lib.rs:96-114`. No DB readiness is implied. |
+| `GET /health` | **VERIFIED Rust** | Returns `200 {"status":"ok"}` matching `common.go:12-14`; assertion `health_and_readiness_keep_their_documented_contracts` in `rust/server/tests/common_routes.rs:45-54`. No DB readiness is implied. |
+| `GET /setup/status` | **VERIFIED Rust** | Returns original completed-install envelope; `setup_status_reports_completed_install_like_the_original` in `rust/server/tests/common_routes.rs:27-36`. It is a fixed response, not an installer/readiness check. |
+| `POST /api/event_logging/batch` | **VERIFIED Rust** | Returns the original empty `200`; `event_logging_batch_is_acknowledged_with_an_empty_200` in `rust/server/tests/common_routes.rs:38-43`. |
 | `POST /v1/chat/completions` | **partial** | Static configured bearer-key hashes, bounded body/admission, JSON-object syntax check, numeric-loopback-only `local_mock` upstream, buffered JSON or raw SSE relay. No database user/key/group/account, scheduler, provider conversion, production settlement, pricing or moderation. With no upstream it returns 503; a configured production relay remains disabled/501. `gateway.rs:188-209`. |
-| `GET /readyz` (Rust addition) | **VERIFIED Rust**, intentionally unready | Always 503 `not_ready`, including when mock transport exists; assertion in `lib.rs:177-190`. Not a claim of readiness and not part of baseline endpoint counts. |
+| `GET /api/v1/auth/me`, `GET /api/v1/user/profile` | **partial** | Real JWT verification and PostgreSQL-backed profile projection, with separate HTTP and real-DB assertions. Full Go token/session, profile and optional-field parity is not closed. `rust/server/src/panel.rs`; `rust/server/tests/panel_postgres.rs`. |
+| `GET /api/v1/usage` | **partial** | Authenticated, owner-scoped core listing with `created_at DESC,id DESC`, page/limit pagination, exact count snapshot and a user-field allowlist has real-PostgreSQL HTTP coverage. Advanced filters, Go's full DTO projection/localization, response-model exposure, `/usage/:id`, error records, stats and dashboards remain outside this first slice; unsupported query keys fail explicitly. |
+| `GET /api/v1/groups/available`, `GET /api/v1/groups/rates` | **partial** | User ownership/eligibility and selected localized fields have real-PostgreSQL HTTP coverage; no complete cache, policy or frontend workflow parity. `rust/server/tests/panel_postgres.rs`. |
+| `/api/v1/keys` and `/api/v1/keys/{id}` | **partial** | Owner-scoped list/create/detail/update/delete, IP/CIDR rules, quota/expiry/rate-window config/reset and audit have focused real-PostgreSQL coverage. Custom keys, subscription-group semantics, shared Redis cache/invalidation, usage settlement and other Go behavior remain missing. See current README and panel/gateway PostgreSQL tests. |
+| `POST /api/v1/auth/{login,refresh,logout,register}` | **partial** | Login uses PostgreSQL identity/password and issues tokens with process-local refresh state; refresh rotation is not durable/distributed, and registration/logout/captcha/MFA and other Go branches remain incomplete or explicitly unsupported. `rust/server/src/auth_http.rs`; focused HTTP tests. |
+| `GET /api/v1/settings/public` | **partial** | Selected public settings/defaults have real-PostgreSQL HTTP tests; this is not full settings/admin/cache parity. `rust/server/tests/public_settings_postgres.rs`. |
+| `GET /readyz` (Rust addition) | **VERIFIED Rust**, intentionally unready | Always 503 `not_ready`, including when mock transport exists; assertion in `rust/server/tests/common_routes.rs:45-54`. Not a claim of readiness and not part of baseline endpoint counts. |
 
 Reusable code is not routed business parity:
 
 - `rust/resource/src/lib.rs:40-140`: atomic shared byte budget + non-cloneable RAII reservation. A protected-capacity accounting primitive, **not measured RSS**, distributed concurrency or total allocator control.
 - `rust/protocol/src/lib.rs:51-168,170-223`: bounded incremental LF/CRLF SSE decoder and narrow chat/Responses usage extraction; `[DONE]`, null/absent usage and malformed counters distinguished. **Not called by the inspected HTTP relay**, not a full protocol bridge, tokenizer or billing extractor for all providers/media.
-- `rust/billing/src/lib.rs:4-146,180-249`: command validation, Go-compatible trimming, fingerprint and 8-decimal quantization helpers with golden assertions. **No route calls, SQL settlement or pricing engine** were present in the inspected snapshot.
+- `rust/billing/src/lib.rs:4-146,180-249`: command validation, Go-compatible fingerprint and eight-decimal quantization helpers. `rust/store/` runs a locally tested transactional settlement boundary, but there is no HTTP/provider usage-to-settlement integration, durable usage-log write/recovery loop or full pricing engine. See `RUST_DB_VALIDATION.md`.
 - `rust/store/`: tested local-only PostgreSQL billing boundary: bounded pool/admission, hot/archive dedup, balance/subscription/key/account effects and transactional scheduler outbox. Still no HTTP settlement or usage-row/recovery integration. See `RUST_DB_VALIDATION.md`.
-- `rust/migrations/` and `rust/auth/`: tested local-only original SQL runner and JWT/bounded-bcrypt primitives; store identity/settings repositories are also tested. These libraries add no business HTTP route yet. Integrated evidence: `RUST_FOUNDATIONS_VALIDATION.md` (103 ordinary +2 doc +50 explicit DB assertions).
+- `rust/migrations/` and `rust/auth/`: tested local-only original SQL runner and JWT/bounded-bcrypt primitives. Store identity/settings repositories and selected database-backed login/profile/panel routes now exist; these are narrow slices, not complete auth/session or route parity. See `RUST_FOUNDATIONS_VALIDATION.md` and the current route delta above.
 - `rust/server/src/cli.rs:11-34`, `config.rs:75-185`: strict JSON config/CLI parsing with redacted errors and mock safety gates; **not** original config/setup/settings compatibility.
 
 ## 2. Exhaustive grouped endpoint ledger
 
-Unless individually marked otherwise, **every endpoint in sections 2A-2J is `not implemented` in Rust**. Each heading gives the source lines that establish verbs, paths and final handler binding. The original route names in those lines resolve through `handler/wire.go` to the corresponding handler/service. Existing Go tests describe intended behaviors but do not prove Rust implements them.
+Sections 2A-2J enumerate the fixed Go baseline, not current Rust completion. Their old status annotations are superseded by section 0.1 and the current behavior notes in section 1. Every baseline pattern not explicitly registered in section 0.1 remains unimplemented in Rust. Each heading below gives source lines that establish verbs, paths and final handler binding; Go tests and source are the behavior oracle, not evidence that Rust matches them.
 
 Notation: paths in a block are suffixes appended to that block's stated prefix; `""` means exactly the prefix, without adding a trailing slash. `GET,POST /x` means two endpoints. Braces enumerate **all** alternatives and expand one-for-one; they are not literal URL syntax. No unspecified `etc.` routes are implied.
 
@@ -730,13 +747,13 @@ These are **feature families**, intentionally not added to endpoint counts. Sour
 
 | ID | Required behavior and reference | Rust status / missing evidence |
 |---|---|---|
-| F01 | Unchanged Vue contracts: response envelope, DTO field names/nullability, pagination/filter/sort/date formats, errors, cookies, security headers, static SPA/deep links, public settings injection/cache invalidation. `server/router.go:40-90`; `pkg/response/`; `web/`; `handler/page_handler.go`. | **not implemented** beyond health/OpenAI error helper. No Vue panel API or frontend delivery integration. |
-| F02 | Setup/config: install lock/guard, DB/Redis connectivity, migrations/initial admin, install completion/restart, original env/config defaults and operating modes. `setup/handler.go:19-63`; `config/`; `service/setting_service.go`. | **partial** only Rust-local JSON/CLI parsing. No original settings, persistence or wizard. |
-| F03 | Browser authentication: bcrypt compatibility; JWT issuer/claims/expiry/version; refresh rotation/reuse family revocation, logout/revoke all, binding and trusted proxy semantics; password reset/verification; safe audit. `service/auth_service.go:26-113`; `server/middleware/{jwt_auth,session_binding}.go`. | **not implemented**. Configured gateway bearer keys are not browser auth. |
+| F01 | Unchanged Vue contracts: response envelope, DTO field names/nullability, pagination/filter/sort/date formats, errors, cookies, security headers, static SPA/deep links, public settings injection/cache invalidation. `server/router.go:40-90`; `pkg/response/`; `web/`; `handler/page_handler.go`. | **partial**: selected auth/profile, public settings, group and API-key routes have focused tests; no full Vue workflow, route coverage, SPA serving or end-to-end frontend acceptance. |
+| F02 | Setup/config: install lock/guard, DB/Redis connectivity, migrations/initial admin, install completion/restart, original env/config defaults and operating modes. `setup/handler.go:19-63`; `config/`; `service/setting_service.go`. | **partial**: safe Rust-only JSON/CLI config, selected PostgreSQL panel settings, selected public-settings reads and fixed completed setup status exist; original config/env compatibility, installer, first-admin creation, Redis startup and full migration startup do not. |
+| F03 | Browser authentication: bcrypt compatibility; JWT issuer/claims/expiry/version; refresh rotation/reuse family revocation, logout/revoke all, binding and trusted proxy semantics; password reset/verification; safe audit. `service/auth_service.go:26-113`; `server/middleware/{jwt_auth,session_binding}.go`. | **partial**: Go-compatible bcrypt/JWT primitives and database-backed login/profile plus process-local refresh sessions exist; durable rotation/reuse revocation, full logout/revoke-all, reset/verification, captcha/MFA and complete audit/session-binding parity are missing. |
 | F04 | Registration defaults, invite/promo/affiliate transactions, email domain/blacklist constraints, CAPTCHA providers and fail-closed feature settings. `service/auth_service.go:167-1983`; `service/wire.go:56-96,942-947`. | **not implemented**. |
 | F05 | LinuxDo/GitHub/Google/WeChat/OIDC/DingTalk login and identity-binding/pending flows; state/nonce/PKCE as applicable, redirect security, verified email/link collision, one-time completion, payment OAuth. Auth handlers listed in 2B; `ent/schema/{auth_identity,auth_identity_channel,pending_auth_session,identity_adoption_decision}.go`. | **not implemented**. |
 | F06 | TOTP enrollment/enable/disable, verification-method/email challenge, step-up session grants and fresh-TOTP clear audit, passkeys/WebAuthn challenge/sign counter/origin/RP ID/ownership. User routes + corresponding services/handlers. | **not implemented**. |
-| F07 | User/key CRUD and ownership; custom key syntax/non-oracle rejection; tombstone deletion; IP/CIDR rules, expiry/status, lifetime quota and 5h/1d/7d windows; atomic limited field updates; L1/L2/negative caches, invalidation pub/sub and health/failover. `service/api_key_service.go:29-202`; `server/middleware/api_key_auth*.go`. | **partial** only constant-time configured bearer-hash comparison. No persisted entities or original admission semantics. |
+| F07 | User/key CRUD and ownership; custom key syntax/non-oracle rejection; tombstone deletion; IP/CIDR rules, expiry/status, lifetime quota and 5h/1d/7d windows; atomic limited field updates; L1/L2/negative caches, invalidation pub/sub and health/failover. `service/api_key_service.go:29-202`; `server/middleware/api_key_auth*.go`. | **partial**: owner-scoped PostgreSQL key CRUD, IP/CIDR ACLs, expiry/quota/rate-limit configuration and current-window gate exist with focused HTTP/DB tests. Missing custom-key semantics, subscription-group parity, pending-cost checks/usage updates, Redis cache/invalidation and full original API-key admission behavior. |
 | F08 | Admin scopes/capability keys, rotation/revoke/deleted-record state, scoped account/group-model/statistics behavior, fail-closed default deny, deployment compliance + audit + step-up. `server/routes/custom_admin_keys.go`; `server/middleware/{admin_auth,admin_compliance,step_up}.go`; `handler/admin/custom_admin_key*`. | **not implemented**. |
 | F09 | Full platform registry: Anthropic, OpenAI, Gemini, Antigravity, Grok, Kimi, Zhipu, DeepSeek, MiniMax, OpenCode, TypeSafe/Jev, Command Code, Cline, Ollama Cloud, plus Composite grouping. `domain/platforms.go:37-53,106-132`. | **not implemented**. Generic loopback JSON relay is not proof of any production provider. |
 | F10 | Protocols: Messages, Chat, Responses, native Gemini, SystemOne; streaming/nonstream/tool calls/multimodal/reasoning/cached usage, count_tokens/input_tokens, compatible transforms, client-specific Codex/Claude policies, responses path safety. `handler/gateway_handler*.go`; `service/{gateway_service,openai_gateway_service,gemini_messages_compat_service,antigravity_gateway_service}.go`. | **partial** raw chat local mock and standalone SSE/usage helpers only; no reachable cross-protocol conversion/accounting. |
@@ -749,7 +766,7 @@ These are **feature families**, intentionally not added to endpoint counts. Sour
 | F17 | Durable settlement: reported usage extraction; one atomic/idempotent billing command effects on user balance/subscription/key lifetime/key windows/account quota, usage log + fingerprint conflicts/replay protection, inflight hold release, worker backpressure/retry/recovery and no silent lost billing, platform quota cache/flusher. `service/gateway_usage_billing.go:39-200`; `usage_billing.go`, `usage_billing_lane.go`, `usage_record_worker_pool.go`, repository settlement code. | **partial** tested local-only transaction effects now cover balance/subscription/key/account quotas and scheduler outbox. No HTTP-to-SQL settlement, usage-row insertion or crash-recoverable billing journal yet. **Blocks all production relay.** |
 | F18 | Subscription/redeem/promo: assign/extend/revoke/restore/bulk, quota windows/progress/expiry, default signup grants, plan purchases and concurrent one-use redemption with transactionality. Routes 2B-2E; relevant services; `service/wire.go:447-455`. | **not implemented**. |
 | F19 | User/platform quotas and modes: daily/weekly/monthly windows, per-group user RPM, group rates, public/exclusive visibility; simple-mode key-window-only accounting vs standard/subscription behavior; forced/composite platform billing. `service/billing_cache_service.go`; `gateway_usage_billing.go:87-135`; `user_platform_quota_flusher.go`; backend-mode middleware. | **not implemented**. |
-| F20 | Usage/history/dashboard: ownership, tokens/cost breakdown, error drilldown, filters/date/timezone/pagination, batch lookups/rankings, aggregate backfill and safe cleanup cancellation. Usage/dashboard handlers; `service/wire.go:393-407`. | **not implemented**. |
+| F20 | Usage/history/dashboard: ownership, tokens/cost breakdown, error drilldown, filters/date/timezone/pagination, batch lookups/rankings, aggregate backfill and safe cleanup cancellation. Usage/dashboard handlers; `service/wire.go:393-407`. | **partial**: authenticated owner-scoped usage-list core now has real-PostgreSQL pagination/order/DTO privacy coverage. Advanced filters, full DTO/localization, detail/errors/stats/dashboard/cleanup remain unimplemented. |
 | F21 | Async/batch image and generated media lifecycle: durable holds/jobs/items/events/output store, restart recovery, cancellation/delete distinctions, ownership, binary/download streaming, TTL cleanup and all media pricing. Section 2I; batch/image/video services. | **not implemented**. |
 | F22 | Grok voice/realtime/search/Live/Responses WebSockets; bidirectional flow control, session affinity, auth, cancellation, usage and platform capability gates. Section 2H/2I; relevant openai/grok handlers/services. | **not implemented**. |
 | F23 | Gemini explicit caches: gateway ID/account binding/TTL, CRUD ownership and replay/retry/billing behavior, native action errors, Antigravity forced routes. Section 2J; cached-content/native handlers/services. | **not implemented**. |

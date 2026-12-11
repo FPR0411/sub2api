@@ -72,15 +72,7 @@ pid locks were manually deleted. This incidental PostgreSQL WAL recovery is
 
 ## Explicit remaining gates
 
-No real browser login/refresh/logout/profile integration, Redis rate limiting or
-atomic refresh rotation, captcha, MFA/passkeys/OAuth, install/startup migration
-wiring, remote DB TLS policy, avatar/identity-summary service, admin/user APIs,
-provider scheduling/conversion, media/payment/MCP/plugin/background-job parity,
-usage-log durability/settlement recovery or unchanged-Vue end-to-end acceptance
-is claimed here. Large-field, group-cardinality, bcrypt-cost and legacy
-noncanonical parser refusals are documented resource policies, not proof of
-accepting every existing database. No whole-stack CPU/RSS/latency gain has been
-measured.
+No durable refresh rotation/reuse revocation, Redis rate limiting, captcha, MFA/passkeys/OAuth, install/startup migration wiring, remote DB TLS policy, admin API, provider scheduling/conversion, media/payment/MCP/plugin/background-job parity, usage-log settlement recovery or unchanged-Vue end-to-end acceptance is claimed here. Database-backed login and selected authenticated profile/panel endpoints were added later; see the current delta in `RUST_FEATURE_MATRIX.md`. They do not close the full authentication/session gate. Large-field, group-cardinality, bcrypt-cost and legacy noncanonical parser refusals are documented resource policies, not proof of accepting every existing database. No whole-stack CPU/RSS/latency gain has been measured.
 
 A separate PostgreSQL CI workflow was authored to run these ignored suites on a
 fresh reference schema. Its existence alone is not a successful CI result; cite
@@ -114,9 +106,26 @@ Actual executed evidence:
 - Full default workspace, strict Clippy `-D warnings`, formatting, doctests and
   release build all passed on the integrated tree.
 
-Known unsupported: refresh/login/logout/registration/captcha/MFA/OAuth,
-Redis-backed panel rate limiting (an enabled limiter causes an explicit 503,
-never silent allowance), last-active touch writes, and admin endpoints. No
-production database or deployment is claimed; the database URL is limited to a
-numeric loopback host by the tested store policy. The Vue project itself was
-not edited.
+At this profile milestone, login/refresh/logout/registration were not yet wired. The current authentication delta is tracked in `RUST_FEATURE_MATRIX.md`: database-backed login and process-local token handling now exist, but durable sessions, captcha, MFA and OAuth are not complete. Redis-backed panel rate limiting (an enabled limiter returns 503), last-active touch writes and admin endpoints were outside this milestone. No production database or deployment is claimed. The store is limited to numeric loopback and the Vue project was not edited.
+
+## Authenticated usage-list core — 2026-12-11
+
+Added `GET /api/v1/usage` as one bounded P3.1 slice: a real JWT is required, SQL count and page are bound to the authenticated `user_id`, and both reads share one read-only Repeatable Read snapshot. Pagination matches the Go defaults (page 1, size 20; `page_size`/`limit` up to 1000) and orders by `created_at DESC, id DESC`. The explicit response projection contains core user billing/token fields but omits upstream model and account-rate internals; it is not the complete Go DTO.
+
+Test-first evidence: `usage_list_is_paginated_and_scoped_to_authenticated_user` was run against the local disposable PostgreSQL before routing existed and failed at the observable assertion (`404`, expected `200`). After the route and store implementation, it passed with owner-vs-other-user rows, default page size and `limit` alias, total/page/page-count, descending order across two pages, RFC3339Nano-compatible fractional timestamp trimming, omitted internal fields, and explicit `400` for an unsupported `model` filter. The test first caught the timestamp mismatch (`.123400Z` rather than Go-compatible `.1234Z`); SQL now trims trailing fractional zeroes. `panel_auth_headers_have_original_string_error_envelopes_before_database_use` also covers the unauthenticated route and the filter/auth precedence: its pre-fix result was `400` rather than the expected `401`, now corrected to authenticate before parsing filters. The full opted-in panel PostgreSQL suite then passed **17/17**:
+
+```powershell
+$env:SUB2API_LOCAL_DB_TESTS='1'
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1
+```
+
+After the final read-only transaction and auth-order changes, the opt-in PostgreSQL panel suite passed 17/17 again, and all of the following passed:
+
+```powershell
+cargo test --workspace --offline --locked
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings
+cargo fmt --all --check
+cargo build --release --offline --locked -p sub2api-server
+```
+
+The auth-order regression initially returned `400` for an unauthenticated request with a filter; it now returns `401` before filter parsing. Advanced filter/date/timezone validation and sorting are P3.2; full DTO/localization, detail, errors, stats and dashboards are later P3 work. This route does **not** wire relay to usage recording or settlement. All test fixtures are synthetic; the rows left by the deliberate RED run were removed from the disposable local database.

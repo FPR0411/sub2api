@@ -1,0 +1,144 @@
+//! Owner-scoped, bounded usage-log pagination.
+use crate::{LocalStore, QuarantinedClient, StoreError, database_error};
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio_postgres::IsolationLevel;
+
+pub const MAX_PAGE_SIZE: i64 = 1000;
+const MAX_PAGE_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug)]
+pub struct UsagePageQuery {
+    pub limit: i64,
+    pub offset: i64,
+}
+
+#[derive(Debug)]
+pub struct UsagePage {
+    pub items: Vec<Value>,
+    pub total: i64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum UsageListError {
+    #[error("usage page exceeds resource limit")]
+    DataLimit,
+    #[error("usage read timed out")]
+    Timeout,
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+impl LocalStore {
+    pub async fn user_usage_page(
+        &self,
+        user_id: i64,
+        query: UsagePageQuery,
+    ) -> Result<UsagePage, UsageListError> {
+        if user_id <= 0 || !(1..=MAX_PAGE_SIZE).contains(&query.limit) || query.offset < 0 {
+            return Err(UsageListError::DataLimit);
+        }
+        let _admitted = self
+            .admission
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StoreError::Busy)?;
+        let object = tokio::time::timeout(self.limits.acquire_timeout, self.pool.get())
+            .await
+            .map_err(|_| StoreError::AcquireTimeout)?
+            .map_err(|_| StoreError::Unavailable)?;
+        let mut lease = QuarantinedClient {
+            object: Some(object),
+            clean: false,
+        };
+        let result = tokio::time::timeout(
+            self.limits.operation_timeout,
+            list(
+                lease.object.as_mut().expect("owned until drop"),
+                user_id,
+                query,
+                self.limits.statement_timeout,
+            ),
+        )
+        .await
+        .map_err(|_| UsageListError::Timeout)??;
+        lease.clean = true;
+        Ok(result)
+    }
+}
+
+async fn list(
+    client: &mut deadpool_postgres::Object,
+    user_id: i64,
+    query: UsagePageQuery,
+    statement_timeout: Duration,
+) -> Result<UsagePage, UsageListError> {
+    let tx = client
+        .build_transaction()
+        .isolation_level(IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
+        .await
+        .map_err(database_error)?;
+    tx.query_one(
+        "SELECT set_config('statement_timeout',$1,true)",
+        &[&format!("{}ms", statement_timeout.as_millis())],
+    )
+    .await
+    .map_err(database_error)?;
+    let total: i64 = tx
+        .query_one(
+            "SELECT COUNT(*) FROM public.usage_logs WHERE user_id=$1",
+            &[&user_id],
+        )
+        .await
+        .map_err(database_error)?
+        .get(0);
+    let rows = tx
+        .query(
+            "SELECT id,user_id,api_key_id,account_id,request_id,COALESCE(NULLIF(BTRIM(requested_model),''),model) AS model,group_id,subscription_id,input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens,input_cost::float8,output_cost::float8,cache_creation_cost::float8,cache_read_cost::float8,total_cost::float8,actual_cost::float8,rate_multiplier::float8,billing_type,stream,duration_ms,RTRIM(RTRIM(to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US'),'0'),'.') || 'Z' AS created_at FROM public.usage_logs WHERE user_id=$1 ORDER BY public.usage_logs.created_at DESC,public.usage_logs.id DESC LIMIT $2 OFFSET $3",
+            &[&user_id, &query.limit, &query.offset],
+        )
+        .await
+        .map_err(database_error)?;
+    let mut items = Vec::with_capacity(rows.len());
+    let mut bytes = 0usize;
+    for row in rows {
+        let item = json!({
+            "id": row.get::<_, i64>(0),
+            "user_id": row.get::<_, i64>(1),
+            "api_key_id": row.get::<_, i64>(2),
+            "account_id": row.get::<_, i64>(3),
+            "request_id": row.get::<_, Option<String>>(4),
+            "model": row.get::<_, String>(5),
+            "group_id": row.get::<_, Option<i64>>(6),
+            "subscription_id": row.get::<_, Option<i64>>(7),
+            "input_tokens": row.get::<_, i32>(8),
+            "output_tokens": row.get::<_, i32>(9),
+            "cache_creation_tokens": row.get::<_, i32>(10),
+            "cache_read_tokens": row.get::<_, i32>(11),
+            "input_cost": row.get::<_, f64>(12),
+            "output_cost": row.get::<_, f64>(13),
+            "cache_creation_cost": row.get::<_, f64>(14),
+            "cache_read_cost": row.get::<_, f64>(15),
+            "total_cost": row.get::<_, f64>(16),
+            "actual_cost": row.get::<_, f64>(17),
+            "rate_multiplier": row.get::<_, f64>(18),
+            "billing_type": row.get::<_, i16>(19),
+            "stream": row.get::<_, bool>(20),
+            "duration_ms": row.get::<_, Option<i32>>(21),
+            "created_at": row.get::<_, String>(22),
+        });
+        bytes = bytes.saturating_add(
+            serde_json::to_vec(&item)
+                .map_err(|_| UsageListError::DataLimit)?
+                .len(),
+        );
+        if bytes > MAX_PAGE_BYTES {
+            return Err(UsageListError::DataLimit);
+        }
+        items.push(item);
+    }
+    tx.commit().await.map_err(database_error)?;
+    Ok(UsagePage { items, total })
+}

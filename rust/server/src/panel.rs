@@ -325,6 +325,94 @@ pub(super) async fn read_profile(State(state): State<Arc<AppState>>, request: Re
         .into_response()
 }
 
+/// List a page of the authenticated user's usage rows. Filters outside this
+/// first compatibility slice are rejected, not silently ignored.
+pub(super) async fn read_usage_list(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    use sub2api_store::usage_list::{MAX_PAGE_SIZE, UsagePageQuery};
+
+    let headers = request.headers().clone();
+    let peer = peer_ip(&request);
+    let agent = user_agent(&headers);
+    let auth = match authenticate(&state, &headers, &peer, &agent).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let raw = request.uri().query().unwrap_or_default();
+    if raw.len() > 8192 {
+        return handler_error(StatusCode::BAD_REQUEST, 400, "Query is too long");
+    }
+    let mut args = BTreeMap::new();
+    for (key, value) in form_urlencoded::parse(raw.as_bytes()) {
+        args.entry(key.into_owned())
+            .or_insert_with(|| value.into_owned());
+    }
+    if args
+        .keys()
+        .any(|key| !matches!(key.as_str(), "page" | "page_size" | "limit"))
+    {
+        return handler_error(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Usage query filter is not supported yet",
+        );
+    }
+    let Some(panel) = state.panel.as_ref() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "Panel backend is not configured",
+        );
+    };
+    let arg = |key: &str| args.get(key).map_or("", String::as_str);
+    let positive = |raw: &str| {
+        if raw.bytes().all(|b| b.is_ascii_digit()) {
+            raw.parse::<i64>().ok().filter(|n| *n > 0)
+        } else {
+            None
+        }
+    };
+    let raw_size = match arg("page_size") {
+        "" => arg("limit"),
+        value => value,
+    };
+    let size = positive(raw_size)
+        .filter(|n| *n <= MAX_PAGE_SIZE)
+        .unwrap_or(20);
+    let page = positive(arg("page")).unwrap_or(1).min(i64::MAX / size);
+    let query = UsagePageQuery {
+        limit: size,
+        offset: (page - 1) * size,
+    };
+    match panel.store.user_usage_page(auth.user.id, query).await {
+        Ok(page_data) => {
+            let pages = ((page_data.total as f64 / size as f64).ceil() as i64).max(1);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "code": 0,
+                    "message": "success",
+                    "data": {
+                        "items": page_data.items,
+                        "total": page_data.total,
+                        "page": page,
+                        "page_size": size,
+                        "pages": pages
+                    }
+                })),
+            )
+                .into_response()
+        }
+        Err(_) => handler_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            500,
+            "Failed to list usage records",
+        ),
+    }
+}
+
 /// Read only the authenticated user's rate overrides; query parameters cannot
 /// choose a user, and RPM overrides are not rate data.
 pub(super) async fn read_group_rates(
