@@ -159,6 +159,16 @@ async fn panel_request_with_config(
     token: &str,
     language: &str,
 ) -> (StatusCode, serde_json::Value) {
+    panel_router_request(application(config).unwrap(), method, path, token, language).await
+}
+
+async fn panel_router_request(
+    router: axum::Router,
+    method: axum::http::Method,
+    path: &str,
+    token: &str,
+    language: &str,
+) -> (StatusCode, serde_json::Value) {
     let mut request = Request::builder()
         .method(method)
         .uri(path)
@@ -169,7 +179,7 @@ async fn panel_request_with_config(
     request
         .extensions_mut()
         .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
-    let response = application(config).unwrap().oneshot(request).await.unwrap();
+    let response = router.oneshot(request).await.unwrap();
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let body = if bytes.is_empty() {
@@ -292,7 +302,7 @@ async fn backend_mode_and_session_binding_use_stored_settings() {
     assert_eq!(body["code"], "SESSION_BINDING_MISMATCH");
     set(&f, "session_binding_enabled", "false").await;
 
-    // An enabled rate limiter cannot be honestly served without shared counters.
+    // A positive configured budget admits the first authenticated request.
     set(
         &f,
         "panel_rate_limit_settings",
@@ -300,8 +310,7 @@ async fn backend_mode_and_session_binding_use_stored_settings() {
     )
     .await;
     let (status, body) = get("/api/v1/auth/me", &token).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body["code"], "SERVICE_UNAVAILABLE");
+    assert_eq!(status, StatusCode::OK, "{body}");
     set(&f, "panel_rate_limit_settings", r#"{"enabled":false}"#).await;
     let (status, _) = get("/api/v1/auth/me", &token).await;
     assert_eq!(status, StatusCode::OK);
@@ -316,6 +325,85 @@ async fn backend_mode_and_session_binding_use_stored_settings() {
                 .await;
     }
     f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn panel_rate_limits_stack_by_user_across_usage_routes() {
+    let mut f = Fixture::new().await;
+    let (one, email, version) = f.user("user").await;
+    let user = signed_token(one, &email, "user", version);
+    let (two, email, version) = f.user("user").await;
+    let other = signed_token(two, &email, "user", version);
+    let (admin, email, version) = f.user("admin").await;
+    let admin = signed_token(admin, &email, "admin", version);
+    let key = "panel_rate_limit_settings";
+    let before: Option<(String, SystemTime)> =
+        f.db.query_opt(
+            "SELECT value,updated_at FROM public.settings WHERE key=$1",
+            &[&key],
+        )
+        .await
+        .unwrap()
+        .map(|row| (row.get(0), row.get(1)));
+    f.db.execute(
+        "INSERT INTO public.settings(key,value,updated_at) VALUES($1,$2,NOW()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=EXCLUDED.updated_at",
+        &[&key, &r#"{"enabled":true,"user_rpm":3,"heavy_rpm":1,"exempt_admin":true}"#],
+    ).await.unwrap();
+    let router = application(panel_config()).unwrap();
+    let get = |path, token| {
+        panel_router_request(router.clone(), axum::http::Method::GET, path, token, "")
+    };
+    let profile = "/api/v1/auth/me";
+    let heavy = "/api/v1/usage/dashboard/stats";
+    let another_heavy = "/api/v1/usage/stats?start_date=invalid";
+    let failed_auth = get(heavy, "bad-token").await;
+    let first = get(heavy, &user).await;
+    let blocked_heavy = get(another_heavy, &user).await;
+    let light = get(profile, &user).await;
+    let blocked_global = get(profile, &user).await;
+    let isolated = get(heavy, &other).await;
+    let admin_first = get(heavy, &admin).await;
+    let admin_second = get(heavy, &admin).await;
+    let retry = router
+        .oneshot(
+            Request::builder()
+                .uri(heavy)
+                .header("authorization", format!("Bearer {user}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    if let Some((value, updated)) = before {
+        f.db.execute(
+            "UPDATE public.settings SET value=$2,updated_at=$3 WHERE key=$1",
+            &[&key, &value, &updated],
+        )
+        .await
+        .unwrap();
+    } else {
+        f.db.execute("DELETE FROM public.settings WHERE key=$1", &[&key])
+            .await
+            .unwrap();
+    }
+    f.cleanup().await;
+    assert_eq!(failed_auth.0, StatusCode::UNAUTHORIZED);
+    for allowed in [first, light, isolated, admin_first, admin_second] {
+        assert_eq!(allowed.0, StatusCode::OK, "{}", allowed.1);
+    }
+    let expected = (
+        StatusCode::TOO_MANY_REQUESTS,
+        serde_json::json!({"code":"RATE_LIMITED",
+        "message":"Too many requests, please slow down and try again later"}),
+    );
+    assert_eq!(blocked_heavy, expected);
+    assert_eq!(blocked_global, expected);
+    assert!(retry.is_some_and(|seconds| (1..=60).contains(&seconds)));
 }
 
 #[tokio::test]

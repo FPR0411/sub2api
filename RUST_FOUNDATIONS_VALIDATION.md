@@ -221,3 +221,7 @@ With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_post
 ## Configurable server timezone — P3.9
 
 With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked configured_timezone_drives -- --ignored --test-threads=1` first failed because runtime configuration rejected `timezone`. After implementation the fixture verified a configured `Pacific/Honolulu` fallback for an invalid request timezone, UTC date bounds with local hourly buckets, and the `-10:00` public UTC offset. The serial panel suite passed **34/34**, and the real-PostgreSQL public-settings suite passed **4/4**.
+
+## Authenticated panel rate limits — P3.10
+
+With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked panel_rate_limits_stack -- --ignored --test-threads=1` failed with HTTP 503 before implementation and passed with process-local counters. The test uses one shared router across requests and verifies authentication, a separate budget per user, the heavy budget shared across routes, the global charge on heavy rejection, the configured admin exemption and the `Retry-After` range. The serial panel suite passed **35/35**.

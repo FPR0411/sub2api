@@ -2,7 +2,11 @@
 //! Authorization failures use the original middleware's string envelopes, while
 //! handler successes/errors use the original numeric envelopes. A missing or
 //! unsupported dependency is always an explicit failure, never a synthetic user.
-use crate::{AppState, config::PanelConfig};
+use crate::{
+    AppState,
+    config::PanelConfig,
+    panel_rate_limit::{PanelRateLimiter, Scope},
+};
 use axum::{
     Json,
     extract::{ConnectInfo, Path, Request, State},
@@ -31,6 +35,7 @@ pub(super) struct Panel {
     pub(super) run_mode: String,
     pub(super) passwords: sub2api_auth::password::PasswordWorker,
     pub(super) auth_state: crate::refresh::AuthState,
+    rate_limiter: PanelRateLimiter,
 }
 
 impl Panel {
@@ -48,6 +53,7 @@ impl Panel {
             passwords: sub2api_auth::password::PasswordWorker::new(Default::default())
                 .expect("default password limits are valid"),
             auth_state: crate::refresh::AuthState::default(),
+            rate_limiter: PanelRateLimiter::default(),
         })
     }
 }
@@ -132,6 +138,7 @@ async fn authenticate(
     headers: &HeaderMap,
     peer: &str,
     user_agent: &str,
+    rate_scope: Scope,
 ) -> Result<Authenticated, Response> {
     let token = bearer(headers)?;
     let Some(panel) = state.panel.as_ref() else {
@@ -227,23 +234,6 @@ async fn authenticate(
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
     if settings
-        .get("panel_rate_limit_settings")
-        .is_some_and(|raw| {
-            serde_json::from_str::<serde_json::Value>(raw)
-                .ok()
-                .and_then(|v| v.get("enabled").and_then(serde_json::Value::as_bool))
-                .unwrap_or(false)
-        })
-    {
-        // Enforcing this needs shared counters (Redis) that this milestone does
-        // not have; silently ignoring an enabled limiter would be unsafe.
-        return Err(error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "SERVICE_UNAVAILABLE",
-            "Panel rate limiting is not available in this build",
-        ));
-    }
-    if settings
         .get("backend_mode_enabled")
         .is_some_and(|raw| raw == "true")
         && user.role != "admin"
@@ -267,6 +257,26 @@ async fn authenticate(
             ));
         }
     }
+    if let Err(remaining) = panel.rate_limiter.check(
+        user.id,
+        user.role == "admin",
+        rate_scope,
+        settings
+            .get("panel_rate_limit_settings")
+            .map(String::as_str),
+    ) {
+        let seconds = (remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0)).max(1);
+        let mut response = error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            "Too many requests, please slow down and try again later",
+        );
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from(seconds),
+        );
+        return Err(response);
+    }
     Ok(Authenticated { user, settings })
 }
 
@@ -280,11 +290,11 @@ pub(super) async fn read_profile(State(state): State<Arc<AppState>>, request: Re
     let peer = peer_ip(&request);
     let agent = user_agent(&headers);
     let is_me = request.uri().path().ends_with("/auth/me");
-    let Authenticated { user, settings } = match authenticate(&state, &headers, &peer, &agent).await
-    {
-        Ok(auth) => auth,
-        Err(response) => return response,
-    };
+    let Authenticated { user, settings } =
+        match authenticate(&state, &headers, &peer, &agent, Scope::Global).await {
+            Ok(auth) => auth,
+            Err(response) => return response,
+        };
     let Some(panel) = state.panel.as_ref() else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -483,7 +493,7 @@ pub(super) async fn read_usage_list(
     let headers = request.headers().clone();
     let peer = peer_ip(&request);
     let agent = user_agent(&headers);
-    let auth = match authenticate(&state, &headers, &peer, &agent).await {
+    let auth = match authenticate(&state, &headers, &peer, &agent, Scope::Heavy).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -622,7 +632,15 @@ pub(super) async fn read_daily_key_usage(
     };
 
     let headers = request.headers();
-    let auth = match authenticate(&state, headers, &peer_ip(&request), &user_agent(headers)).await {
+    let auth = match authenticate(
+        &state,
+        headers,
+        &peer_ip(&request),
+        &user_agent(headers),
+        Scope::Heavy,
+    )
+    .await
+    {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -736,7 +754,15 @@ async fn read_usage_analytics(
     use sub2api_store::usage_list::UsageAnalytics;
 
     let headers = request.headers();
-    let auth = match authenticate(state, headers, &peer_ip(&request), &user_agent(headers)).await {
+    let auth = match authenticate(
+        state,
+        headers,
+        &peer_ip(&request),
+        &user_agent(headers),
+        Scope::Heavy,
+    )
+    .await
+    {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -827,7 +853,15 @@ pub(super) async fn read_usage_overview(
     request: Request,
 ) -> Response {
     let headers = request.headers();
-    let auth = match authenticate(&state, headers, &peer_ip(&request), &user_agent(headers)).await {
+    let auth = match authenticate(
+        &state,
+        headers,
+        &peer_ip(&request),
+        &user_agent(headers),
+        Scope::Heavy,
+    )
+    .await
+    {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -858,7 +892,15 @@ pub(super) async fn read_batch_key_costs(
     }
 
     let headers = request.headers();
-    let auth = match authenticate(&state, headers, &peer_ip(&request), &user_agent(headers)).await {
+    let auth = match authenticate(
+        &state,
+        headers,
+        &peer_ip(&request),
+        &user_agent(headers),
+        Scope::Heavy,
+    )
+    .await
+    {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -916,7 +958,7 @@ async fn authorize_user_error_view<'a>(
     peer: &str,
     agent: &str,
 ) -> Result<(&'a Panel, i64), Response> {
-    let auth = authenticate(state, headers, peer, agent).await?;
+    let auth = authenticate(state, headers, peer, agent, Scope::Heavy).await?;
     let panel = state.panel.as_ref().ok_or_else(|| {
         error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1062,7 +1104,15 @@ pub(super) async fn read_usage_detail(
     use sub2api_store::usage_list::UsageListError;
 
     let headers = request.headers();
-    let auth = match authenticate(&state, headers, &peer_ip(&request), &user_agent(headers)).await {
+    let auth = match authenticate(
+        &state,
+        headers,
+        &peer_ip(&request),
+        &user_agent(headers),
+        Scope::Heavy,
+    )
+    .await
+    {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -1176,7 +1226,7 @@ pub(super) async fn read_group_rates(
     let peer = peer_ip(&request);
     let agent = user_agent(request.headers());
     let headers = request.headers().clone();
-    let auth = match authenticate(&state, &headers, &peer, &agent).await {
+    let auth = match authenticate(&state, &headers, &peer, &agent, Scope::Global).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -1209,7 +1259,7 @@ pub(super) async fn read_available_groups(
     let headers = request.headers().clone();
     let peer = peer_ip(&request);
     let agent = user_agent(&headers);
-    let auth = match authenticate(&state, &headers, &peer, &agent).await {
+    let auth = match authenticate(&state, &headers, &peer, &agent, Scope::Global).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -1280,7 +1330,7 @@ pub(super) async fn create_key(State(state): State<Arc<AppState>>, request: Requ
     let headers = request.headers().clone();
     let peer = peer_ip(&request);
     let agent = user_agent(&headers);
-    let auth = match authenticate(&state, &headers, &peer, &agent).await {
+    let auth = match authenticate(&state, &headers, &peer, &agent, Scope::Global).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -1432,7 +1482,7 @@ pub(super) async fn read_key_list(
         args.entry(key.into_owned())
             .or_insert_with(|| value.into_owned());
     }
-    let auth = match authenticate(&state, &headers, &peer, &agent).await {
+    let auth = match authenticate(&state, &headers, &peer, &agent, Scope::Global).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -1541,7 +1591,7 @@ pub(super) async fn update_key(
     let headers = request.headers().clone();
     let peer = peer_ip(&request);
     let agent = user_agent(&headers);
-    let auth = match authenticate(&state, &headers, &peer, &agent).await {
+    let auth = match authenticate(&state, &headers, &peer, &agent, Scope::Global).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -1677,7 +1727,7 @@ pub(super) async fn delete_key(
     let headers = request.headers().clone();
     let peer = peer_ip(&request);
     let agent = user_agent(&headers);
-    let auth = match authenticate(&state, &headers, &peer, &agent).await {
+    let auth = match authenticate(&state, &headers, &peer, &agent, Scope::Global).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -1711,7 +1761,7 @@ pub(super) async fn read_key_detail(
     let headers = request.headers().clone();
     let peer = peer_ip(&request);
     let agent = user_agent(&headers);
-    let auth = match authenticate(&state, &headers, &peer, &agent).await {
+    let auth = match authenticate(&state, &headers, &peer, &agent, Scope::Global).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };

@@ -9,6 +9,7 @@ pub mod config;
 mod gateway;
 mod key_ip;
 mod panel;
+mod panel_rate_limit;
 mod public_settings;
 mod refresh;
 
