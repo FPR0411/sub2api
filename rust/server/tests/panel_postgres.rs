@@ -1022,12 +1022,6 @@ async fn key_update_preserves_usage_unless_requested_and_audits_the_change() {
     let token = signed_token(owner, &email, "user", version);
     let foreign = signed_token(other, &foreign_email, "user", foreign_version);
     let denied = put_key(key, &foreign, serde_json::json!({"name":"Not mine"})).await;
-    let unsupported = put_key(
-        key,
-        &token,
-        serde_json::json!({"name":"must not apply","reset_rate_limit_usage":true}),
-    )
-    .await;
     let invalid = put_key(key, &token, serde_json::json!({"expires_at":"yesterday"})).await;
     let expanded = put_key(
         key,
@@ -1067,7 +1061,6 @@ async fn key_update_preserves_usage_unless_requested_and_audits_the_change() {
     assert_eq!(reset.1["data"]["expires_at"], serde_json::Value::Null);
     assert_eq!(denied.0, StatusCode::NOT_FOUND);
     assert!(!denied.1.to_string().contains(&secret));
-    assert_eq!(unsupported.0, StatusCode::NOT_IMPLEMENTED);
     assert_eq!(invalid.0, StatusCode::BAD_REQUEST);
     assert!(row.get::<_, String>(0) == secret);
     assert_eq!(row.get::<_, String>(1), "&lt;Changed&gt;");
@@ -1178,6 +1171,70 @@ async fn key_acl_edits_preserve_unspecified_rules_and_take_effect_in_the_gateway
     );
     assert_eq!(audits, 2);
     assert_eq!(events, 2);
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn key_rate_limit_update_and_reset_are_atomic() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let secret = format!("synthetic-rates-{}", f.prefix);
+    let key: i64 = f.db.query_one(
+        "INSERT INTO public.api_keys(user_id,key,name,rate_limit_5h,rate_limit_1d,rate_limit_7d,usage_5h,usage_1d,usage_7d,window_5h_start,window_1d_start,window_7d_start) VALUES($1,$2,'Rate fixture',4,5,6,1,2,3,NOW(),NOW(),NOW()) RETURNING id",
+        &[&owner, &secret],
+    ).await.unwrap().get(0);
+    let token = signed_token(owner, &email, "user", version);
+    let invalid = put_key(key, &token, serde_json::json!({"rate_limit_5h":-1})).await;
+    let partial = put_key(key, &token, serde_json::json!({"rate_limit_5h":8})).await;
+    let updated = put_key(
+        key,
+        &token,
+        serde_json::json!({
+            "rate_limit_5h": 8,
+            "rate_limit_1d": 9,
+            "rate_limit_7d": 10,
+            "reset_rate_limit_usage": true,
+        }),
+    )
+    .await;
+    let row = f.db.query_one(
+        "SELECT rate_limit_5h::float8,rate_limit_1d::float8,rate_limit_7d::float8,usage_5h::float8,usage_1d::float8,usage_7d::float8,window_5h_start IS NULL,window_1d_start IS NULL,window_7d_start IS NULL FROM public.api_keys WHERE id=$1",
+        &[&key],
+    ).await.unwrap();
+    let audits: i64 = f.db.query_one("SELECT count(*) FROM public.audit_logs WHERE actor_user_id=$1 AND action='keys.update'", &[&owner]).await.unwrap().get(0);
+    let invalidations: i64 = f.db.query_one("SELECT count(*) FROM public.auth_cache_invalidation_outbox WHERE cache_key=encode(sha256(convert_to($1,'UTF8')),'hex')", &[&secret]).await.unwrap().get(0);
+    f.db.execute("DELETE FROM public.api_keys WHERE id=$1", &[&key])
+        .await
+        .unwrap();
+    f.db.execute("DELETE FROM public.auth_cache_invalidation_outbox WHERE cache_key=encode(sha256(convert_to($1,'UTF8')),'hex')", &[&secret]).await.unwrap();
+    f.db.execute(
+        "DELETE FROM public.audit_logs WHERE actor_user_id=$1",
+        &[&owner],
+    )
+    .await
+    .unwrap();
+    f.cleanup().await;
+    assert_eq!(invalid.0, StatusCode::BAD_REQUEST);
+    assert_eq!(partial.0, StatusCode::OK);
+    assert_eq!(partial.1["data"]["rate_limit_5h"], 8.0);
+    assert_eq!(partial.1["data"]["rate_limit_1d"], 5.0);
+    assert_eq!(partial.1["data"]["rate_limit_7d"], 6.0);
+    assert_eq!(partial.1["data"]["usage_5h"], 1.0);
+    assert!(!partial.1["data"]["window_5h_start"].is_null());
+    assert_eq!(updated.0, StatusCode::OK);
+    assert_eq!(updated.1["data"]["rate_limit_5h"], 8.0);
+    assert_eq!(updated.1["data"]["rate_limit_1d"], 9.0);
+    assert_eq!(updated.1["data"]["rate_limit_7d"], 10.0);
+    assert_eq!(updated.1["data"]["usage_5h"], 0.0);
+    assert_eq!(row.get::<_, f64>(0), 8.0);
+    assert_eq!(row.get::<_, f64>(1), 9.0);
+    assert_eq!(row.get::<_, f64>(2), 10.0);
+    assert_eq!(row.get::<_, f64>(3), 0.0);
+    assert_eq!(row.get::<_, f64>(4), 0.0);
+    assert_eq!(row.get::<_, f64>(5), 0.0);
+    assert!(row.get::<_, bool>(6) && row.get::<_, bool>(7) && row.get::<_, bool>(8));
+    assert_eq!(audits, 2);
+    assert_eq!(invalidations, 2);
 }
 
 #[tokio::test]

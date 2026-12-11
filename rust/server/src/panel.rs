@@ -778,20 +778,12 @@ pub(super) async fn update_key(
         )
             .into_response();
     }
-    if rates.into_iter().flatten().any(|rate| rate > 0.0)
-        || input.reset_rate_limit_usage.unwrap_or(false)
-    {
-        return handler_error(
-            StatusCode::NOT_IMPLEMENTED,
-            501,
-            "Positive spending-rate limits and rate-usage resets are not supported in this build",
-        );
-    }
     let name = input
         .name
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(escaped_key_name);
+    let reset_rate_usage = input.reset_rate_limit_usage.unwrap_or(false);
     let patch = KeyPatch {
         name: name.as_deref(),
         status: input.status.as_deref().filter(|s| !s.is_empty()),
@@ -800,7 +792,8 @@ pub(super) async fn update_key(
         group_id: input.group_id,
         ip_whitelist: input.ip_whitelist.as_deref(),
         ip_blacklist: input.ip_blacklist.as_deref(),
-        clear_rates: rates.map(|rate| rate.is_some()),
+        rate_limits: rates,
+        reset_rate_usage,
         expiry,
     };
     let result = match panel.store.update_owned_key(auth.user.id, id, patch).await {
