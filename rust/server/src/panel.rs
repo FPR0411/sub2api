@@ -456,6 +456,84 @@ pub(super) async fn update_profile(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct ChangePasswordInput {
+    old_password: String,
+    new_password: String,
+}
+
+pub(super) async fn change_password(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    use sub2api_auth::password::{MAX_GENERATION_BYTES, PasswordError};
+
+    let headers = request.headers();
+    let auth = match authenticate(
+        &state,
+        headers,
+        &peer_ip(&request),
+        &user_agent(headers),
+        Scope::Global,
+    )
+    .await
+    {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let input: ChangePasswordInput = match crate::auth_http::body(request).await {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+    if input.old_password.is_empty()
+        || input.new_password.chars().count() < 6
+        || input.new_password.len() > MAX_GENERATION_BYTES
+    {
+        return handler_error(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Invalid request: password length is invalid",
+        );
+    }
+    let panel = state.panel.as_ref().expect("authentication requires panel");
+    let unavailable = || {
+        handler_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            503,
+            "Password change unavailable",
+        )
+    };
+    match panel
+        .passwords
+        .verify(
+            input.old_password.as_bytes(),
+            auth.user.password_hash.expose_secret(),
+        )
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) | Err(PasswordError::MalformedHash | PasswordError::InputTooLong) => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"code":400,"message":"current password is incorrect","reason":"PASSWORD_INCORRECT"}))).into_response();
+        }
+        Err(_) => return unavailable(),
+    }
+    let Ok(hash) = panel.passwords.hash(input.new_password.as_bytes()).await else {
+        return unavailable();
+    };
+    match panel.store.change_password(&auth.user, hash.expose_hash()).await {
+        Ok(()) => Json(serde_json::json!({"code":0,"message":"success","data":{"message":"Password changed successfully"}})).into_response(),
+        Err(ProfileError::CredentialsChanged) => error(
+            StatusCode::UNAUTHORIZED, "TOKEN_REVOKED", "Token has been revoked (password changed)",
+        ),
+        Err(ProfileError::IdentityConflict) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"code":409,"message":"auth identity already belongs to another user","reason":"AUTH_IDENTITY_OWNERSHIP_CONFLICT"})),
+        ).into_response(),
+        Err(ProfileError::OutcomeUnknown) => handler_error(StatusCode::SERVICE_UNAVAILABLE, 503, "Password change outcome not confirmed"),
+        Err(_) => unavailable(),
+    }
+}
+
 fn usage_bool(value: &str, message: &'static str) -> Result<Option<bool>, &'static str> {
     match value.trim() {
         "" => Ok(None),

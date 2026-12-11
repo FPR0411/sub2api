@@ -100,7 +100,7 @@ fn rate(state: &AuthState, kind: &str, peer: &str, limit: usize, now: u64) -> Re
         .insert("retry-after", axum::http::HeaderValue::from_static("60"));
     Err(response)
 }
-async fn body<T: for<'de> Deserialize<'de>>(request: Request) -> Result<T, Response> {
+pub(super) async fn body<T: for<'de> Deserialize<'de>>(request: Request) -> Result<T, Response> {
     let bytes = tokio::time::timeout(
         Duration::from_secs(2),
         to_bytes(request.into_body(), BODY_LIMIT),

@@ -911,17 +911,32 @@ async fn json_request(
     token: &str,
     payload: serde_json::Value,
 ) -> (StatusCode, serde_json::Value) {
-    let response = application(panel_config())
-        .unwrap()
-        .oneshot(
-            Request::builder()
-                .method(method)
-                .uri(path)
-                .header("authorization", format!("Bearer {token}"))
-                .header("content-type", "application/json")
-                .body(Body::from(payload.to_string()))
-                .unwrap(),
-        )
+    router_json_request(
+        application(panel_config()).unwrap(),
+        method,
+        path,
+        token,
+        payload,
+    )
+    .await
+}
+
+async fn router_json_request(
+    router: axum::Router,
+    method: &str,
+    path: &str,
+    token: &str,
+    payload: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json");
+    if !token.is_empty() {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let response = router
+        .oneshot(request.body(Body::from(payload.to_string())).unwrap())
         .await
         .unwrap();
     let status = response.status();
@@ -1060,6 +1075,157 @@ async fn profile_write_compresses_inline_avatar_and_rolls_back_identity_conflict
     assert_eq!(other_row.get::<_, String>(0), "panel-user-1");
     assert_eq!(other_row.get::<_, i64>(1), 0);
     assert_eq!(count, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn password_change_revokes_existing_access_and_refresh_tokens() {
+    let mut f = Fixture::new().await;
+    let (id, email, _) = f.user("user").await;
+    let (other, _, _) = f.user("user").await;
+    let worker = sub2api_auth::password::PasswordWorker::new(Default::default()).unwrap();
+    let old = "synthetic-original-password";
+    let new = "synthetic-replacement-password";
+    let hash = worker.hash(old.as_bytes()).await.unwrap();
+    f.db.execute(
+        "UPDATE public.users SET password_hash=$2 WHERE id=$1",
+        &[&id, &hash.expose_hash()],
+    )
+    .await
+    .unwrap();
+    let router = application(panel_config()).unwrap();
+    let login = |password| {
+        router_json_request(
+            router.clone(),
+            "POST",
+            "/api/v1/auth/login",
+            "",
+            serde_json::json!({"email":email,"password":password}),
+        )
+    };
+    let initial = login(old).await;
+    assert_eq!(initial.0, StatusCode::OK);
+    let token = initial.1["data"]["access_token"].as_str().unwrap();
+    let refresh_token = initial.1["data"]["refresh_token"].as_str().unwrap();
+    let change = |old_password, new_password| {
+        router_json_request(
+            router.clone(),
+            "PUT",
+            "/api/v1/user/password",
+            token,
+            serde_json::json!({"old_password":old_password,"new_password":new_password,"user_id":other}),
+        )
+    };
+    let wrong = change("wrong-password", new).await;
+    let short = change(old, "short").await;
+    let changed = change(old, new).await;
+    let access = panel_router_request(
+        router.clone(),
+        axum::http::Method::GET,
+        "/api/v1/auth/me",
+        token,
+        "",
+    )
+    .await;
+    let refresh = router_json_request(
+        router.clone(),
+        "POST",
+        "/api/v1/auth/refresh",
+        "",
+        serde_json::json!({"refresh_token":refresh_token}),
+    )
+    .await;
+    let old_login = login(old).await;
+    let new_login = login(new).await;
+    let persisted =
+        f.db.query_one(
+            "SELECT password_hash,username,balance::text FROM public.users WHERE id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    let other_hash: String =
+        f.db.query_one(
+            "SELECT password_hash FROM public.users WHERE id=$1",
+            &[&other],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let audit =
+        f.db.query_one(
+            "SELECT count(*),coalesce(bool_and(request_body='' AND credential_masked=''),false)
+         FROM public.audit_logs WHERE actor_user_id=$1 AND action='user.password.update'",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    f.db.execute(
+        "DELETE FROM public.audit_logs WHERE actor_user_id=$1 AND action='user.password.update'",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    f.cleanup().await;
+    assert_eq!(changed.0, StatusCode::OK);
+    assert_eq!(
+        changed.1["data"]["message"],
+        "Password changed successfully"
+    );
+    assert_eq!(wrong.0, StatusCode::BAD_REQUEST);
+    assert_eq!(wrong.1["reason"], "PASSWORD_INCORRECT");
+    assert_eq!(short.0, StatusCode::BAD_REQUEST);
+    assert_eq!(access.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(access.1["code"], "TOKEN_REVOKED");
+    assert_eq!(refresh.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(refresh.1["reason"], "TOKEN_REVOKED");
+    assert_eq!(old_login.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(new_login.0, StatusCode::OK);
+    assert_eq!(persisted.get::<_, String>(1), "panel-user-0");
+    assert_eq!(persisted.get::<_, String>(2).parse::<f64>().unwrap(), 12.5);
+    assert!(
+        worker
+            .verify(new.as_bytes(), persisted.get(0))
+            .await
+            .unwrap()
+    );
+    assert_eq!(audit.get::<_, i64>(0), 1);
+    assert!(audit.get::<_, bool>(1));
+    assert!(other_hash == "synthetic-password-1");
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn password_change_compare_and_swap_allows_one_concurrent_writer() {
+    use sub2api_store::profile::ProfileError;
+
+    let mut f = Fixture::new().await;
+    let (id, _, _) = f.user("user").await;
+    let store = LocalStore::new_local(pg(), StoreLimits::default()).unwrap();
+    let original = store.identity_by_id(id).await.unwrap();
+    let worker = sub2api_auth::password::PasswordWorker::new(Default::default()).unwrap();
+    let first_hash = worker.hash(b"synthetic-first-password").await.unwrap();
+    let second_hash = worker.hash(b"synthetic-second-password").await.unwrap();
+    let (first, second) = tokio::join!(
+        store.change_password(&original, first_hash.expose_hash()),
+        store.change_password(&original, second_hash.expose_hash()),
+    );
+    let current = store.identity_by_id(id).await.unwrap();
+    f.db.execute(
+        "DELETE FROM public.audit_logs WHERE actor_user_id=$1 AND action='user.password.update'",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    f.cleanup().await;
+    if first.is_ok() {
+        assert!(matches!(second, Err(ProfileError::CredentialsChanged)));
+        assert!(current.password_hash.expose_secret() == first_hash.expose_hash());
+    } else {
+        assert!(matches!(first, Err(ProfileError::CredentialsChanged)));
+        assert!(second.is_ok());
+        assert!(current.password_hash.expose_secret() == second_hash.expose_hash());
+    }
 }
 
 #[tokio::test]
