@@ -1494,7 +1494,7 @@ async fn usage_list_is_paginated_and_scoped_to_authenticated_user() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{malformed_key}");
     assert_eq!(malformed_key["message"], "Invalid api_key_id");
 
-    let (status, unsupported) = get("/api/v1/usage?start_date=2026-01-01", &token).await;
+    let (status, unsupported) = get("/api/v1/usage?period=today", &token).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{unsupported}");
     assert_eq!(
         unsupported["message"],
@@ -1566,6 +1566,100 @@ async fn usage_group_filter_keeps_only_the_users_rows_in_a_shared_group() {
         invalid,
         serde_json::json!({"code":400,"message":"Invalid group_id"})
     );
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn usage_date_timezone_and_sort_follow_go_list_contract() {
+    let mut f = Fixture::new().await;
+    let (owner, email, version) = f.user("user").await;
+    let token = signed_token(owner, &email, "user", version);
+    let (key, account) = usage_dependencies(&mut f, owner, 0).await;
+    let rows = [
+        ("before", "before", "2026-05-31T15:59:59Z"),
+        ("start-storage", "a-sort", "2026-05-31T16:00:00Z"),
+        ("empty-storage", "", "2026-06-01T03:00:00Z"),
+        ("middle-storage", "m-sort", "2026-06-01T03:00:00Z"),
+        ("end", "end", "2026-06-01T16:00:00Z"),
+        ("dst-start", "dst-start", "2026-03-08T05:00:00Z"),
+        ("dst-inner", "dst-inner", "2026-03-09T03:59:59Z"),
+        ("dst-end", "dst-end", "2026-03-09T04:00:00Z"),
+    ];
+    for (model, requested, created_at) in rows {
+        f.db.execute(
+            "INSERT INTO public.usage_logs(user_id,api_key_id,account_id,model,requested_model,created_at,request_type,stream,billing_type) VALUES($1,$2,$3,$4,$5,$6::text::timestamptz,0,false,0)",
+            &[&owner, &key, &account, &model, &requested, &created_at],
+        ).await.unwrap();
+    }
+    let checks: &[(&str, &[&str])] = &[
+        (
+            "start_date=2026-06-01&end_date=2026-06-01",
+            &["m-sort", "empty-storage", "a-sort"],
+        ),
+        (
+            "start_date=2026-06-01&end_date=2026-06-01&timezone=Asia%2FShanghai&sort_by=model&sort_order=ASC",
+            &["a-sort", "empty-storage", "m-sort"],
+        ),
+        (
+            "start_date=2026-06-01&end_date=2026-06-01&sort_by=model&sort_order=sideways",
+            &["m-sort", "empty-storage", "a-sort"],
+        ),
+        (
+            "start_date=2026-06-01&end_date=2026-06-01&sort_by=unsupported&sort_order=ASC",
+            &["a-sort", "empty-storage", "m-sort"],
+        ),
+        (
+            "start_date=2026-06-01&end_date=2026-06-01&timezone=Not%2FAZone",
+            &["m-sort", "empty-storage", "a-sort"],
+        ),
+        (
+            "start_date=2026-03-08&end_date=2026-03-08&timezone=America%2FNew_York",
+            &["dst-inner", "dst-start"],
+        ),
+    ];
+    let mut responses = Vec::new();
+    for &(query, expected) in checks {
+        responses.push((
+            query,
+            expected,
+            get(&format!("/api/v1/usage?{query}"), &token).await,
+        ));
+    }
+    let invalid = [
+        (
+            "start_date=2026-6-1",
+            "Invalid start_date format, use YYYY-MM-DD",
+        ),
+        (
+            "end_date=2026-02-30",
+            "Invalid end_date format, use YYYY-MM-DD",
+        ),
+    ];
+    let mut invalid_responses = Vec::new();
+    for (query, message) in invalid {
+        invalid_responses.push((
+            query,
+            message,
+            get(&format!("/api/v1/usage?{query}"), &token).await,
+        ));
+    }
+    f.cleanup().await;
+
+    for (query, expected, (status, body)) in responses {
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        assert_eq!(body["data"]["total"], expected.len(), "{query}");
+        let actual = body["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["model"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected, "{query}");
+    }
+    for (query, message, (status, body)) in invalid_responses {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        assert_eq!(body["message"], message, "{query}");
+    }
 }
 
 #[tokio::test]

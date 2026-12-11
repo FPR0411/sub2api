@@ -360,6 +360,53 @@ fn usage_billing_mode(value: &str) -> Result<Option<String>, &'static str> {
     }
 }
 
+fn usage_date(value: &str, field: &'static str) -> Result<Option<String>, &'static str> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let bytes = value.as_bytes();
+    let exact_shape = bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, byte)| i == 4 || i == 7 || byte.is_ascii_digit());
+    if !exact_shape || chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_err() {
+        return Err(match field {
+            "start_date" => "Invalid start_date format, use YYYY-MM-DD",
+            _ => "Invalid end_date format, use YYYY-MM-DD",
+        });
+    }
+    Ok(Some(value.to_owned()))
+}
+
+fn usage_sort_by(value: Option<&str>) -> sub2api_store::usage_list::UsageSortBy {
+    use sub2api_store::usage_list::UsageSortBy;
+
+    match value
+        .unwrap_or("created_at")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "created_at" => UsageSortBy::CreatedAt,
+        "model" => UsageSortBy::Model,
+        _ => UsageSortBy::Id,
+    }
+}
+
+fn usage_sort_order(value: &str) -> sub2api_store::usage_list::UsageSortOrder {
+    use sub2api_store::usage_list::UsageSortOrder;
+
+    if value.trim().eq_ignore_ascii_case("asc") {
+        UsageSortOrder::Asc
+    } else {
+        UsageSortOrder::Desc
+    }
+}
+
 /// List a page of the authenticated user's usage rows.
 pub(super) async fn read_usage_list(
     State(state): State<Arc<AppState>>,
@@ -397,6 +444,11 @@ pub(super) async fn read_usage_list(
                 | "native_compaction_v2"
                 | "billing_type"
                 | "billing_mode"
+                | "start_date"
+                | "end_date"
+                | "timezone"
+                | "sort_by"
+                | "sort_order"
         )
     }) {
         return handler_error(
@@ -472,6 +524,20 @@ pub(super) async fn read_usage_list(
         Ok(value) => value,
         Err(message) => return handler_error(StatusCode::BAD_REQUEST, 400, message),
     };
+    let start_date = match usage_date(arg("start_date"), "start_date") {
+        Ok(value) => value,
+        Err(message) => return handler_error(StatusCode::BAD_REQUEST, 400, message),
+    };
+    let end_date = match usage_date(arg("end_date"), "end_date") {
+        Ok(value) => value,
+        Err(message) => return handler_error(StatusCode::BAD_REQUEST, 400, message),
+    };
+    let timezone = args
+        .get("timezone")
+        .filter(|value| !value.is_empty())
+        .cloned();
+    let sort_by = usage_sort_by(args.get("sort_by").map(String::as_str));
+    let sort_order = usage_sort_order(arg("sort_order"));
     let page = positive(arg("page")).unwrap_or(1).min(i64::MAX / size);
     let query = UsagePageQuery {
         limit: size,
@@ -484,6 +550,11 @@ pub(super) async fn read_usage_list(
         native_compaction_v2,
         billing_type,
         billing_mode,
+        start_date,
+        end_date,
+        timezone,
+        sort_by,
+        sort_order,
     };
     match panel.store.user_usage_page(auth.user.id, query).await {
         Ok(page_data) => {

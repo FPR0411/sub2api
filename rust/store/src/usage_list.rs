@@ -7,6 +7,19 @@ use tokio_postgres::IsolationLevel;
 pub const MAX_PAGE_SIZE: i64 = 1000;
 const MAX_PAGE_BYTES: usize = 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UsageSortBy {
+    CreatedAt,
+    Model,
+    Id,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UsageSortOrder {
+    Asc,
+    Desc,
+}
+
 #[derive(Clone, Debug)]
 pub struct UsagePageQuery {
     pub limit: i64,
@@ -19,6 +32,11 @@ pub struct UsagePageQuery {
     pub native_compaction_v2: Option<bool>,
     pub billing_type: Option<i16>,
     pub billing_mode: Option<String>,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    pub timezone: Option<String>,
+    pub sort_by: UsageSortBy,
+    pub sort_order: UsageSortOrder,
 }
 
 #[derive(Debug)]
@@ -138,7 +156,26 @@ async fn list(
         AND ($8::smallint IS NULL OR billing_type=$8) \
         AND ($9::text IS NULL OR billing_mode=$9 \
             OR ($9='image' AND (billing_mode IS NULL OR billing_mode='') AND COALESCE(image_count,0)>0) \
-            OR ($9='token' AND (billing_mode IS NULL OR billing_mode='') AND COALESCE(image_count,0)<=0))";
+            OR ($9='token' AND (billing_mode IS NULL OR billing_mode='') AND COALESCE(image_count,0)<=0)) \
+        AND ($10::text IS NULL OR public.usage_logs.created_at >= \
+            (($10::text::date)::timestamp AT TIME ZONE COALESCE( \
+                (SELECT name FROM pg_timezone_names WHERE name=$12::text), 'Asia/Shanghai'))) \
+        AND ($11::text IS NULL OR public.usage_logs.created_at < \
+            (((($11::text::date)+1)::timestamp) AT TIME ZONE COALESCE( \
+                (SELECT name FROM pg_timezone_names WHERE name=$12::text), 'Asia/Shanghai')))";
+    let sort_order = match query.sort_order {
+        UsageSortOrder::Asc => "ASC",
+        UsageSortOrder::Desc => "DESC",
+    };
+    let order_by = match query.sort_by {
+        UsageSortBy::CreatedAt => {
+            format!("public.usage_logs.created_at {sort_order},public.usage_logs.id {sort_order}")
+        }
+        UsageSortBy::Model => format!(
+            "COALESCE(NULLIF(BTRIM(requested_model),''),model) {sort_order},public.usage_logs.id {sort_order}"
+        ),
+        UsageSortBy::Id => format!("public.usage_logs.id {sort_order}"),
+    };
     let total: i64 = tx
         .query_one(
             &format!("SELECT COUNT(*) {FILTERS}"),
@@ -152,6 +189,9 @@ async fn list(
                 &query.native_compaction_v2,
                 &query.billing_type,
                 &query.billing_mode,
+                &query.start_date,
+                &query.end_date,
+                &query.timezone,
             ],
         )
         .await
@@ -167,7 +207,7 @@ async fn list(
                     cache_read_cost::float8,total_cost::float8,actual_cost::float8,rate_multiplier::float8,
                     billing_type,stream,duration_ms,
                     RTRIM(RTRIM(to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US'),'0'),'.') || 'Z' AS created_at
-                    {FILTERS} ORDER BY public.usage_logs.created_at DESC,public.usage_logs.id DESC LIMIT $10 OFFSET $11"#
+                    {FILTERS} ORDER BY {order_by} LIMIT $13 OFFSET $14"#
             ),
             &[
                 &user_id,
@@ -179,6 +219,9 @@ async fn list(
                 &query.native_compaction_v2,
                 &query.billing_type,
                 &query.billing_mode,
+                &query.start_date,
+                &query.end_date,
+                &query.timezone,
                 &query.limit,
                 &query.offset,
             ],

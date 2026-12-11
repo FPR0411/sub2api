@@ -66,11 +66,15 @@ Added Go-compatible signed integer parsing, active-key lookup, `400` for malform
 
 Added `request_type`, `stream`, `native_compaction_v2`, `billing_type`, and `billing_mode` filters to both the count and page queries. `request_type` takes precedence over `stream`; historical request types and missing billing modes use the corresponding Go fallbacks. Real PostgreSQL HTTP tests verify rows, exact totals, owner isolation, filter intersections, and invalid input; the panel suite passed 19/19.
 
-### Active cursor — P3.2e dates/timezone and Go-compatible sort rules
+### Closed cursor — P3.2e dates, timezone and Go-compatible sort rules
 
-Port the Go list’s date bounds and timezone handling, then its supported sort fields and tie-breaking rules. Verify date boundaries and page ordering on disposable PostgreSQL before closing this cursor.
+Added strict `YYYY-MM-DD` parsing, half-open local-calendar date ranges, and IANA timezone conversion using PostgreSQL's timezone catalog. Missing or invalid per-request timezones fall back to Go's default `Asia/Shanghai`; arbitrary configured server-timezone parity is not included yet. `sort_by` supports `created_at` and `model`, falls back to `id`; invalid `sort_order` falls back to `desc`, with Go-compatible ID tie-breaking. Real PostgreSQL HTTP tests cover date edges, an America/New_York DST day, invalid timezone/date input, and sort fallbacks. Full panel PostgreSQL suite passed 20/20.
 
-Queued: P3.3 full regular-user DTO, P3.4 usage detail and ownership.
+### Active cursor — P3.3 complete regular-user usage DTO
+
+Expand `/api/v1/usage` to the Go regular-user DTO without exposing administrative/internal fields. Compare the source projection and JSON optional/null behavior, then assert field presence, values, omissions, localization, and sensitive-field absence through real PostgreSQL HTTP tests before closing.
+
+Queued: P3.4 usage detail and ownership.
 
 ## Delivery gates
 
