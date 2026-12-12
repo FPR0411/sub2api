@@ -1104,29 +1104,14 @@ fn signup_defaults(
     input: &RegisterRequest,
 ) -> Result<SignupDefaults, Response> {
     let provider_grant = settings.get("auth_source_default_email_grant_on_signup") == Some("true");
-    // Keep signup closed when configured grants cannot yet be applied atomically.
-    for (key, empty) in [
-        ("default_subscriptions", "[]"),
-        ("default_platform_quotas", "{}"),
-    ] {
-        if settings
-            .get(key)
-            .is_some_and(|value| !matches!(value.trim(), "" | "null") && value.trim() != empty)
-        {
-            return Err(registration_unsupported());
-        }
-    }
-    if provider_grant
-        && [
-            "auth_source_default_email_subscriptions",
-            "auth_source_default_email_platform_quotas",
-        ]
-        .iter()
-        .any(|key| {
-            settings
-                .get(key)
+    // Platform limits are snapshotted after commit. Subscription grants are still pending.
+    if settings
+        .get("default_subscriptions")
+        .is_some_and(|value| !matches!(value.trim(), "" | "[]" | "null"))
+        || provider_grant
+            && settings
+                .get("auth_source_default_email_subscriptions")
                 .is_some_and(|value| !matches!(value.trim(), "" | "[]" | "{}" | "null"))
-        })
         || settings.get("promo_code_enabled") == Some("true")
             && input
                 .promo_code

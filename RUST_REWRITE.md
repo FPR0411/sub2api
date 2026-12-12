@@ -190,9 +190,13 @@ Password registration creates an active user and sets the balance, concurrency, 
 
 When a non-empty suffix allowlist and the quota switch are enabled, addresses outside the list share one live account per registrable domain. Email delivery and registration use the same checks. Account creation rechecks live users after taking the Go-compatible domain lock and before claiming an invitation. The pinned suffix rules and their Unicode behavior have been checked against `golang.org/x/net v0.62.0`.
 
-### Next slice — P3.21f signup platform quotas
+### Closed slice — P3.21f signup platform quotas
 
-Read global limits and email-source overrides from the existing settings. Verify the resulting rows through the authenticated platform-quota API, including absent, zero and inherited values. Track default subscriptions and promo or referral processing separately.
+Password signup snapshots configured limits for the 14 concrete platforms after account creation. Email grants override each non-null field independently, including zero. A malformed layer leaves the other layer intact. A failed batch leaves the account and invitation committed and may leave the user without platform limits. Tests read back the result through `GET /api/v1/user/platform-quotas`.
+
+### Next slice — P3.21g default subscriptions
+
+Match global and email-source list selection, validity caps and duplicate group renewals. Check persisted terms and group access through the new user's token. Keep promo and affiliate processing separate.
 
 ## Delivery gates
 

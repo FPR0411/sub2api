@@ -313,3 +313,24 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --offline --locked -- -D warnings
 cargo build --release --offline --locked -p sub2api-server
 ```
+
+## Signup platform quotas — P3.21f
+
+The first two cases and the subsequent malformed-layer case returned HTTP 501 instead of 200. Removing the unsupported gate alone left zero users with quota rows where two were expected and an empty API list where one entry was expected. Both failures were reproduced before adding the write.
+
+The snapshot uses the settings checked by account insertion. Go's `auth_service.go` and `user_platform_quota_defaults.go` apply the limits after commit. Rust uses a separate transaction on the same admitted connection, bounded by the store operation and statement deadlines. It writes at most 14 rows in a single statement. An existing non-null limit wins on conflict. Invalid JSON or an invalid typed limit discards only its configuration layer. The HTTP tests verify explicit zero, inheritance, overrides, empty and unknown platforms, unchanged snapshots after settings changes, empty usage windows and a batch rejected by `NUMERIC(20,10)`. In the latter case the new token still works, the invitation belongs to that user and no partial quota rows remain. The user can be left without limits, as in Go. There is no automatic retry.
+
+Local PostgreSQL and workspace checks ran with `SUB2API_LOCAL_DB_TESTS=1` and `CARGO_BUILD_JOBS=2`.
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked signup_platform_quotas -- --ignored --test-threads=1  # first two cases failed with 501
+cargo test -p sub2api-server --test panel_postgres --offline --locked malformed_layer_leaves_the_other_quota_layer_intact -- --ignored --test-threads=1  # 501
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 signup_platform_quotas::global_and_email signup_platform_quotas::malformed_layer  # missing rows before persistence
+cargo test -p sub2api-server --test panel_postgres --offline --locked signup_platform_quotas -- --ignored --test-threads=1 --nocapture  # 3 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 56 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 138 passed, opt-in suites excluded
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

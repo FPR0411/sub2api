@@ -17,7 +17,12 @@ const SETTINGS: &[(&str, &str)] = &[
     ("default_platform_quotas", "{}"),
     ("default_balance", "2.25"),
     ("auth_source_default_email_grant_on_signup", "false"),
+    ("auth_source_default_email_subscriptions", "[]"),
+    ("auth_source_default_email_platform_quotas", "{}"),
 ];
+
+#[path = "signup_platform_quotas.rs"]
+mod signup_platform_quotas;
 
 struct Invitations {
     f: Fixture,

@@ -1,5 +1,6 @@
 //! Transactional creation of password accounts in the existing Go schema.
 mod domain;
+mod platform_quotas;
 
 use crate::{
     LocalStore, QuarantinedClient, StoreError, database_error,
@@ -266,26 +267,40 @@ impl LocalStore {
             object: Some(object),
             clean: false,
         };
+        let settings = input.settings;
+        let client = lease.object.as_mut().expect("owned until drop");
         let result = tokio::time::timeout(
             self.limits.operation_timeout,
-            create_account(
-                lease.object.as_mut().expect("owned until drop"),
-                input,
-                self.limits.statement_timeout,
-            ),
+            create_account(client, input, self.limits.statement_timeout),
         )
         .await
         .map_err(|_| RegistrationError::OutcomeUnknown)?;
-        if result.is_ok()
-            || matches!(
-                &result,
-                Err(RegistrationError::ExistingEmail
-                    | RegistrationError::DomainLimit
-                    | RegistrationError::SettingsChanged
-                    | RegistrationError::InvalidInvitation)
-            )
-        {
-            lease.clean = true;
+        match &result {
+            Ok(user) => {
+                // Go writes the snapshot after commit. The account and invitation
+                // remain committed even if the second transaction fails.
+                let snapshot = tokio::time::timeout(
+                    self.limits.operation_timeout,
+                    platform_quotas::persist(
+                        client,
+                        user.id,
+                        settings,
+                        self.limits.statement_timeout,
+                    ),
+                )
+                .await;
+                lease.clean = matches!(snapshot, Ok(Ok(())));
+                if !lease.clean {
+                    eprintln!("Unable to confirm signup platform quota snapshot");
+                }
+            }
+            Err(
+                RegistrationError::ExistingEmail
+                | RegistrationError::DomainLimit
+                | RegistrationError::SettingsChanged
+                | RegistrationError::InvalidInvitation,
+            ) => lease.clean = true,
+            Err(_) => {}
         }
         result
     }
