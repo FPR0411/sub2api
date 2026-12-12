@@ -128,22 +128,70 @@ fn bearer(headers: &HeaderMap) -> Result<&str, Response> {
     Ok(token)
 }
 
-fn peer_ip(request: &Request) -> String {
-    request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(addr)| addr.ip().to_string())
-        .unwrap_or_default()
+// Keep the Go order: remove invalid sequences, trim, then cap at a valid
+// UTF-8 boundary. Save at most 512 bytes even for a very long input header.
+pub(super) fn user_agent(headers: &HeaderMap) -> String {
+    const LIMIT: usize = 512;
+    let Some(raw) = headers.get("user-agent") else {
+        return String::new();
+    };
+    let mut chars = raw
+        .as_bytes()
+        .utf8_chunks()
+        .flat_map(|chunk| chunk.valid().chars())
+        .skip_while(|ch| ch.is_whitespace());
+    let mut value = String::with_capacity(raw.len().min(LIMIT));
+    while let Some(ch) = chars.next() {
+        if value.len() + ch.len_utf8() > LIMIT {
+            // A space in the prefix is internal if non-space text follows it.
+            if !ch.is_whitespace() || chars.any(|c| !c.is_whitespace()) {
+                return value;
+            }
+            break;
+        }
+        value.push(ch);
+    }
+    value.truncate(value.trim_end().len());
+    value
 }
 
-fn user_agent(headers: &HeaderMap) -> String {
-    headers
-        .get("user-agent")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .chars()
-        .take(512)
-        .collect()
+// Only borrow Sync request metadata across awaits, never the request body.
+struct AuthRequest<'a> {
+    headers: &'a HeaderMap,
+    method: &'a axum::http::Method,
+    path: &'a str,
+    peer: String,
+}
+impl<'a> From<&'a Request> for AuthRequest<'a> {
+    fn from(request: &'a Request) -> Self {
+        Self {
+            headers: request.headers(),
+            method: request.method(),
+            path: request
+                .extensions()
+                .get::<axum::extract::MatchedPath>()
+                .map_or("", |path| path.as_str()),
+            peer: request
+                .extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ConnectInfo(addr)| addr.ip().to_string())
+                .unwrap_or_default(),
+        }
+    }
+}
+impl AuthRequest<'_> {
+    fn audit_path(&self) -> String {
+        // Axum uses a distinct static route for DELETE .../email; Go uses
+        // the same wildcard as for all other account binding deletions.
+        if self.method == axum::http::Method::DELETE
+            && self.path == "/api/v1/user/account-bindings/email"
+        {
+            return "/api/v1/user/account-bindings/:provider".into();
+        }
+        self.path
+            .replace("{id}", ":id")
+            .replace("{provider}", ":provider")
+    }
 }
 
 struct Authenticated {
@@ -154,12 +202,10 @@ struct Authenticated {
 
 async fn authenticate(
     state: &AppState,
-    headers: &HeaderMap,
-    peer: &str,
-    user_agent: &str,
+    request: AuthRequest<'_>,
     rate_scope: Scope,
 ) -> Result<Authenticated, Response> {
-    let token = bearer(headers)?;
+    let token = bearer(request.headers)?;
     let Some(panel) = state.panel.as_ref() else {
         return Err(error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -255,6 +301,38 @@ async fn authenticate(
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
     if settings
+        .get("session_binding_enabled")
+        .is_some_and(|raw| raw == "true")
+    {
+        let agent = user_agent(request.headers);
+        let current = session_binding_hash(&request.peer, &agent);
+        if !claims.bnd.is_empty() && !current.is_empty() && current != claims.bnd {
+            // Revoke before awaiting audit I/O. An absent family (legacy JWT)
+            // must never turn a mismatch into a user-wide sign-out.
+            if !claims.sid.is_empty() && panel.auth_state.revoke_family(&claims.sid).is_err() {
+                eprintln!("failed to revoke mismatched session family");
+            }
+            let path = request.audit_path();
+            let event = sub2api_store::profile::SessionMismatch {
+                user_id: user.id,
+                email: &claims.email,
+                role: &claims.role,
+                method: request.method.as_str(),
+                path: &path,
+                peer: &request.peer,
+                user_agent: &agent,
+            };
+            if panel.store.record_session_mismatch(event).await.is_err() {
+                eprintln!("failed to record session mismatch audit");
+            }
+            return Err(error(
+                StatusCode::UNAUTHORIZED,
+                "SESSION_BINDING_MISMATCH",
+                "Session network fingerprint changed, please login again",
+            ));
+        }
+    }
+    if settings
         .get("backend_mode_enabled")
         .is_some_and(|raw| raw == "true")
         && user.role != "admin"
@@ -264,19 +342,6 @@ async fn authenticate(
             403,
             "Backend mode is active. User self-service is disabled.",
         ));
-    }
-    if settings
-        .get("session_binding_enabled")
-        .is_some_and(|raw| raw == "true")
-    {
-        let current = session_binding_hash(peer, user_agent);
-        if !claims.bnd.is_empty() && !current.is_empty() && current != claims.bnd {
-            return Err(error(
-                StatusCode::UNAUTHORIZED,
-                "SESSION_BINDING_MISMATCH",
-                "Session network fingerprint changed, please login again",
-            ));
-        }
     }
     if let Err(remaining) = panel.rate_limiter.check(
         user.id,
@@ -307,12 +372,9 @@ async fn authenticate(
 
 fn authenticate_global_request<'a>(
     state: &'a AppState,
-    request: &Request,
+    request: &'a Request,
 ) -> impl Future<Output = Result<Authenticated, Response>> + Send + use<'a> {
-    let headers = request.headers().clone();
-    let peer = peer_ip(request);
-    let agent = user_agent(&headers);
-    async move { authenticate(state, &headers, &peer, &agent, Scope::Global).await }
+    authenticate(state, request.into(), Scope::Global)
 }
 
 pub(super) async fn revoke_all_sessions(
@@ -451,12 +513,9 @@ pub(super) async fn read_profile(State(state): State<Arc<AppState>>, request: Re
     // Copy only the small, Send-safe request facts before the first await: the
     // body type is not Sync, so borrowing the request across an await would make
     // the handler future non-Send.
-    let headers = request.headers().clone();
-    let peer = peer_ip(&request);
-    let agent = user_agent(&headers);
     let is_me = request.uri().path().ends_with("/auth/me");
     let Authenticated { user, settings, .. } =
-        match authenticate(&state, &headers, &peer, &agent, Scope::Global).await {
+        match authenticate_global_request(&state, &request).await {
             Ok(auth) => auth,
             Err(response) => return response,
         };
@@ -520,16 +579,7 @@ pub(super) async fn update_profile(
     State(state): State<Arc<AppState>>,
     request: Request,
 ) -> Response {
-    let headers = request.headers();
-    let auth = match authenticate(
-        &state,
-        headers,
-        &peer_ip(&request),
-        &user_agent(headers),
-        Scope::Global,
-    )
-    .await
-    {
+    let auth = match authenticate_global_request(&state, &request).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -631,16 +681,7 @@ pub(super) async fn change_password(
 ) -> Response {
     use sub2api_auth::password::{MAX_GENERATION_BYTES, PasswordError};
 
-    let headers = request.headers();
-    let auth = match authenticate(
-        &state,
-        headers,
-        &peer_ip(&request),
-        &user_agent(headers),
-        Scope::Global,
-    )
-    .await
-    {
+    let auth = match authenticate_global_request(&state, &request).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -701,16 +742,7 @@ pub(super) async fn read_platform_quotas(
     State(state): State<Arc<AppState>>,
     request: Request,
 ) -> Response {
-    let headers = request.headers();
-    let auth = match authenticate(
-        &state,
-        headers,
-        &peer_ip(&request),
-        &user_agent(headers),
-        Scope::Global,
-    )
-    .await
-    {
+    let auth = match authenticate_global_request(&state, &request).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -888,10 +920,7 @@ pub(super) async fn read_usage_list(
 ) -> Response {
     use sub2api_store::usage_list::{MAX_PAGE_SIZE, UsagePageQuery};
 
-    let headers = request.headers().clone();
-    let peer = peer_ip(&request);
-    let agent = user_agent(&headers);
-    let auth = match authenticate(&state, &headers, &peer, &agent, Scope::Heavy).await {
+    let auth = match authenticate(&state, (&request).into(), Scope::Heavy).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -965,7 +994,8 @@ pub(super) async fn read_usage_list(
     match panel.store.user_usage_page(auth.user.id, query).await {
         Ok(page_data) => {
             let language = crate::available_groups::preferred_language(
-                headers
+                request
+                    .headers()
                     .get("accept-language")
                     .and_then(|value| value.to_str().ok())
                     .unwrap_or_default(),
@@ -1029,16 +1059,7 @@ pub(super) async fn read_daily_key_usage(
         MAX_DAILY_KEY_DAYS, UsageAnalytics, UsageFilters, UsageListError,
     };
 
-    let headers = request.headers();
-    let auth = match authenticate(
-        &state,
-        headers,
-        &peer_ip(&request),
-        &user_agent(headers),
-        Scope::Heavy,
-    )
-    .await
-    {
+    let auth = match authenticate(&state, (&request).into(), Scope::Heavy).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -1151,16 +1172,7 @@ async fn read_usage_analytics(
 ) -> Response {
     use sub2api_store::usage_list::UsageAnalytics;
 
-    let headers = request.headers();
-    let auth = match authenticate(
-        state,
-        headers,
-        &peer_ip(&request),
-        &user_agent(headers),
-        Scope::Heavy,
-    )
-    .await
-    {
+    let auth = match authenticate(state, (&request).into(), Scope::Heavy).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -1250,16 +1262,7 @@ pub(super) async fn read_usage_overview(
     State(state): State<Arc<AppState>>,
     request: Request,
 ) -> Response {
-    let headers = request.headers();
-    let auth = match authenticate(
-        &state,
-        headers,
-        &peer_ip(&request),
-        &user_agent(headers),
-        Scope::Heavy,
-    )
-    .await
-    {
+    let auth = match authenticate(&state, (&request).into(), Scope::Heavy).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -1289,16 +1292,7 @@ pub(super) async fn read_batch_key_costs(
         api_key_ids: Vec<i64>,
     }
 
-    let headers = request.headers();
-    let auth = match authenticate(
-        &state,
-        headers,
-        &peer_ip(&request),
-        &user_agent(headers),
-        Scope::Heavy,
-    )
-    .await
-    {
+    let auth = match authenticate(&state, (&request).into(), Scope::Heavy).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -1352,11 +1346,9 @@ pub(super) async fn read_batch_key_costs(
 
 async fn authorize_user_error_view<'a>(
     state: &'a AppState,
-    headers: &HeaderMap,
-    peer: &str,
-    agent: &str,
+    request: AuthRequest<'_>,
 ) -> Result<(&'a Panel, i64), Response> {
-    let auth = authenticate(state, headers, peer, agent, Scope::Heavy).await?;
+    let auth = authenticate(state, request, Scope::Heavy).await?;
     let panel = state.panel.as_ref().ok_or_else(|| {
         error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1438,14 +1430,10 @@ pub(super) async fn read_usage_errors(
     State(state): State<Arc<AppState>>,
     request: Request,
 ) -> Response {
-    let headers = request.headers();
-    let (panel, user_id) =
-        match authorize_user_error_view(&state, headers, &peer_ip(&request), &user_agent(headers))
-            .await
-        {
-            Ok(authorized) => authorized,
-            Err(response) => return response,
-        };
+    let (panel, user_id) = match authorize_user_error_view(&state, (&request).into()).await {
+        Ok(authorized) => authorized,
+        Err(response) => return response,
+    };
     let args = match usage_args(&request) {
         Ok(args) => args,
         Err(message) => return handler_error(StatusCode::BAD_REQUEST, 400, message),
@@ -1469,14 +1457,10 @@ pub(super) async fn read_usage_error_detail(
 ) -> Response {
     use sub2api_store::usage_list::UsageListError;
 
-    let headers = request.headers();
-    let (panel, user_id) =
-        match authorize_user_error_view(&state, headers, &peer_ip(&request), &user_agent(headers))
-            .await
-        {
-            Ok(authorized) => authorized,
-            Err(response) => return response,
-        };
+    let (panel, user_id) = match authorize_user_error_view(&state, (&request).into()).await {
+        Ok(authorized) => authorized,
+        Err(response) => return response,
+    };
     let Some(id) = path.trim().parse::<i64>().ok().filter(|id| *id > 0) else {
         return handler_error(StatusCode::BAD_REQUEST, 400, "Invalid id");
     };
@@ -1501,16 +1485,7 @@ pub(super) async fn read_usage_detail(
 ) -> Response {
     use sub2api_store::usage_list::UsageListError;
 
-    let headers = request.headers();
-    let auth = match authenticate(
-        &state,
-        headers,
-        &peer_ip(&request),
-        &user_agent(headers),
-        Scope::Heavy,
-    )
-    .await
-    {
+    let auth = match authenticate(&state, (&request).into(), Scope::Heavy).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -1621,10 +1596,7 @@ pub(super) async fn read_group_rates(
     State(state): State<Arc<AppState>>,
     request: Request,
 ) -> Response {
-    let peer = peer_ip(&request);
-    let agent = user_agent(request.headers());
-    let headers = request.headers().clone();
-    let auth = match authenticate(&state, &headers, &peer, &agent, Scope::Global).await {
+    let auth = match authenticate_global_request(&state, &request).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -1654,10 +1626,7 @@ pub(super) async fn read_available_groups(
     request: Request,
 ) -> Response {
     use sub2api_store::available_groups::AvailableGroupError;
-    let headers = request.headers().clone();
-    let peer = peer_ip(&request);
-    let agent = user_agent(&headers);
-    let auth = match authenticate(&state, &headers, &peer, &agent, Scope::Global).await {
+    let auth = match authenticate_global_request(&state, &request).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -1674,7 +1643,8 @@ pub(super) async fn read_available_groups(
         Err(_) => return handler_error(StatusCode::INTERNAL_SERVER_ERROR, 500, "internal error"),
     };
     let language = crate::available_groups::preferred_language(
-        headers
+        request
+            .headers()
             .get("accept-language")
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default(),
@@ -1725,10 +1695,7 @@ fn escaped_key_name(name: &str) -> String {
 pub(super) async fn create_key(State(state): State<Arc<AppState>>, request: Request) -> Response {
     use std::{fmt::Write as _, time::Duration};
     use sub2api_store::key_create::{GeneratedKey, KeyCreateError};
-    let headers = request.headers().clone();
-    let peer = peer_ip(&request);
-    let agent = user_agent(&headers);
-    let auth = match authenticate(&state, &headers, &peer, &agent, Scope::Global).await {
+    let auth = match authenticate_global_request(&state, &request).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -1868,9 +1835,6 @@ pub(super) async fn read_key_list(
     request: Request,
 ) -> Response {
     use sub2api_store::key_list::{KeyListQuery, KeySort, MAX_PAGE_SIZE};
-    let headers = request.headers().clone();
-    let peer = peer_ip(&request);
-    let agent = user_agent(&headers);
     let raw = request.uri().query().unwrap_or_default();
     if raw.len() > 8192 {
         return handler_error(StatusCode::BAD_REQUEST, 400, "Query is too long");
@@ -1880,7 +1844,7 @@ pub(super) async fn read_key_list(
         args.entry(key.into_owned())
             .or_insert_with(|| value.into_owned());
     }
-    let auth = match authenticate(&state, &headers, &peer, &agent, Scope::Global).await {
+    let auth = match authenticate_global_request(&state, &request).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -1942,7 +1906,8 @@ pub(super) async fn read_key_list(
         Err(_) => return handler_error(StatusCode::INTERNAL_SERVER_ERROR, 500, "internal error"),
     };
     let language = crate::available_groups::preferred_language(
-        headers
+        request
+            .headers()
             .get("accept-language")
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default(),
@@ -1986,10 +1951,7 @@ pub(super) async fn update_key(
 ) -> Response {
     use std::time::{Duration, SystemTime};
     use sub2api_store::key_update::{KeyPatch, KeyUpdateError};
-    let headers = request.headers().clone();
-    let peer = peer_ip(&request);
-    let agent = user_agent(&headers);
-    let auth = match authenticate(&state, &headers, &peer, &agent, Scope::Global).await {
+    let auth = match authenticate_global_request(&state, &request).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -2122,10 +2084,7 @@ pub(super) async fn delete_key(
     request: Request,
 ) -> Response {
     use sub2api_store::key_delete::KeyDeleteError;
-    let headers = request.headers().clone();
-    let peer = peer_ip(&request);
-    let agent = user_agent(&headers);
-    let auth = match authenticate(&state, &headers, &peer, &agent, Scope::Global).await {
+    let auth = match authenticate_global_request(&state, &request).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -2156,10 +2115,7 @@ pub(super) async fn read_key_detail(
     request: Request,
 ) -> Response {
     use sub2api_store::key_detail::KeyDetailError;
-    let headers = request.headers().clone();
-    let peer = peer_ip(&request);
-    let agent = user_agent(&headers);
-    let auth = match authenticate(&state, &headers, &peer, &agent, Scope::Global).await {
+    let auth = match authenticate_global_request(&state, &request).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -2180,7 +2136,8 @@ pub(super) async fn read_key_detail(
         Err(_) => return handler_error(StatusCode::INTERNAL_SERVER_ERROR, 500, "internal error"),
     };
     let language = crate::available_groups::preferred_language(
-        headers
+        request
+            .headers()
             .get("accept-language")
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default(),

@@ -89,13 +89,7 @@ fn peer(request: &Request) -> String {
         .unwrap_or_default()
 }
 fn binding(peer: &str, headers: &HeaderMap) -> String {
-    let agent = headers
-        .get("user-agent")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .chars()
-        .take(512)
-        .collect::<String>();
+    let agent = crate::panel::user_agent(headers);
     session_binding_hash(peer, &agent)
 }
 fn rate(state: &AuthState, kind: &str, peer: &str, limit: usize, now: u64) -> Result<(), Response> {

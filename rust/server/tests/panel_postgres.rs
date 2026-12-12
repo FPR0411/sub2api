@@ -300,6 +300,7 @@ async fn backend_mode_and_session_binding_use_stored_settings() {
     let (status, body) = get("/api/v1/auth/me", &bound).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["code"], "SESSION_BINDING_MISMATCH");
+    f.db.execute("DELETE FROM public.audit_logs WHERE actor_user_id=$1 AND action='auth.session_binding.mismatch'", &[&id]).await.unwrap();
     set(&f, "session_binding_enabled", "false").await;
 
     // A positive configured budget admits the first authenticated request.

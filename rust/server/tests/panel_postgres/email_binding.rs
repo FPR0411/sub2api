@@ -9,6 +9,8 @@ use tokio_postgres::Row;
 
 #[path = "revoke_sessions.rs"]
 mod revoke_sessions;
+#[path = "session_binding.rs"]
+mod session_binding;
 #[path = "identity_unbind.rs"]
 mod unbind;
 #[path = "email_binding_write.rs"]

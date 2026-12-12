@@ -2,6 +2,7 @@
 mod email_binding;
 mod first_bind;
 mod sessions;
+pub use sessions::SessionMismatch;
 mod unbind;
 pub use unbind::UnbindResult;
 

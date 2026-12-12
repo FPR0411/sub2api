@@ -514,3 +514,25 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 140 passed outside the opt-in suites
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Bound access JWT mismatch — P3.22f
+
+Baseline under `backend/internal`: `server/middleware/jwt_auth.go:88-106`, `server/middleware/session_binding.go:55-103`, `server/middleware/request_metadata.go:10-25`, `service/session_binding.go:23-35`, `service/auth_service.go:1910-1917`, `service/audit_log_service.go:70-88`. The audit schema is `backend/migrations/180_audit_logs.sql:8-26`.
+
+Four HTTP assertions failed before the change. An original access JWT rejected for a changed agent left its rotated refresh usable (200 rather than 401); backend mode returned 403 before binding; an invalid byte in an otherwise equivalent agent caused a false rejection (401 rather than 200); and the audit query found zero events instead of one. The fixes apply through the common panel authentication boundary, with no new endpoint. Login, rotation and access use the same valid-UTF-8, trimmed 512-byte agent prefix. A separate login for the same account can refresh after the first family is revoked, and an MCP grant remains open. Disabled binding and unbound JWTs still work.
+
+The mismatch audit uses the signed actor, method, Go-style route template, socket address, bounded agent and status 401. Tests cover both DELETE routes, a parameterized error detail GET and a POST. No raw URL, path parameter, query, request body or authorization header is copied. The Rust write runs inline under existing store limits with a 150 ms transaction-local lock timeout, unlike the Go async queue. A table lock test verifies rejection, revocation and a subsequent successful audit after the lock is released. Audit failure emits a fixed diagnostic without credentials. No forwarded address is trusted; the full Go proxy chain and distributed family invalidation remain unverified.
+
+Local commands (`SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`):
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked email_binding::session_binding:: -- --ignored --test-threads=1  # RED: 4 behavioral failures
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 email_binding::session_binding:: backend_mode_and_session_binding_use_stored_settings  # 5 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 session_binding email_binding::revoke_sessions::  # 12 passed, including 7 new binding cases
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 104 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 140 passed outside the opt-in suites
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

@@ -46,3 +46,47 @@ pub(super) async fn revoke_grants(tx: &Transaction<'_>, id: i64) -> Result<(), P
     .map_err(read_error)?;
     Ok(())
 }
+
+/// Only signed actor fields and bounded request metadata. Never a token,
+/// query string, body, actual path parameter or forwarded address.
+pub struct SessionMismatch<'a> {
+    pub user_id: i64,
+    pub email: &'a str,
+    pub role: &'a str,
+    pub method: &'a str,
+    pub path: &'a str,
+    pub peer: &'a str,
+    pub user_agent: &'a str,
+}
+
+impl LocalStore {
+    pub async fn record_session_mismatch(
+        &self,
+        event: SessionMismatch<'_>,
+    ) -> Result<(), ProfileError> {
+        self.identity_write(async |tx| {
+            // A blocked audit table must not stall the authentication path.
+            tx.batch_execute("SET LOCAL lock_timeout='150ms'")
+                .await
+                .map_err(read_error)?;
+            tx.execute(
+                "INSERT INTO public.audit_logs(actor_user_id,actor_email,actor_role,auth_method,
+                     action,method,path,client_ip,user_agent,status_code)
+                 VALUES($1,$2,$3,'jwt','auth.session_binding.mismatch',$4,$5,$6,$7,401)",
+                &[
+                    &event.user_id,
+                    &event.email,
+                    &event.role,
+                    &event.method,
+                    &event.path,
+                    &event.peer,
+                    &event.user_agent,
+                ],
+            )
+            .await
+            .map_err(read_error)?;
+            Ok(())
+        })
+        .await
+    }
+}

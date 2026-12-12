@@ -226,9 +226,13 @@ A delivered mailbox code is consumed before rechecking address policy and passwo
 
 `POST /api/v1/auth/revoke-all-sessions` uses the authenticated subject, not a payload user ID. It clears local refresh sessions before updating MCP grants. A grant failure is visible and retryable but cannot restore the refreshes. It does not rewrite the user row, alter sign-in methods or change the credential fingerprint. Other processes do not share the local refresh state.
 
-### Next slice — P3.22f session-binding mismatch
+### Closed slice — P3.22f access-token binding mismatch
 
-Compare access-token binding failure against `server/middleware/session_binding.go:55-103`. Test that a mismatch returns 401, revokes only the affected refresh family and writes a safe security audit. Preserve legacy tokens without a binding and unrelated sessions. Do not trust arbitrary forwarding headers or conflate local revocation with distributed enforcement. Continue with the OAuth binding handshake after this guard.
+When binding is enabled, a changed peer or normalized User-Agent on a bound JWT rejects the request before backend mode and rate limiting. Only that local refresh family is revoked, including successors of the original login. A best-effort PostgreSQL audit uses the matched route, never a raw URI. A blocked audit cannot permit access or undo revocation. Direct socket peers only; shared revocation and trusted proxy processing are not covered.
+
+### Next slice — P3.22g third-party binding initiation
+
+Compare the authenticated `POST /api/v1/user/auth-identities/bind/start` request and response with the Go URL builder and Vue caller. Cover provider normalization, callback destination validation and escaping. Keep preparation separate from the browser cookie, provider redirect, callback and persistence steps. Do not claim an OAuth flow works before those steps are tested together.
 
 ## Delivery gates
 

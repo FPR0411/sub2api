@@ -3,7 +3,7 @@ use super::{BLOCKED, Binding, Row, StatusCode, Value, json, router_json_request,
 use sub2api_auth::{derived_token_version, password::PasswordWorker};
 
 const BIND: &str = "/api/v1/user/account-bindings/email";
-const PASSWORD: &str = "synthetic-mailbox-password";
+pub(super) const PASSWORD: &str = "synthetic-mailbox-password";
 const TERMS: &str = "auth_source_default_email_subscriptions";
 
 impl Binding {

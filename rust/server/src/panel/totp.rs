@@ -1,4 +1,4 @@
-use super::{Authenticated, Scope, authenticate, peer_ip, user_agent};
+use super::{Authenticated, authenticate_global_request};
 use crate::{
     AppState, auth_http,
     email_verification::{EmailError, SMTP_KEYS, Smtp, email_error},
@@ -28,16 +28,7 @@ pub(crate) async fn read_totp_status(
     State(state): State<Arc<AppState>>,
     request: Request,
 ) -> Response {
-    let headers = request.headers();
-    let auth = match authenticate(
-        &state,
-        headers,
-        &peer_ip(&request),
-        &user_agent(headers),
-        Scope::Global,
-    )
-    .await
-    {
+    let auth = match authenticate_global_request(&state, &request).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -59,16 +50,7 @@ pub(crate) async fn read_totp_verification_method(
     State(state): State<Arc<AppState>>,
     request: Request,
 ) -> Response {
-    let headers = request.headers();
-    let auth = match authenticate(
-        &state,
-        headers,
-        &peer_ip(&request),
-        &user_agent(headers),
-        Scope::Global,
-    )
-    .await
-    {
+    let auth = match authenticate_global_request(&state, &request).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -185,7 +167,7 @@ pub(crate) async fn send_totp_code(
     State(state): State<Arc<AppState>>,
     request: Request,
 ) -> Response {
-    let auth = match super::authenticate_global_request(&state, &request).await {
+    let auth = match authenticate_global_request(&state, &request).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -225,7 +207,7 @@ pub(crate) async fn start_totp_setup(
     State(state): State<Arc<AppState>>,
     request: Request,
 ) -> Response {
-    let auth = match super::authenticate_global_request(&state, &request).await {
+    let auth = match authenticate_global_request(&state, &request).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -279,7 +261,7 @@ struct EnableRequest {
 }
 
 pub(crate) async fn enable_totp(State(state): State<Arc<AppState>>, request: Request) -> Response {
-    let auth = match super::authenticate_global_request(&state, &request).await {
+    let auth = match authenticate_global_request(&state, &request).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -341,7 +323,7 @@ pub(crate) async fn enable_totp(State(state): State<Arc<AppState>>, request: Req
 }
 
 pub(crate) async fn disable_totp(State(state): State<Arc<AppState>>, request: Request) -> Response {
-    let auth = match super::authenticate_global_request(&state, &request).await {
+    let auth = match authenticate_global_request(&state, &request).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -394,7 +376,7 @@ fn step_up_key(auth: &Authenticated) -> Option<(StepUpKey, &str)> {
 }
 
 pub(crate) async fn step_up(State(state): State<Arc<AppState>>, request: Request) -> Response {
-    let auth = match super::authenticate_global_request(&state, &request).await {
+    let auth = match authenticate_global_request(&state, &request).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };

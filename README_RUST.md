@@ -46,6 +46,8 @@ cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignor
 
 主动撤销全部会话时，使用当前账号的访问令牌调用 `POST /api/v1/auth/revoke-all-sessions`，无需请求体。接口先清除该账号在当前进程的刷新会话，再撤销数据库中的 MCP 授权。若第二步失败，接口返回 500，已清除的刷新会话不会恢复，可重试撤销。该操作不解绑身份、不修改密码，也不会让已有访问令牌立即失效；客户端应清除本地登录凭据并重新登录。
 
+开启 `session_binding_enabled` 后，面板会核对已绑定访问令牌的连接 IP 和 User-Agent。指纹不符时返回 `401 SESSION_BINDING_MISMATCH`，只撤销本进程中该次登录及其轮换产生的刷新令牌，不影响其他登录和 MCP 授权。接口会尝试记录 `auth.session_binding.mismatch` 安全事件；审计写入失败不会放行请求。没有绑定指纹的旧令牌仍按原规则校验。目前只使用直接连接地址，不信任客户端提供的转发头，尚未实现完整的可信代理配置。
+
 `POST /api/v1/user/totp/setup` 校验身份后返回五分钟有效的设置会话和验证器链接。`POST /api/v1/user/totp/enable` 验证动态码后，在同一事务保存加密密钥、启用状态和成功审计。`POST /api/v1/user/totp/disable` 校验身份后清除加密密钥和启用时间，并记录成功审计，账号随后可用密码登录。
 
 启用邮箱验证时，普通账号通过 `POST /api/v1/user/totp/send-code` 向当前邮箱申请验证码，用于设置或停用 TOTP。验证码在当前进程中保存 15 分钟，60 秒内不能重复发送，第五次错误后需重新申请。管理员设置和停用 TOTP 时使用密码。实验版读取 PostgreSQL 的 `smtp_*` 设置，仅支持无认证、无 TLS 的数字回环地址，用于本地 SMTP 测试。
