@@ -599,18 +599,29 @@ pub(super) async fn refresh(State(state): State<Arc<AppState>>, request: Request
     }
 }
 pub(super) async fn logout(State(state): State<Arc<AppState>>, request: Request) -> Response {
-    // OAuth pending-session consumption/cookie cleanup is not implemented. Do not
-    // silently claim those sessions were revoked when a browser presents them.
-    if request.headers().contains_key("cookie") {
-        return failure(
+    use crate::panel::bind_cookie;
+    let secure = bind_cookie::secure(&request);
+    let pending = bind_cookie::pending_logout(request.headers());
+    let mut response = logout_refresh(&state, request, pending).await;
+    bind_cookie::clear(&mut response, secure);
+    response
+}
+
+async fn logout_refresh(state: &AppState, request: Request, pending: bool) -> Response {
+    let unsupported = || {
+        failure(
             StatusCode::NOT_IMPLEMENTED,
             "OAUTH_LOGOUT_UNSUPPORTED",
             "OAuth logout is unsupported in this build",
-        );
-    }
+        )
+    };
     let req: RefreshRequest = body(request).await.unwrap_or_default();
     let Some(panel) = state.panel.as_ref() else {
-        return unavailable();
+        return if pending {
+            unsupported()
+        } else {
+            unavailable()
+        };
     };
     if let Some(token) = req.refresh_token.filter(|s| !s.is_empty())
         && matches!(
@@ -619,6 +630,11 @@ pub(super) async fn logout(State(state): State<Arc<AppState>>, request: Request)
         )
     {
         return unavailable();
+    }
+    // Do not claim that an unfinished provider session was consumed, but
+    // never let that stop logout from burning the supplied local refresh.
+    if pending {
+        return unsupported();
     }
     success(json!({"message":"Logged out successfully"}))
 }

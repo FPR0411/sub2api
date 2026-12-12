@@ -40,7 +40,9 @@ cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignor
 
 收到验证码后，通过 `POST /api/v1/user/account-bindings/email` 提交 `email`、`verify_code` 和 `password`。从第三方占位邮箱首次绑定真实邮箱时设置密码；已有真实邮箱时，换绑必须提供当前密码。验证码校验通过即消耗，之后若密码不正确或邮箱策略不允许，需要重新申请。邮箱、密码哈希、身份记录、适用的首次绑定奖励和成功审计一起提交。换绑不会重复发放奖励。成功后接口返回新资料，旧访问令牌失效，当前进程会清除该用户的刷新会话，请用新邮箱重新登录。
 
-`POST /api/v1/user/auth-identities/bind/start` 仅生成第三方绑定地址。登录后提交 `provider`（`linuxdo`、`oidc`、`wechat` 或 `dingtalk`）和可选的 `redirect_to`，默认返回路径为 `/settings/profile`。接口不会写入身份、设置 Cookie 或访问第三方。原 Vue 页面自行拼接地址，另外请求绑定 Cookie；这部分和第三方授权回调尚未接入。
+`POST /api/v1/user/auth-identities/bind/start` 仅生成第三方绑定地址。登录后提交 `provider`（`linuxdo`、`oidc`、`wechat` 或 `dingtalk`）和可选的 `redirect_to`，默认返回路径为 `/settings/profile`。接口不会写入身份、设置 Cookie 或访问第三方。原 Vue 页面自行拼接地址。
+
+Vue 实际调用的 `POST /api/v1/auth/oauth/bind-token` 已接入。通过鉴权后返回空的 204 响应，并设置仅限 `/api/v1/auth/oauth` 路径的 HttpOnly Cookie，有效期 10 分钟。退出登录会主动清除它。如果请求还携带未支持的 OAuth 状态，仍会撤销提交的本地刷新令牌，并返回 501。第三方授权跳转、回调和实际绑定尚未实现。
 
 已登录用户可通过 `DELETE /api/v1/user/account-bindings/{provider}` 解绑 LinuxDo、OIDC、微信或钉钉。不能通过该接口删除邮箱，也不能移除最后一种登录方式。第三方注册账号显示了邮箱，不代表一定能用邮箱登录。重复解绑已不存在的身份只返回当前资料，不会撤销新会话。
 

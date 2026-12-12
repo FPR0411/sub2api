@@ -43,7 +43,7 @@ async fn send(
 }
 
 impl Binding {
-    async fn bound_login(&self, agent: &[u8]) -> (StatusCode, Value) {
+    pub(super) async fn bound_login(&self, agent: &[u8]) -> (StatusCode, Value) {
         send(
             &self.app,
             LOGIN,
@@ -53,7 +53,7 @@ impl Binding {
         )
         .await
     }
-    async fn take_events(&self) -> Vec<Row> {
+    pub(super) async fn take_events(&self) -> Vec<Row> {
         self.f.db.query(
             "DELETE FROM public.audit_logs WHERE actor_user_id=$1 AND action='auth.session_binding.mismatch'
              RETURNING actor_email,actor_role,auth_method,method,path,status_code,client_ip,user_agent,
@@ -61,7 +61,7 @@ impl Binding {
             &[&self.id],
         ).await.unwrap()
     }
-    async fn rotate_bound(&self, login: &Value) -> (StatusCode, Value) {
+    pub(super) async fn rotate_bound(&self, login: &Value) -> (StatusCode, Value) {
         send(
             &self.app,
             REFRESH,

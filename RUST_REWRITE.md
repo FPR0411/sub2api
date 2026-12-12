@@ -234,9 +234,13 @@ When binding is enabled, a changed peer or normalized User-Agent on a bound JWT 
 
 `POST /api/v1/user/auth-identities/bind/start` returns a local browser GET URL for four providers. The profile uses the same builder. It does not set a cookie, start a provider request, create pending state or bind an identity. The route returns a URL even when an identity already exists. The current Vue client builds its own URL and uses the separate cookie endpoint below.
 
-### Next slice — P3.22h OAuth binding cookie lifecycle
+### Closed slice — P3.22h OAuth binding cookie lifecycle
 
-Check `POST /api/v1/auth/oauth/bind-token`, the no-content response, cookie scope, expiry, secure transport semantics, and clearing on logout against Go and Vue. Require current JWT authentication before issuing anything and keep credentials out of URLs, responses other than the protected cookie, audit and logs. Check mixed proxy and direct traffic explicitly. Provider GET, one-time consumption, callback and identity writes are separate acceptance steps.
+`POST /api/v1/auth/oauth/bind-token` hands a verified access JWT to the browser via a scoped ten-minute HttpOnly cookie and an empty 204. Logout expires that cookie regardless of the incoming path and still revokes the submitted local refresh if other OAuth state is unsupported. No provider GET, callback, account binding or full browser acceptance yet.
+
+### Next slice — P3.22i pending OAuth logout
+
+Compare `consumePendingOAuthSessionOnLogout` and `clearOAuthLogoutCookies` with existing PostgreSQL rows. Test browser-key matching, expiration of both session and completion code, atomic consumption under contention, sanitizing the stored completion response, replay, and the exact cookie paths on logout. Preserve explicit failure for unsupported state. Do not start live provider traffic. Provider GET, handoff consumption, callback and identity persistence follow separately.
 
 ## Delivery gates
 

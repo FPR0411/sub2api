@@ -558,3 +558,29 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 140 passed outside the opt-in suites
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## OAuth binding cookie and local logout — P3.22h
+
+References under `backend/internal`: `server/routes/auth.go:251-260`, `handler/auth_linuxdo_oauth.go:33-41,1012-1018,1064-1086,1166-1184`, `handler/auth_linuxdo_oauth_test.go:316-335`, `handler/auth_handler.go:722-742`, `handler/auth_oauth_pending_flow.go:1480-1531`, `handler/auth_oauth_logout_test.go:15-68`. Vue posts without a body in `frontend/src/api/auth.ts:317-322` before navigating in `frontend/src/api/user.ts`. These are synthetic Axum requests against a disposable local database, not a browser test.
+
+The initial five tests failed on three missing-route 404s and two absent deletion headers. A real password login now yields a usable handoff: only the authenticated bearer is copied into `oauth_bind_access_token`, not a request cookie or body field. A validated unpadded compact JWT already uses unreserved URL characters. The 204 has no body or Location. The header is marked sensitive, with no Domain, `Path=/api/v1/auth/oauth`, `Max-Age=600`, `HttpOnly` and `SameSite=Lax`. Bad, absent, backend-blocked, stale or mismatched credentials cannot issue a cookie. A changed fingerprint also revokes the bound refresh and records the route without credentials. The first mismatch fixture omitted both socket and User-Agent, which deliberately bypasses the check in Go (`server/middleware/session_binding.go:74-77`). Supplying a different socket and agent exercised rejection without changing the shared guard.
+
+The experimental panel still listens only on loopback HTTP. HTTPS in the URI or any forwarded protocol entry may add Secure, including repeated or comma-separated hints; none can disable it, authenticate a user, set the domain or override the peer. Go checks TLS or one trimmed forwarded value. This is not a production TLS or trusted-proxy implementation. Browser cookie-size limits and real navigation have not been verified.
+
+`/auth/logout` is outside the binding cookie path. It sends the deletion with the original scope and `Max-Age=0` even without an incoming cookie. Ordinary preferences and binding cookies no longer block local logout. A regression test caught an overly broad name match returning 501 for unrelated preferences; exact comparison uses the 31 other OAuth state names from the baseline, across all Cookie headers. When they are supplied the submitted local refresh is still revoked and the binding cookie expired, but 501 remains explicit. This does not consume pending database state or expire the other 22 cookies cleared by Go. The Go and Rust route comparison increased mounted coverage from 49 to 50 of 743 patterns; no provider GET or callback was added.
+
+Local commands (`SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`):
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked email_binding::bind_cookie:: -- --ignored --test-threads=1  # RED: 5 failures
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 email_binding::bind_cookie:: email_binding::revoke_sessions::  # 9 passed
+cargo test -p sub2api-server --test auth_http --offline --locked logout  # 1 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 email_binding::bind_cookie::  # RED after fixing the fixture: 6 passed, 1 preference misclassification
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 email_binding::bind_cookie:: email_binding::session_binding:: email_binding::revoke_sessions:: email_binding::identity_start::  # 23 passed
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 116 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 140 passed outside the opt-in suites
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

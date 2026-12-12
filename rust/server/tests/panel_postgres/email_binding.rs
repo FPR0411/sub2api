@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_postgres::Row;
 
+#[path = "bind_cookie.rs"]
+mod bind_cookie;
 #[path = "identity_start.rs"]
 mod identity_start;
 #[path = "revoke_sessions.rs"]
