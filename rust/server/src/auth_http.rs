@@ -862,6 +862,14 @@ struct SendVerificationRequest {
     email: String,
 }
 
+async fn verification_recipient(request: Request) -> Result<String, Response> {
+    let SendVerificationRequest { email } = body(request).await?;
+    if !valid_email(&email) || !valid_address(&email) {
+        return Err(bad_request("Invalid request: a valid email is required"));
+    }
+    Ok(email)
+}
+
 pub(super) async fn send_verification_code(
     State(state): State<Arc<AppState>>,
     request: Request,
@@ -887,10 +895,7 @@ async fn send_registration_code(panel: &Panel, request: Request) -> Result<(), R
         5,
         clock()?,
     )?;
-    let SendVerificationRequest { email } = body(request).await?;
-    if !valid_email(&email) || !valid_address(&email) {
-        return Err(bad_request("Invalid request: a valid email is required"));
-    }
+    let email = verification_recipient(request).await?;
     if let Some(response) = registration_captcha_error(&settings) {
         return Err(response);
     }
@@ -900,6 +905,45 @@ async fn send_registration_code(panel: &Panel, request: Request) -> Result<(), R
         .await
         .map_err(|_| unavailable())?;
     check_registration_address(panel, &policy, &email).await?;
+    send_mailbox_code(panel, &repository, &email).await
+}
+
+pub(super) async fn send_binding_code(
+    panel: &Panel,
+    user: &Identity,
+    request: Request,
+) -> Result<(), Response> {
+    let email = verification_recipient(request).await?.to_ascii_lowercase();
+    check_reserved_email(&email)?;
+    // Binding checks the strict policy before ownership. It does not open
+    // signup or consume the registrable-domain exception for new accounts.
+    let repository = registration_settings(panel)?;
+    let settings = repository
+        .get_many(&[
+            "registration_email_blacklist",
+            "registration_email_suffix_whitelist",
+        ])
+        .await
+        .map_err(|_| unavailable())?;
+    if let Some(allowed) = unmet_suffix_allowlist(&settings, &email)? {
+        return Err(suffix_not_allowed(&allowed));
+    }
+    if panel
+        .store
+        .binding_email_conflicts(user, &email)
+        .await
+        .map_err(registration_error)?
+    {
+        return Err(registration_error(RegistrationError::ExistingEmail));
+    }
+    send_mailbox_code(panel, &repository, &email).await
+}
+
+async fn send_mailbox_code(
+    panel: &Panel,
+    repository: &SettingsRepository<'_>,
+    email: &str,
+) -> Result<(), Response> {
     let smtp_settings = repository
         .get_many(SMTP_KEYS)
         .await
@@ -907,7 +951,7 @@ async fn send_registration_code(panel: &Panel, request: Request) -> Result<(), R
     let smtp = Smtp::from_settings(&smtp_settings).map_err(email_error)?;
     panel
         .email_verification
-        .send_registration(smtp, &email, clock()?)
+        .send_mailbox(smtp, email, clock()?)
         .await
         .map_err(email_error)
 }
@@ -920,6 +964,10 @@ fn check_registration_open(settings: &SettingsValues, email: &str) -> Result<(),
             "registration is currently disabled",
         ));
     }
+    check_reserved_email(email)
+}
+
+fn check_reserved_email(email: &str) -> Result<(), Response> {
     let email = email.to_ascii_lowercase();
     if [
         "@linuxdo-connect.invalid",
@@ -969,6 +1017,26 @@ async fn check_registration_address(
     {
         return Err(registration_error(RegistrationError::ExistingEmail));
     }
+    let Some(whitelist) = unmet_suffix_allowlist(settings, email)? else {
+        return Ok(None);
+    };
+    if settings.get("registration_email_domain_quota_enabled") == Some("true") {
+        return panel
+            .store
+            .check_registration_domain(email)
+            .await
+            .map(Some)
+            .map_err(registration_error);
+    }
+    Err(suffix_not_allowed(&whitelist))
+}
+
+// Return the configured allowlist only for an address outside it. The caller
+// determines whether a signup quota can make an exception.
+fn unmet_suffix_allowlist(
+    settings: &SettingsValues,
+    email: &str,
+) -> Result<Option<Vec<String>>, Response> {
     let string_list = |key| -> Result<Vec<String>, Response> {
         let value = settings.get(key).unwrap_or_default().trim();
         if value.is_empty() {
@@ -1013,19 +1081,15 @@ async fn check_registration_address(
     }) {
         return Ok(None);
     }
-    if settings.get("registration_email_domain_quota_enabled") == Some("true") {
-        return panel
-            .store
-            .check_registration_domain(email)
-            .await
-            .map(Some)
-            .map_err(registration_error);
-    }
-    Err((StatusCode::BAD_REQUEST, Json(json!({
+    Ok(Some(whitelist))
+}
+
+fn suffix_not_allowed(whitelist: &[String]) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({
         "code":400,"reason":"EMAIL_SUFFIX_NOT_ALLOWED",
         "message":format!("email suffix is not allowed, allowed suffixes: {}", whitelist.join(", ")),
         "metadata":{"allowed_suffixes":whitelist.join(","),"allowed_suffix_count":whitelist.len().to_string()}
-    }))).into_response())
+    }))).into_response()
 }
 
 async fn register_password(panel: &Panel, request: Request) -> Result<Value, Response> {
@@ -1092,7 +1156,7 @@ async fn register_password(panel: &Panel, request: Request) -> Result<Value, Res
             })?;
         panel
             .email_verification
-            .verify_registration(&input.email, code, clock()?)
+            .verify_mailbox(&input.email, code, clock()?)
             .map_err(email_error)?;
     }
     let signup = repository

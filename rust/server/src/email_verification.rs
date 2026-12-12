@@ -39,13 +39,14 @@ struct Entry {
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum CodeKey {
     Totp(i64),
-    Registration(String),
+    // Registration and identity binding use the same exact mailbox code in Go.
+    Mailbox(String),
 }
 
-fn registration_key(email: &str) -> CodeKey {
+fn mailbox_key(email: &str) -> CodeKey {
     // The mailbox must be the same address that received the code. Alias
     // normalization belongs to duplicate detection, not proof of ownership.
-    CodeKey::Registration(email.to_ascii_lowercase())
+    CodeKey::Mailbox(email.to_ascii_lowercase())
 }
 
 pub(super) struct EmailVerification {
@@ -75,13 +76,13 @@ impl EmailVerification {
             .await
     }
 
-    pub async fn send_registration(
+    pub async fn send_mailbox(
         &self,
         smtp: Smtp,
         recipient: &str,
         now: u64,
     ) -> Result<(), EmailError> {
-        self.send_code(registration_key(recipient), 0, smtp, recipient, now)
+        self.send_code(mailbox_key(recipient), 0, smtp, recipient, now)
             .await
     }
 
@@ -131,7 +132,7 @@ impl EmailVerification {
             .keys()
             .filter(|candidate| match key {
                 CodeKey::Totp(_) => matches!(candidate, CodeKey::Totp(_)),
-                CodeKey::Registration(_) => matches!(candidate, CodeKey::Registration(_)),
+                CodeKey::Mailbox(_) => matches!(candidate, CodeKey::Mailbox(_)),
             })
             .count();
         if entries >= MAX_CODES && !codes.contains_key(key) {
@@ -168,13 +169,8 @@ impl EmailVerification {
         self.verify_code(&CodeKey::Totp(user_id), version, code, now)
     }
 
-    pub fn verify_registration(
-        &self,
-        recipient: &str,
-        code: &str,
-        now: u64,
-    ) -> Result<(), EmailError> {
-        self.verify_code(&registration_key(recipient), 0, code, now)
+    pub fn verify_mailbox(&self, recipient: &str, code: &str, now: u64) -> Result<(), EmailError> {
+        self.verify_code(&mailbox_key(recipient), 0, code, now)
     }
 
     fn verify_code(

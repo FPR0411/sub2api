@@ -305,6 +305,34 @@ async fn authenticate(
     })
 }
 
+fn authenticate_global_request<'a>(
+    state: &'a AppState,
+    request: &Request,
+) -> impl Future<Output = Result<Authenticated, Response>> + Send + use<'a> {
+    let headers = request.headers().clone();
+    let peer = peer_ip(request);
+    let agent = user_agent(&headers);
+    async move { authenticate(state, &headers, &peer, &agent, Scope::Global).await }
+}
+
+pub(super) async fn send_email_binding_code(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    let auth = match authenticate_global_request(&state, &request).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let panel = state.panel.as_ref().expect("authentication requires panel");
+    match crate::auth_http::send_binding_code(panel, &auth.user, request).await {
+        Ok(()) => Json(serde_json::json!({
+            "code":0, "message":"success", "data":{"message":"Verification code sent successfully"}
+        }))
+        .into_response(),
+        Err(response) => response,
+    }
+}
+
 /// Headers are checked before any database work so an unauthenticated request
 /// never reveals whether a database is reachable.
 pub(super) async fn read_profile(State(state): State<Arc<AppState>>, request: Request) -> Response {

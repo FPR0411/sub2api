@@ -210,9 +210,13 @@ After subscription and quota defaults, a password signup initializes its own aff
 
 An existing email identity with source `auth_service_dual_write` can receive an unclaimed first-bind grant at completed login. Login backfill, another owner's identity and pending TOTP do not qualify. The unique claim, additive balance and concurrency, and every subscription commit together. A failed grant leaves login activity intact. This does not implement new identity binding.
 
-### Next slice — P3.22b authenticated email binding codes
+### Closed slice — P3.22b authenticated email binding codes
 
-Check `POST /api/v1/user/account-bindings/email/send-code` against the Go handler and Vue form. Test authentication, address policy, same-owner aliases, another user's inbox, cooldown and loopback SMTP delivery. Keep the actual bind, change of credentials and revocation in the following transaction slice.
+`POST /api/v1/user/account-bindings/email/send-code` authenticates the user before parsing the body. It checks the strict address policy and live account ownership before sending a loopback email. Aliases are folded for conflict detection, not for delivery or cooldown. Codes share the process-local registration mailbox store. Sending does not reserve or replace an address.
+
+### Next slice — P3.22c authenticated email binding and replacement
+
+Test `POST /api/v1/user/account-bindings/email` with a delivered code and distinguish initial password setup from current password verification. Recheck credentials and inbox ownership under lock. Replace the owned email identity, update credentials and apply any first-bind defaults atomically. Check rollback, token/session invalidation and the returned Vue profile. Do not treat local revocation as distributed session support.
 
 ## Delivery gates
 

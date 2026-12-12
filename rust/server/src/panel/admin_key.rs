@@ -1,7 +1,4 @@
-use super::{
-    error,
-    totp::{authenticate_totp_request, require_step_up},
-};
+use super::{authenticate_global_request, error, totp::require_step_up};
 use crate::AppState;
 use axum::{
     Json,
@@ -41,7 +38,7 @@ pub(crate) async fn revoke_legacy_admin_key(
             "仅 JWT 管理员可管理密钥",
         );
     }
-    let auth = match authenticate_totp_request(&state, &request).await {
+    let auth = match authenticate_global_request(&state, &request).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };

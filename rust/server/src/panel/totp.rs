@@ -132,16 +132,6 @@ fn version(auth: &Authenticated) -> i64 {
     derived_token_version(&auth.user.email, auth.user.password_hash.expose_secret(), 0)
 }
 
-pub(super) fn authenticate_totp_request<'a>(
-    state: &'a AppState,
-    request: &Request,
-) -> impl Future<Output = Result<Authenticated, Response>> + Send + use<'a> {
-    let headers = request.headers().clone();
-    let peer = peer_ip(request);
-    let agent = user_agent(&headers);
-    async move { authenticate(state, &headers, &peer, &agent, Scope::Global).await }
-}
-
 #[derive(Deserialize)]
 struct VerificationRequest {
     password: Option<String>,
@@ -195,7 +185,7 @@ pub(crate) async fn send_totp_code(
     State(state): State<Arc<AppState>>,
     request: Request,
 ) -> Response {
-    let auth = match authenticate_totp_request(&state, &request).await {
+    let auth = match super::authenticate_global_request(&state, &request).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -235,7 +225,7 @@ pub(crate) async fn start_totp_setup(
     State(state): State<Arc<AppState>>,
     request: Request,
 ) -> Response {
-    let auth = match authenticate_totp_request(&state, &request).await {
+    let auth = match super::authenticate_global_request(&state, &request).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -289,7 +279,7 @@ struct EnableRequest {
 }
 
 pub(crate) async fn enable_totp(State(state): State<Arc<AppState>>, request: Request) -> Response {
-    let auth = match authenticate_totp_request(&state, &request).await {
+    let auth = match super::authenticate_global_request(&state, &request).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -351,7 +341,7 @@ pub(crate) async fn enable_totp(State(state): State<Arc<AppState>>, request: Req
 }
 
 pub(crate) async fn disable_totp(State(state): State<Arc<AppState>>, request: Request) -> Response {
-    let auth = match authenticate_totp_request(&state, &request).await {
+    let auth = match super::authenticate_global_request(&state, &request).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -404,7 +394,7 @@ fn step_up_key(auth: &Authenticated) -> Option<(StepUpKey, &str)> {
 }
 
 pub(crate) async fn step_up(State(state): State<Arc<AppState>>, request: Request) -> Response {
-    let auth = match authenticate_totp_request(&state, &request).await {
+    let auth = match super::authenticate_global_request(&state, &request).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };

@@ -420,3 +420,24 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 138 passed, opt-in suites excluded
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Authenticated email binding codes — P3.22b
+
+Reference: `backend/internal/server/routes/user.go:24,43`, `handler/user_handler.go:246-248,350-375`, `service/auth_email_binding.go:95-181`, `service/auth_service.go:1209-1229`, `service/email_service.go:328-383`. The Vue form sends `{email}` via `frontend/src/api/user.ts:100-102` and does not expect the signup countdown. These are source comparisons and local Rust HTTP tests, not a browser run.
+
+Before mounting `POST /api/v1/user/account-bindings/email/send-code`, the four new cases saw 404 rather than 401 or 200, or no `EMAIL_BLOCKED` reason. They passed after the handler was added. A fifth case checks a Googlemail address under a Gmail dot/plus variant: the conflict returns 409 without opening an SMTP connection. The remaining checks cover authentication before body parsing, backend mode, invalid and oversized bodies, reserved domains, blacklist and strict suffix precedence even with signup quotas enabled, exact conflicts on an owner's alias, soft deletion, malformed policy and non-loopback SMTP rejection.
+
+The loopback fixture receives a six-digit message for the exact lowercased address while signup and email verification are disabled and the signup CAPTCHA switch is on. A different alias is a distinct delivery address. Signup and binding share a 60-second cooldown and a 15-minute process-local code; TOTP has its own key. The success envelope contains no code or countdown. Neither credentials nor email identities change. Rust accepts a conservative ASCII subset and fails closed on malformed policy. Distributed storage, remote mail, localization and the bind write remain open.
+
+Commands ran with `SUB2API_LOCAL_DB_TESTS=1` and `CARGO_BUILD_JOBS=2`. The two PostgreSQL suites ran serially on the guarded disposable database. The router method/path count increased from 44 to 45 excluding `/readyz`.
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked email_binding:: -- --ignored --test-threads=1  # RED 4 failed, then GREEN 4 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 email_binding:: public_registration_verification totp_email_verification totp_step_up_protects password_registration_checks  # 9 passed
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 80 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 138 passed, opt-in suites excluded
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

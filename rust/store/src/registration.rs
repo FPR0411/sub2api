@@ -183,6 +183,36 @@ impl LocalStore {
         .await
     }
 
+    /// Read-only preflight. The binding write must check ownership again
+    /// under lock: a delivered message never reserves an address.
+    pub async fn binding_email_conflicts(
+        &self,
+        owner: &Identity,
+        email: &str,
+    ) -> Result<bool, RegistrationError> {
+        if email.is_empty() || email.len() > 255 || email.contains('\0') {
+            return Err(RegistrationError::InvalidInput);
+        }
+        if registration_inbox(&owner.email) != registration_inbox(email) {
+            return self.registration_email_exists(email).await;
+        }
+        // A variant of the current inbox is allowed unless its exact address
+        // belongs to another live account (possible with legacy aliases).
+        let normalized = normalize_email(email);
+        self.registration_read(async |tx| {
+            let row = tx
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM public.users WHERE deleted_at IS NULL
+                     AND lower(trim(email))=$1 AND id<>$2)",
+                    &[&normalized, &owner.id],
+                )
+                .await
+                .map_err(database_error)?;
+            Ok(row.try_get(0).map_err(database_error)?)
+        })
+        .await
+    }
+
     pub async fn invitation_status<'a>(
         &self,
         code: &'a str,

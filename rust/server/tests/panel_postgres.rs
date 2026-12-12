@@ -2547,6 +2547,8 @@ async fn public_registration_verification_checks_delivery_and_consumes_the_code_
     assert_eq!(rows[0].get::<_, &str>(1), email);
 }
 
+#[path = "panel_postgres/email_binding.rs"]
+mod email_binding;
 #[path = "panel_postgres/first_bind.rs"]
 mod first_bind;
 #[path = "panel_postgres/invitations.rs"]

@@ -78,6 +78,10 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
         .route("/api/v1/user", put(panel::update_profile))
         .route("/api/v1/user/password", put(panel::change_password))
         .route(
+            "/api/v1/user/account-bindings/email/send-code",
+            post(panel::send_email_binding_code),
+        )
+        .route(
             "/api/v1/user/platform-quotas",
             get(panel::read_platform_quotas),
         )
