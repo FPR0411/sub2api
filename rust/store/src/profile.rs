@@ -1,6 +1,7 @@
 //! Internal bounded avatar/auth-identity records, never public serialization.
 mod email_binding;
 mod first_bind;
+mod sessions;
 mod unbind;
 pub use unbind::UnbindResult;
 

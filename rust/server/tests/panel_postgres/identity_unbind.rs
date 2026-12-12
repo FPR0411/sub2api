@@ -15,7 +15,7 @@ impl Binding {
         )
         .await
     }
-    async fn refresh_after(&self, login: &Value) -> (StatusCode, Value) {
+    pub(super) async fn refresh_after(&self, login: &Value) -> (StatusCode, Value) {
         router_json_request(
             self.app.clone(),
             "POST",
@@ -31,7 +31,7 @@ impl Binding {
              VALUES($1,$2,$3,$4) RETURNING id", &[&id,&provider,&key,&format!("{}-{id}-{key}",self.f.prefix)],
         ).await.unwrap().get(0)
     }
-    async fn grant(&self, id: i64, scope: &str) -> String {
+    pub(super) async fn grant(&self, id: i64, scope: &str) -> String {
         let grant = format!("test-unbind-{id}-{scope}");
         self.f.db.execute(
             "INSERT INTO public.mcp_oauth_grants(id,client_id,client_name,user_id,token_version,resource,scope,created_at,expires_at)
@@ -40,7 +40,7 @@ impl Binding {
         ).await.unwrap();
         grant
     }
-    async fn open_grants(&self, id: i64) -> i64 {
+    pub(super) async fn open_grants(&self, id: i64) -> i64 {
         self.f.db.query_one("SELECT count(*) FROM public.mcp_oauth_grants WHERE user_id=$1 AND revoked_at IS NULL", &[&id]).await.unwrap().get(0)
     }
     async fn finish_unbind(self) {

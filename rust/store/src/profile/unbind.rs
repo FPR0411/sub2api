@@ -77,18 +77,7 @@ async fn remove(
     provider: &str,
 ) -> Result<UnbindResult, ProfileError> {
     let id = authenticated.id;
-    tx.query_opt(
-        "SELECT id FROM public.users WHERE id=$1 AND email=$2 AND password_hash=$3
-         AND status='active' AND deleted_at IS NULL FOR UPDATE",
-        &[
-            &id,
-            &authenticated.email,
-            &authenticated.password_hash.expose_secret(),
-        ],
-    )
-    .await
-    .map_err(read_error)?
-    .ok_or(ProfileError::CredentialsChanged)?;
+    super::sessions::lock_owner(tx, authenticated).await?;
     // Read only AFTER acquiring the owner lock. FK checks block new children;
     // lock existing rows too so size checks and content reads stay consistent.
     let sentinel = (MAX_PROFILE_IDENTITIES + 1) as i64;
@@ -141,15 +130,7 @@ async fn remove(
         if deleted != count as u64 {
             return Err(ProfileError::CredentialsChanged);
         }
-        // All current grants, including admin scope. Do not erase credential
-        // digests or rewrite earlier revocation timestamps.
-        tx.execute(
-            "UPDATE public.mcp_oauth_grants SET revoked_at=statement_timestamp()
-             WHERE user_id=$1 AND revoked_at IS NULL",
-            &[&id],
-        )
-        .await
-        .map_err(read_error)?;
+        super::sessions::revoke_grants(tx, id).await?;
         extras
             .identities
             .retain(|record| record.provider_type != provider);

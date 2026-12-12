@@ -36,7 +36,11 @@ impl Binding {
     }
 
     pub(super) async fn password_login(&self) -> (StatusCode, Value) {
-        self.login(&self.email, PASSWORD).await
+        self.password_login_as(&self.email).await
+    }
+
+    pub(super) async fn password_login_as(&self, email: &str) -> (StatusCode, Value) {
+        self.login(email, PASSWORD).await
     }
 
     async fn login(&self, email: &str, password: &str) -> (StatusCode, Value) {

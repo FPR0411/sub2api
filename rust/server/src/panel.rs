@@ -315,6 +315,31 @@ fn authenticate_global_request<'a>(
     async move { authenticate(state, &headers, &peer, &agent, Scope::Global).await }
 }
 
+pub(super) async fn revoke_all_sessions(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    let auth = match authenticate_global_request(&state, &request).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let panel = state.panel.as_ref().expect("authentication requires panel");
+    // Like Go, revoke local sessions first. A failed MCP update must be
+    // visible to the caller and cannot bring those refreshes back to life.
+    let local = panel.auth_state.revoke_user(auth.user.id);
+    let grants = panel.store.revoke_user_grants(&auth.user).await;
+    if local.is_err() || grants.is_err() {
+        return handler_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            500,
+            "Failed to revoke sessions",
+        );
+    }
+    crate::auth_http::success(serde_json::json!({
+        "message":"All sessions have been revoked. Please log in again."
+    }))
+}
+
 pub(super) async fn unbind_identity(
     State(state): State<Arc<AppState>>,
     provider: Result<Path<String>, axum::extract::rejection::PathRejection>,

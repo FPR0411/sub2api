@@ -65,7 +65,7 @@ fn invalid_credentials() -> Response {
         "invalid email or password",
     )
 }
-fn success(data: Value) -> Response {
+pub(super) fn success(data: Value) -> Response {
     Json(json!({"code":0,"message":"success","data":data})).into_response()
 }
 fn bad_request(message: &'static str) -> Response {

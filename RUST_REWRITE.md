@@ -222,9 +222,13 @@ A delivered mailbox code is consumed before rechecking address policy and passwo
 
 `DELETE /api/v1/user/account-bindings/{provider}` now shares its last-login-method policy with the profile projection. An owner lock serializes concurrent removals. Identity cleanup and MCP grant revocation commit together. Only actual removal clears the user's process-local refresh sessions, including those waiting for database checks. No new credential fingerprint is generated: this does not immediately invalidate an existing access JWT.
 
-### Next slice — P3.22e user-initiated session revocation
+### Closed slice — P3.22e user-initiated session revocation
 
-Test `POST /api/v1/auth/revoke-all-sessions` against the Go route, handler, token-version implementation and Vue client. Reuse user-scoped MCP and refresh revocation without touching identity records or credentials. Cover competing rotations, an unrelated user, repeat calls, failure handling and the behavior of old access JWTs. Keep distributed revocation and the OAuth binding handshake as explicit follow-up work.
+`POST /api/v1/auth/revoke-all-sessions` uses the authenticated subject, not a payload user ID. It clears local refresh sessions before updating MCP grants. A grant failure is visible and retryable but cannot restore the refreshes. It does not rewrite the user row, alter sign-in methods or change the credential fingerprint. Other processes do not share the local refresh state.
+
+### Next slice — P3.22f session-binding mismatch
+
+Compare access-token binding failure against `server/middleware/session_binding.go:55-103`. Test that a mismatch returns 401, revokes only the affected refresh family and writes a safe security audit. Preserve legacy tokens without a binding and unrelated sessions. Do not trust arbitrary forwarding headers or conflate local revocation with distributed enforcement. Continue with the OAuth binding handshake after this guard.
 
 ## Delivery gates
 

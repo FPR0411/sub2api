@@ -492,3 +492,25 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 140 passed outside the opt-in suites
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## User-initiated session revocation — P3.22e
+
+References under `backend/internal`: `server/routes/auth.go:251-260`, `handler/auth_handler.go:745-767`, `handler/auth_session_revocation_test.go:18-68`, `service/auth_service.go:1919-1951,1959-1970`, `repository/mcp_oauth.go:53-69,206-219`. `frontend/src/api/auth.ts:332-339` posts without a body and consumes the nested message. The Go test name mentions invalidation, but its assertion keeps TokenVersion unchanged. The Rust proof checks that the original access JWT still reads `/api/v1/auth/me` and the PostgreSQL user row version (`xmin`) is unchanged. No password, identity or synthetic token-version update is performed.
+
+The first three router tests returned 404 instead of 401, 500 and 200. A missing or invalid access token and the backend-mode guard leave refresh sessions and MCP grants untouched. A body-free request from one account removes both its initial and rotated refresh sessions and marks its user and admin grants revoked. Another account can still refresh and retains its grant, even when a repeat request supplies that other ID. Repeat calls preserve existing revocation timestamps. A fresh login can rotate normally.
+
+When an MCP grant is locked, the update times out and both grants remain open. Unlike identity removal, explicit revocation clears refreshes first. It returns the Go 500 error, the old refresh stays invalid and retry after releasing the lock succeeds. A fourth case observes the revoke request waiting on the authorization issuer's owner lock via `pg_blocking_pids`. It verifies refresh rejection while blocked and revocation of the newly committed grant after the lock is released. These checks cover one Rust process and a local PostgreSQL database, not Redis propagation or a real Vue browser. The baseline gains one method/path, 47 to 48 of 743.
+
+Local commands (`SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`):
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked email_binding::revoke_sessions:: -- --ignored --test-threads=1  # RED: 3 HTTP failures
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 email_binding::revoke_sessions:: email_binding::unbind::  # 8 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 email_binding::revoke_sessions::  # 4 passed including concurrent issuance
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 97 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 140 passed outside the opt-in suites
+cargo build --release --offline --locked -p sub2api-server  # passed
+```
