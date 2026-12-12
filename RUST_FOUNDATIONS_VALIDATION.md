@@ -355,3 +355,24 @@ cargo fmt --all --check  # passed
 cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Registration promo codes — P3.21h
+
+The new `POST /api/v1/auth/validate-promo-code` route follows `auth_handler.go` and the Vue form. The disabled switch precedes body validation. A missing switch enables promos. Whitespace-only input returns `PROMO_CODE_INVALID`. The query trims the input and matches case-insensitively. Preflight omits a zero bonus and leaves the usage count unchanged. Tests cover backend mode, the process-local ten-per-minute limit, and expired, disabled and exhausted codes in that order of precedence. Rust returns a service error on database failure. Go can default to enabled on a settings error or return an invalid code on a lookup error.
+
+Two separate applications registered against a locked final use. Both accounts committed and claimed their respective invitations. Only one balance increased from 2.25000000 to 3.48456789. The 1.23456789 bonus matched the recharge increase and the only usage row. PostgreSQL does the arithmetic in `NUMERIC`. A separate test observed the actual lock wait and expired the code before release. Integer overflow on the usage counter rolled back the credit and usage record, preserving the account, quota, invitation and profile access. A failed quota snapshot did not prevent a later credit. The new identity is read inside the credit transaction and returned on confirmed commit. An uncertain commit leaves the original response balance and is never retried. Distributed cache invalidation remains unverified.
+
+Local runs used `SUB2API_LOCAL_DB_TESTS=1` and `CARGO_BUILD_JOBS=2`.
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked signup_promos -- --ignored --test-threads=1  # 4 failed with 404, 501 or missing credit
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 invitations::signup_promos::preview invitations::signup_promos::promo_expiring  # preview passed, expiry case returned 501
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 --nocapture signup_promos::failed_quota signup_promos::promo_expiring signup_promos::last_slot  # 3 failed before crediting
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 --nocapture invitations::signup_promos invitations::signup_subscriptions invitations::signup_platform_quotas  # 13 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 66 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 138 passed, opt-in suites excluded
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

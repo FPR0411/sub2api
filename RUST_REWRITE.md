@@ -198,9 +198,13 @@ Password signup snapshots configured limits for the 14 concrete platforms after 
 
 After account creation, Rust applies the selected subscription list before platform quotas. The tests check calendar-day renewals across DST, the expiry cap, list replacement and fallback, group visibility, statement rollback and a batch deadline with one connection. A failed or interrupted batch can leave partial grants. Redis invalidation remains pending.
 
-### Next slice — P3.21h registration promo codes
+### Closed slice — P3.21h registration promo codes
 
-Match public promo validation and apply the bonus after successful signup. Check concurrent use of the final slot, the returned balance, usage history and rollback after a failed write. Track affiliate processing separately.
+Public promo validation checks the switch before the request body. Password signup applies a promo after the account and invitation commit. PostgreSQL serializes competing claims on the last use. The tests verify the returned balance, cumulative recharge, usage history, expiry during a lock wait and rollback of a failed credit. Distributed rate limits and cache invalidation remain pending.
+
+### Next slice — P3.21i signup affiliate profiles and inviter binding
+
+Initialize the user's affiliate profile even when referrals are disabled. Check code normalization, optional binding, the inviter count and isolation from promo credits. Keep payment rebates and withdrawals separate.
 
 ## Delivery gates
 

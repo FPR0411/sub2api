@@ -174,6 +174,7 @@ async fn check_locked_group(batch_timeout: bool) {
     let result = store
         .create_password_account(PasswordRegistration {
             invitation: None,
+            promo_code: None,
             domain_quota: None,
             email: &email,
             password_hash: &"x".repeat(60),

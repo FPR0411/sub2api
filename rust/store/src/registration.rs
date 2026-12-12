@@ -1,7 +1,10 @@
 //! Transactional creation of password accounts in the existing Go schema.
 mod domain;
 mod platform_quotas;
+mod promo;
 mod subscriptions;
+
+pub use promo::PromoStatus;
 
 use crate::{
     LocalStore, QuarantinedClient, StoreError, database_error,
@@ -58,6 +61,7 @@ pub struct DomainQuota(String);
 
 pub struct PasswordRegistration<'a> {
     pub invitation: Option<Invitation<'a>>,
+    pub promo_code: Option<&'a str>,
     pub domain_quota: Option<DomainQuota>,
     pub email: &'a str,
     pub password_hash: &'a str,
@@ -276,6 +280,10 @@ impl LocalStore {
         let _admitted = self.admission.try_acquire().map_err(|_| StoreError::Busy)?;
         let mut lease = self.registration_lease().await?;
         let settings = input.settings;
+        let promo_code = input
+            .promo_code
+            .map(str::trim)
+            .filter(|code| !code.is_empty());
         let client = lease.object.as_mut().expect("owned until drop");
         let result = tokio::time::timeout(
             self.limits.operation_timeout,
@@ -283,55 +291,75 @@ impl LocalStore {
         )
         .await
         .map_err(|_| RegistrationError::OutcomeUnknown)?;
-        match &result {
-            Ok(user) => {
-                // Grants follow the committed signup. Each stage has its own deadline.
-                let grants = tokio::time::timeout(
-                    self.limits.operation_timeout,
-                    subscriptions::assign(
-                        client,
-                        user.id,
-                        settings,
-                        self.server_timezone(),
-                        self.limits.statement_timeout,
-                    ),
-                )
-                .await;
-                if !matches!(grants, Ok(Ok(()))) {
-                    // Release the pool slot before acquiring a replacement. The old
-                    // transaction may still be running, so never return it to the pool.
-                    drop(lease);
-                    eprintln!("Unable to confirm all signup subscriptions");
-                    let Ok(replacement) = self.registration_lease().await else {
-                        eprintln!("Unable to acquire a connection for signup platform quotas");
-                        return result;
-                    };
-                    lease = replacement;
-                }
-                let snapshot = tokio::time::timeout(
-                    self.limits.operation_timeout,
-                    platform_quotas::persist(
-                        lease.object.as_mut().expect("owned until drop"),
-                        user.id,
-                        settings,
-                        self.limits.statement_timeout,
-                    ),
-                )
-                .await;
-                lease.clean = matches!(snapshot, Ok(Ok(())));
-                if !lease.clean {
-                    eprintln!("Unable to confirm signup platform quota snapshot");
-                }
+        let mut user = match result {
+            Ok(user) => user,
+            Err(error) => {
+                lease.clean = matches!(
+                    error,
+                    RegistrationError::ExistingEmail
+                        | RegistrationError::DomainLimit
+                        | RegistrationError::SettingsChanged
+                        | RegistrationError::InvalidInvitation
+                );
+                return Err(error);
             }
-            Err(
-                RegistrationError::ExistingEmail
-                | RegistrationError::DomainLimit
-                | RegistrationError::SettingsChanged
-                | RegistrationError::InvalidInvitation,
-            ) => lease.clean = true,
-            Err(_) => {}
+        };
+        // From here on the account and invitation are committed. The same
+        // admission permit covers all the optional stages, in Go signup order.
+        let mut slot = Some(lease);
+        let id = user.id;
+        let statement = self.limits.statement_timeout;
+        self.signup_stage(&mut slot, "subscriptions", async |client| {
+            subscriptions::assign(client, id, settings, self.server_timezone(), statement).await
+        })
+        .await;
+        self.signup_stage(&mut slot, "platform quota snapshot", async |client| {
+            platform_quotas::persist(client, id, settings, statement).await
+        })
+        .await;
+        if let Some(code) = promo_code
+            && let Some(Some(updated)) = self
+                .signup_stage(&mut slot, "promo credit", async |client| {
+                    promo::apply(client, id, code, statement).await
+                })
+                .await
+        {
+            user = updated;
         }
-        result
+        Ok(user)
+    }
+
+    // Only a confirmed commit or rollback permits reuse. Dropping a failed
+    // lease here frees the pool slot even when the pool has only one connection.
+    async fn signup_stage<T>(
+        &self,
+        slot: &mut Option<QuarantinedClient>,
+        name: &'static str,
+        run: impl AsyncFnOnce(&mut deadpool_postgres::Object) -> Result<T, RegistrationError>,
+    ) -> Option<T> {
+        let mut lease = match slot.take() {
+            Some(lease) => lease,
+            None => self
+                .registration_lease()
+                .await
+                .map_err(|_| {
+                    eprintln!("Unable to acquire a connection for signup {name}");
+                })
+                .ok()?,
+        };
+        lease.clean = false;
+        let client = lease.object.as_mut().expect("owned until drop");
+        match tokio::time::timeout(self.limits.operation_timeout, run(client)).await {
+            Ok(Ok(value)) => {
+                lease.clean = true;
+                *slot = Some(lease);
+                Some(value)
+            }
+            _ => {
+                eprintln!("Unable to confirm signup {name}");
+                None
+            }
+        }
     }
 }
 

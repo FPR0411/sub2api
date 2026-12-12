@@ -27,7 +27,8 @@ use sub2api_store::{
     identity::{Identity, IdentityError},
     profile::ProfileExtras,
     registration::{
-        DomainQuota, InvitationStatus, PasswordRegistration, RegistrationError, registration_inbox,
+        DomainQuota, InvitationStatus, PasswordRegistration, PromoStatus, RegistrationError,
+        registration_inbox,
     },
     settings::{SettingsLimits, SettingsRepository, SettingsValues},
 };
@@ -652,7 +653,6 @@ const REGISTRATION_ADDRESS_SETTINGS: &[&str] = &[
 
 const SIGNUP_SETTINGS: &[&str] = &[
     "session_binding_enabled",
-    "promo_code_enabled",
     "registration_email_blacklist",
     "registration_email_suffix_whitelist",
     "registration_email_domain_quota_enabled",
@@ -744,8 +744,58 @@ async fn registration_access(
 }
 
 #[derive(Deserialize)]
-struct InvitationRequest {
+struct CodeRequest {
     code: String,
+}
+
+pub(super) async fn validate_promo_code(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    let Some(panel) = state.panel.as_ref() else {
+        return unavailable();
+    };
+    let reason = match promo_preflight(panel, request).await {
+        Ok(PromoStatus::Available { bonus: 0.0, .. }) => return success(json!({"valid":true})),
+        Ok(PromoStatus::Available { bonus, .. }) => {
+            return success(json!({"valid":true,"bonus_amount":bonus}));
+        }
+        Ok(PromoStatus::NotFound) => "PROMO_CODE_NOT_FOUND",
+        Ok(PromoStatus::Expired) => "PROMO_CODE_EXPIRED",
+        Ok(PromoStatus::Disabled) => "PROMO_CODE_DISABLED",
+        Ok(PromoStatus::MaxUsed) => "PROMO_CODE_MAX_USED",
+        Ok(PromoStatus::Invalid) => "PROMO_CODE_INVALID",
+        Err(response) => return response,
+    };
+    success(json!({"valid":false,"error_code":reason}))
+}
+
+async fn promo_preflight(panel: &Panel, request: Request) -> Result<PromoStatus, Response> {
+    let repository = registration_settings(panel)?;
+    registration_access(&repository).await?;
+    rate(
+        &panel.auth_state,
+        "validate-promo",
+        &peer(&request),
+        10,
+        clock()?,
+    )?;
+    let settings = repository
+        .get_many(&["promo_code_enabled"])
+        .await
+        .map_err(|_| unavailable())?;
+    if settings.get("promo_code_enabled") == Some("false") {
+        return Ok(PromoStatus::Disabled);
+    }
+    let CodeRequest { code } = body(request).await?;
+    if code.is_empty() {
+        return Err(bad_request("Invalid request: code is required"));
+    }
+    panel
+        .store
+        .promo_status(&code)
+        .await
+        .map_err(|_| unavailable())
 }
 
 pub(super) async fn validate_invitation_code(
@@ -778,7 +828,7 @@ async fn invitation_preflight(
     if settings.get("invitation_code_enabled") != Some("true") {
         return Ok(Some("INVITATION_CODE_DISABLED"));
     }
-    let InvitationRequest { code } = body(request).await?;
+    let CodeRequest { code } = body(request).await?;
     if code.is_empty() {
         return Err(bad_request("Invalid request: code is required"));
     }
@@ -1071,6 +1121,7 @@ async fn register_password(panel: &Panel, request: Request) -> Result<Value, Res
         .store
         .create_password_account(PasswordRegistration {
             invitation,
+            promo_code: input.promo_code.as_deref(),
             domain_quota,
             email: &input.email,
             password_hash: hash.expose_hash(),
@@ -1104,15 +1155,10 @@ fn signup_defaults(
     input: &RegisterRequest,
 ) -> Result<SignupDefaults, Response> {
     let provider_grant = settings.get("auth_source_default_email_grant_on_signup") == Some("true");
-    if settings.get("promo_code_enabled") == Some("true")
-        && input
-            .promo_code
-            .as_deref()
-            .is_some_and(|code| !code.is_empty())
-        || input
-            .aff_code
-            .as_deref()
-            .is_some_and(|code| !code.trim().is_empty())
+    if input
+        .aff_code
+        .as_deref()
+        .is_some_and(|code| !code.trim().is_empty())
     {
         return Err(registration_unsupported());
     }
