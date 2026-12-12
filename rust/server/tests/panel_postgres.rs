@@ -1943,6 +1943,203 @@ async fn totp_step_up_protects_admin_key_revocation_by_session() {
 
 #[tokio::test]
 #[ignore = "requires opted-in disposable PostgreSQL"]
+async fn totp_email_verification_reaches_the_owner_and_is_consumed_once() {
+    let mut fixture = Fixture::new().await;
+    let (id, email, version) = fixture.user("user").await;
+    let (enrolled_id, enrolled_email, enrolled_version) = fixture.user("user").await;
+    let enrolled_token = signed_token(enrolled_id, &enrolled_email, "user", enrolled_version);
+    fixture.db.execute(
+        "UPDATE public.users SET totp_enabled=true,totp_secret_encrypted='synthetic-enrollment',totp_enabled_at=now() WHERE id=$1",
+        &[&enrolled_id],
+    ).await.unwrap();
+    let token = signed_token(id, &email, "user", version);
+    let keys = [
+        "totp_enabled",
+        "email_verify_enabled",
+        "smtp_host",
+        "smtp_port",
+        "smtp_from",
+        "smtp_username",
+        "smtp_password",
+        "smtp_use_tls",
+    ];
+    let before = fixture
+        .db
+        .query(
+            "SELECT key,value,updated_at FROM public.settings WHERE key=ANY($1)",
+            &[&&keys[..]],
+        )
+        .await
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let set = "INSERT INTO public.settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value";
+    for (key, value) in keys.iter().zip([
+        "true",
+        "true",
+        "127.0.0.1",
+        &port,
+        "sender@example.invalid",
+        "",
+        "",
+        "false",
+    ]) {
+        fixture.db.execute(set, &[key, &value]).await.unwrap();
+    }
+    let captures = tokio::spawn(async move {
+        let first = capture_verification_mail(&listener).await;
+        let second = capture_verification_mail(&listener).await;
+        (first, second)
+    });
+    let mut config = panel_config();
+    config.panel.as_mut().unwrap().totp_encryption_key = Some("42".repeat(32));
+    let router = application(config).unwrap();
+    let post = |path, data| router_json_request(router.clone(), "POST", path, &token, data);
+    let send_path = "/api/v1/user/totp/send-code";
+    let disable_path = "/api/v1/user/totp/disable";
+    let send = post(send_path, serde_json::Value::Null).await;
+    let cooldown = post(send_path, serde_json::Value::Null).await;
+    let enrolled_post =
+        |path, data| router_json_request(router.clone(), "POST", path, &enrolled_token, data);
+    let enrolled_send = enrolled_post(send_path, serde_json::Value::Null).await;
+    let missing = post(
+        "/api/v1/user/totp/setup",
+        serde_json::json!({"password":"synthetic-password-0"}),
+    )
+    .await;
+    let ((recipient, code), (enrolled_recipient, enrolled_code)) =
+        if send.0 == StatusCode::OK && enrolled_send.0 == StatusCode::OK {
+            tokio::time::timeout(std::time::Duration::from_secs(3), captures)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
+        } else {
+            captures.abort();
+            Default::default()
+        };
+    let setup = post(
+        "/api/v1/user/totp/setup",
+        serde_json::json!({"email_code":code}),
+    )
+    .await;
+    let replay = post(
+        "/api/v1/user/totp/setup",
+        serde_json::json!({"email_code":code}),
+    )
+    .await;
+    let disable_missing = enrolled_post(
+        disable_path,
+        serde_json::json!({"password":"synthetic-password-1"}),
+    )
+    .await;
+    let other_setup = post(
+        "/api/v1/user/totp/setup",
+        serde_json::json!({"email_code":enrolled_code}),
+    )
+    .await;
+    let disabled = enrolled_post(
+        disable_path,
+        serde_json::json!({"email_code":enrolled_code}),
+    )
+    .await;
+    let cleared: bool = fixture.db.query_one(
+        "SELECT NOT totp_enabled AND totp_secret_encrypted IS NULL AND totp_enabled_at IS NULL FROM public.users WHERE id=$1",
+        &[&enrolled_id],
+    ).await.unwrap().get(0);
+    let audit: i64 = fixture.db.query_one(
+        "SELECT count(*) FROM public.audit_logs WHERE actor_user_id=$1 AND action='user.totp.disable.create' AND request_body='' AND credential_masked=''",
+        &[&enrolled_id],
+    ).await.unwrap().get(0);
+    fixture
+        .db
+        .execute(
+            "DELETE FROM public.audit_logs WHERE actor_user_id=$1",
+            &[&enrolled_id],
+        )
+        .await
+        .unwrap();
+    fixture
+        .db
+        .execute(
+            "DELETE FROM public.settings WHERE key=ANY($1)",
+            &[&&keys[..]],
+        )
+        .await
+        .unwrap();
+    for setting in before {
+        let key: &str = setting.get(0);
+        let value: &str = setting.get(1);
+        let updated_at: SystemTime = setting.get(2);
+        fixture
+            .db
+            .execute(
+                "INSERT INTO public.settings(key,value,updated_at) VALUES($1,$2,$3)",
+                &[&key, &value, &updated_at],
+            )
+            .await
+            .unwrap();
+    }
+    fixture.cleanup().await;
+    assert_eq!(send.0, StatusCode::OK);
+    assert_eq!(send.1["data"]["success"], true);
+    assert_eq!(cooldown.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(cooldown.1["reason"], "VERIFY_CODE_TOO_FREQUENT");
+    assert_eq!(missing.1["reason"], "VERIFY_CODE_REQUIRED");
+    assert_eq!(recipient, format!("<{email}>"));
+    assert_eq!(code.len(), 6);
+    assert_eq!(setup.0, StatusCode::OK);
+    assert_eq!(replay.1["reason"], "INVALID_VERIFY_CODE");
+    assert_eq!(enrolled_send.0, StatusCode::OK);
+    assert_eq!(enrolled_recipient, format!("<{enrolled_email}>"));
+    assert_eq!(enrolled_code.len(), 6);
+    assert_eq!(disable_missing.1["reason"], "VERIFY_CODE_REQUIRED");
+    assert_eq!(other_setup.1["reason"], "INVALID_VERIFY_CODE");
+    assert_eq!(disabled.0, StatusCode::OK);
+    assert!(cleared);
+    assert_eq!(audit, 1);
+}
+
+async fn capture_verification_mail(listener: &tokio::net::TcpListener) -> (String, String) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut smtp = BufReader::new(socket);
+    smtp.get_mut()
+        .write_all(b"220 local test SMTP\r\n")
+        .await
+        .unwrap();
+    let mut line = String::new();
+    let mut recipient = String::new();
+    let mut code = String::new();
+    let mut in_data = false;
+    while smtp.read_line(&mut line).await.unwrap() != 0 {
+        let trimmed = line.trim_end();
+        let reply = if trimmed == "." && in_data {
+            smtp.get_mut().write_all(b"250 queued\r\n").await.unwrap();
+            break;
+        } else if in_data {
+            if trimmed.len() == 6 && trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+                code = trimmed.to_owned();
+            }
+            line.clear();
+            continue;
+        } else if trimmed == "DATA" {
+            in_data = true;
+            "354 send message\r\n"
+        } else {
+            if let Some(address) = trimmed.strip_prefix("RCPT TO:") {
+                recipient = address.to_owned();
+            }
+            "250 accepted\r\n"
+        };
+        smtp.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        line.clear();
+    }
+    (recipient, code)
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
 async fn key_create_generates_an_owned_key_and_rejects_unsupported_controls() {
     let mut f = Fixture::new().await;
     let (id, email, version) = f.user("user").await;

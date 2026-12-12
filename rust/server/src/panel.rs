@@ -33,8 +33,8 @@ mod admin_key;
 mod totp;
 pub(super) use admin_key::revoke_legacy_admin_key;
 pub(super) use totp::{
-    disable_totp, enable_totp, read_totp_status, read_totp_verification_method, start_totp_setup,
-    step_up,
+    disable_totp, enable_totp, read_totp_status, read_totp_verification_method, send_totp_code,
+    start_totp_setup, step_up,
 };
 
 pub(super) struct Panel {
@@ -43,6 +43,7 @@ pub(super) struct Panel {
     pub(super) run_mode: String,
     pub(super) passwords: sub2api_auth::password::PasswordWorker,
     pub(super) auth_state: crate::refresh::AuthState,
+    email_verification: crate::email_verification::EmailVerification,
     pub(super) totp_login: Option<crate::totp_login::TotpLogin>,
     rate_limiter: PanelRateLimiter,
     profile_writes: Arc<tokio::sync::Semaphore>,
@@ -63,6 +64,7 @@ impl Panel {
             passwords: sub2api_auth::password::PasswordWorker::new(Default::default())
                 .expect("default password limits are valid"),
             auth_state: crate::refresh::AuthState::default(),
+            email_verification: crate::email_verification::EmailVerification::default(),
             totp_login: config
                 .totp_key()?
                 .map(|key| crate::totp_login::TotpLogin::new(&key))

@@ -1,6 +1,7 @@
 use super::{Authenticated, Scope, authenticate, peer_ip, user_agent};
 use crate::{
     AppState, auth_http,
+    email_verification::{EmailError, SMTP_KEYS, Smtp},
     totp_login::{ChallengeError, SETUP_TTL, STEP_UP_TTL, StepUpKey},
 };
 use axum::{
@@ -80,11 +81,13 @@ pub(crate) async fn read_totp_verification_method(
 }
 
 fn uses_email(auth: &Authenticated) -> bool {
-    auth.user.role != "admin"
-        && auth
-            .settings
-            .get("email_verify_enabled")
-            .is_some_and(|value| value == "true")
+    auth.user.role != "admin" && email_enabled(auth)
+}
+
+fn email_enabled(auth: &Authenticated) -> bool {
+    auth.settings
+        .get("email_verify_enabled")
+        .is_some_and(|value| value == "true")
 }
 
 fn feature_on(auth: &Authenticated) -> bool {
@@ -151,18 +154,18 @@ async fn verify_identity(
     input: VerificationRequest,
 ) -> Result<(), Response> {
     if uses_email(auth) {
-        return Err(match input.email_code.as_deref() {
-            None | Some("") => auth_http::failure(
+        let Some(code) = input.email_code.as_deref().filter(|code| !code.is_empty()) else {
+            return Err(auth_http::failure(
                 StatusCode::BAD_REQUEST,
                 "VERIFY_CODE_REQUIRED",
                 "email verification code is required",
-            ),
-            Some(_) => auth_http::failure(
-                StatusCode::NOT_IMPLEMENTED,
-                "EMAIL_VERIFICATION_UNSUPPORTED",
-                "email verification is unsupported in this build",
-            ),
-        });
+            ));
+        };
+        let now = auth_http::clock()?;
+        return panel
+            .email_verification
+            .verify(auth.user.id, version(auth), code, now)
+            .map_err(email_error);
     }
     let Some(password) = input.password.filter(|password| !password.is_empty()) else {
         return Err(auth_http::failure(
@@ -185,6 +188,77 @@ async fn verify_identity(
             ))
         }
         Err(_) => Err(unavailable()),
+    }
+}
+
+fn email_error(error: EmailError) -> Response {
+    let (status, reason, message) = match error {
+        EmailError::Unconfigured => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "EMAIL_NOT_CONFIGURED",
+            "email service not configured",
+        ),
+        EmailError::Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "EMAIL_SEND_UNAVAILABLE",
+            "email verification service temporarily unavailable",
+        ),
+        EmailError::Cooldown => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "VERIFY_CODE_TOO_FREQUENT",
+            "please wait before requesting a new code",
+        ),
+        EmailError::InvalidCode => (
+            StatusCode::BAD_REQUEST,
+            "INVALID_VERIFY_CODE",
+            "invalid or expired verification code",
+        ),
+        EmailError::TooManyAttempts => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "VERIFY_CODE_MAX_ATTEMPTS",
+            "too many failed attempts, please request a new code",
+        ),
+    };
+    auth_http::failure(status, reason, message)
+}
+
+pub(crate) async fn send_totp_code(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    let auth = match authenticate_totp_request(&state, &request).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    if !email_enabled(&auth) {
+        return auth_http::failure(
+            StatusCode::BAD_REQUEST,
+            "EMAIL_VERIFY_NOT_ENABLED",
+            "email verification is not enabled",
+        );
+    }
+    let panel = state.panel.as_ref().expect("authentication requires panel");
+    let Ok(repository) = panel.store.settings(Default::default()) else {
+        return email_error(EmailError::Unavailable);
+    };
+    let Ok(settings) = repository.get_many(SMTP_KEYS).await else {
+        return email_error(EmailError::Unavailable);
+    };
+    let smtp = match Smtp::from_settings(&settings) {
+        Ok(smtp) => smtp,
+        Err(err) => return email_error(err),
+    };
+    let now = match auth_http::clock() {
+        Ok(now) => now,
+        Err(response) => return response,
+    };
+    match panel
+        .email_verification
+        .send(auth.user.id, version(&auth), smtp, &auth.user.email, now)
+        .await
+    {
+        Ok(()) => totp_success(),
+        Err(err) => email_error(err),
     }
 }
 

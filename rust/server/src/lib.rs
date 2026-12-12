@@ -7,6 +7,7 @@ mod avatar;
 pub mod cli;
 mod common;
 pub mod config;
+mod email_verification;
 mod gateway;
 mod key_ip;
 mod panel;
@@ -85,6 +86,7 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
             "/api/v1/user/totp/verification-method",
             get(panel::read_totp_verification_method),
         )
+        .route("/api/v1/user/totp/send-code", post(panel::send_totp_code))
         .route("/api/v1/user/totp/setup", post(panel::start_totp_setup))
         .route("/api/v1/user/totp/enable", post(panel::enable_totp))
         .route("/api/v1/user/totp/disable", post(panel::disable_totp))

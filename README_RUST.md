@@ -34,7 +34,9 @@ cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignor
 
 本地实验配置的 `panel.totp_encryption_key` 使用与 Go 相同的加密密钥，由 64 个十六进制字符组成。全局和个人均启用 TOTP 时，密码登录返回五分钟有效的挑战，`POST /api/v1/auth/login/2fa` 校验通过后签发令牌。挑战与错误次数保存在当前进程中，重启会清空。
 
-`POST /api/v1/user/totp/setup` 校验当前密码后返回五分钟有效的注册会话和验证器链接。`POST /api/v1/user/totp/enable` 验证动态码后，在同一事务保存加密密钥、启用状态和成功审计。`POST /api/v1/user/totp/disable` 校验密码后清除加密密钥和启用时间，并记录成功审计，账号随后可用密码登录。普通账号采用邮箱验证时，注册和停用依赖后续的邮件流程。
+`POST /api/v1/user/totp/setup` 校验身份后返回五分钟有效的设置会话和验证器链接。`POST /api/v1/user/totp/enable` 验证动态码后，在同一事务保存加密密钥、启用状态和成功审计。`POST /api/v1/user/totp/disable` 校验身份后清除加密密钥和启用时间，并记录成功审计，账号随后可用密码登录。
+
+启用邮箱验证时，普通账号通过 `POST /api/v1/user/totp/send-code` 向当前邮箱申请验证码，用于设置或停用 TOTP。验证码在当前进程中保存 15 分钟，60 秒内不能重复发送，第五次错误后需重新申请。管理员设置和停用 TOTP 时使用密码。实验版读取 PostgreSQL 的 `smtp_*` 设置，仅支持无认证、无 TLS 的数字回环地址，用于本地 SMTP 测试。
 
 `POST /api/v1/user/totp/step-up` 为当前会话授予 15 分钟二次验证权限。旧管理员 API Key 撤销接口读取已有的管理员合规确认，并在 `step_up_enabled=true` 时要求当前会话已经验证。授权保存在当前进程，未带会话 ID 的旧令牌按 Go 的规则使用用户级授权。
 

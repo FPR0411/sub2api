@@ -166,9 +166,13 @@ Password-verified disable clears the enrollment and records one sanitized succes
 
 TOTP verification grants 15 minutes of elevated access to the current session. The legacy administrator key revocation is the first protected operation. It checks the stored administrator role, the current compliance acknowledgement and the step-up setting. Email verification and the remaining administrator operations are tracked separately.
 
-### Next slice — P3.20 verification email for TOTP
+### Closed slice — P3.20 verification email for TOTP
 
-Port the verification-code service and validate delivery through a local mail fixture. Cover code lifetime, cooldown, one-time consumption and the existing choice between email and password verification.
+A local SMTP fixture verifies account-bound email codes for TOTP setup and disable, including delivery, cooldown and one-time consumption. The administrator password rule still applies. Delivery uses a numeric loopback SMTP address and waits for local acceptance. Shared code state, TLS, SMTP authentication, localization and the Go mail queue remain open compatibility work.
+
+### Next slice — P3.21 password registration and email verification
+
+Start with the Go registration gates and the transactional password-registration path. Add the separate public verification endpoint with its admission policy before supporting email-required registration.
 
 ## Delivery gates
 
