@@ -1,4 +1,4 @@
-//! Recover an unclaimed email first-bind grant on successful login.
+//! Shared first-bind grant for explicit email binding and eligible login recovery.
 //! This is not a signup grant. Never award a newly backfilled identity.
 use super::{Identity, ProfileError, read_error};
 use crate::{
@@ -79,12 +79,30 @@ pub(super) async fn grant(
     if eligible.is_none() {
         return tx.rollback().await.map_err(read_error);
     }
+    match apply(&tx, user.id, timezone).await {
+        Err(ProfileError::GrantUnavailable) => {
+            tx.rollback().await.map_err(read_error)?;
+            eprintln!("Rolled back email first-bind defaults: unavailable subscription group");
+            Ok(())
+        }
+        Err(e) => Err(e),
+        Ok(()) => tx.commit().await.map_err(|_| ProfileError::OutcomeUnknown),
+    }
+}
+
+// The caller holds the user row lock and owns the entire transaction.
+// No grant on a disabled switch or a prior claim is a successful no-op.
+pub(super) async fn apply(
+    tx: &deadpool_postgres::Transaction<'_>,
+    user_id: i64,
+    timezone: &str,
+) -> Result<(), ProfileError> {
     let limits = SettingsLimits {
         value_bytes: 64 * 1024,
         query_rows: KEYS.len(),
         ..Default::default()
     };
-    let rows = read_rows(&tx, limits, Some(KEYS))
+    let rows = read_rows(tx, limits, Some(KEYS))
         .await
         .map_err(|e| match e {
             SettingsError::Store(e) => ProfileError::Store(e),
@@ -96,29 +114,27 @@ pub(super) async fn grant(
             .map_or("", |r| r.value())
     };
     if get(ENABLED) != "true" {
-        return tx.rollback().await.map_err(read_error);
+        return Ok(());
     }
     let claimed = tx.execute(
         "INSERT INTO public.user_provider_default_grants(user_id,provider_type,grant_reason)
          VALUES($1,'email','first_bind') ON CONFLICT(user_id,provider_type,grant_reason) DO NOTHING",
-        &[&user.id],
+        &[&user_id],
     ).await.map_err(read_error)?;
     if claimed == 0 {
-        return tx.rollback().await.map_err(read_error);
+        return Ok(());
     }
     let (balance, concurrency) = amounts(get);
     tx.execute(
         "UPDATE public.users SET balance=balance+$2::text::numeric,
            concurrency=concurrency+$3::bigint, updated_at=now() WHERE id=$1",
-        &[&user.id, &format!("{balance:.8}"), &concurrency],
+        &[&user_id, &format!("{balance:.8}"), &concurrency],
     )
     .await
     .map_err(read_error)?;
     let settings: Vec<_> = rows.iter().map(|r| (r.key(), Some(r.value()))).collect();
-    if !assign_first_bind(&tx, user.id, &settings, timezone).await? {
-        tx.rollback().await.map_err(read_error)?;
-        eprintln!("Rolled back email first-bind defaults: unavailable subscription group");
-        return Ok(());
+    if !assign_first_bind(tx, user_id, &settings, timezone).await? {
+        return Err(ProfileError::GrantUnavailable);
     }
-    tx.commit().await.map_err(|_| ProfileError::OutcomeUnknown)
+    Ok(())
 }

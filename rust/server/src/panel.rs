@@ -315,6 +315,31 @@ fn authenticate_global_request<'a>(
     async move { authenticate(state, &headers, &peer, &agent, Scope::Global).await }
 }
 
+pub(super) async fn bind_email(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let auth = match authenticate_global_request(&state, &request).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let panel = state.panel.as_ref().expect("authentication requires panel");
+    let user = match crate::auth_http::email_binding::bind(panel, &auth.user, request).await {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
+    // Only a confirmed commit revokes refresh families. Access tokens and any
+    // concurrent stale refreshes are also rejected by the credential version.
+    if panel.auth_state.revoke_user(user.id).is_err() {
+        eprintln!("Unable to clear local refresh sessions after email binding");
+    }
+    match panel.store.profile_extras_by_id(user.id).await {
+        Ok(extras) => profile_response(&user, &extras, &auth.settings, None),
+        Err(_) => handler_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            500,
+            "Failed to load updated user profile",
+        ),
+    }
+}
+
 pub(super) async fn send_email_binding_code(
     State(state): State<Arc<AppState>>,
     request: Request,

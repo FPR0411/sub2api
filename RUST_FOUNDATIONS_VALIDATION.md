@@ -441,3 +441,27 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 138 passed, opt-in suites excluded
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Authenticated email binding and replacement — P3.22c
+
+References: `backend/internal/handler/user_handler.go:240-244,277-311`, `service/auth_email_binding.go:17-74,194-362`, `service/auth_oauth_email_flow.go:87-101`, `repository/user_repo.go:1290-1335`, `service/auth_service.go:1919-1926`, `server/middleware/audit_log.go:332-360`, and `frontend/src/components/user/profile/ProfileIdentityBindingsSection.vue:641-668`. The local tests use the real Rust HTTP router, disposable PostgreSQL and six-digit codes delivered to loopback SMTP, not the Vue browser or a real mail service.
+
+The first five cases failed on the missing route (404 or no `PASSWORD_INCORRECT` reason). After wiring `POST /api/v1/user/account-bindings/email`, they passed. A valid code is bound to the exact normalized address and is consumed even if later policy or password checks fail. A synthetic account can set a password and receive first-bind balance, concurrency and subscription defaults once. The response includes the updated user, existing OIDC binding and new email binding. An existing real mailbox requires the old password and never earns a new grant. Two local refresh sessions are removed and the old access token fails. No replacement tokens are issued.
+
+One competing alias wins; the other returns 409. Another fixture holds the Go-compatible advisory lock, observes the blocked database writer and changes the stored password. The stale writer returns 401 and preserves that change. Tests also cover same-address metadata retention and rehashing, disabled grants, a foreign identity and rollback of a failed grant. A stricter audit assertion initially found zero actions because the POST `.create` suffix was missing. The fixed action is `user.account_bindings.email.create`; request body and masked credential columns are empty.
+
+The transaction uses READ COMMITTED and checks live credentials in the update predicate. There is no automatic retry on an unknown commit. Refresh cleanup and profile extras loading occur after commit; a later profile read error cannot undo the bind. Codes and session cleanup are process-local. The ASCII address subset, bcrypt generation limit of 72 bytes, local SMTP and lack of full failure auditing remain experimental limits. This adds one baseline method/path (45 to 46, excluding `/readyz`), not a full authentication parity claim.
+
+Local commands with `SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2` (database suites serialized; full checks repeated after the audit fix):
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked email_binding::write:: -- --ignored --test-threads=1  # RED 5 failed, GREEN 5 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 email_binding:: first_bind:: password_change_revokes password_registration_creates_one_account profile_write_preserves  # 21 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked email_binding::write::replacement_requires -- --ignored --test-threads=1  # RED 0 vs 1 matching audit, GREEN 1 passed
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 88 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 138 passed, opt-in suites excluded
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

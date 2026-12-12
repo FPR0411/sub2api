@@ -178,7 +178,13 @@ impl LocalStore {
             return Err(RegistrationError::InvalidInput);
         }
         self.registration_read(async |tx| {
-            existing_inbox(tx, &normalize_email(email), &registration_inbox(email)).await
+            existing_inbox(
+                tx,
+                &normalize_email(email),
+                &registration_inbox(email),
+                None,
+            )
+            .await
         })
         .await
     }
@@ -422,21 +428,12 @@ pub(crate) async fn configure_transaction(
     .map_err(database_error)
 }
 
-async fn create_account(
-    client: &mut deadpool_postgres::Object,
-    input: PasswordRegistration<'_>,
-    statement_timeout: Duration,
-) -> Result<Identity, RegistrationError> {
-    let tx = client
-        .build_transaction()
-        .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
-        .start()
-        .await
-        .map_err(database_error)?;
-    configure_transaction(&tx, statement_timeout).await?;
-    let normalized = normalize_email(input.email);
-    let inbox = registration_inbox(input.email);
-    let domain = input.domain_quota.as_ref().map(|quota| quota.0.as_str());
+pub(crate) async fn lock_email_keys(
+    tx: &deadpool_postgres::Transaction<'_>,
+    normalized: &str,
+    inbox: &str,
+    domain: Option<&str>,
+) -> Result<(), StoreError> {
     // Key names and lexical lock order match Go, including for a concurrent legacy writer.
     let locks = [
         format!("users:email-alias-identity:{inbox}"),
@@ -453,6 +450,25 @@ async fn create_account(
             .await
             .map_err(database_error)?;
     }
+    Ok(())
+}
+
+async fn create_account(
+    client: &mut deadpool_postgres::Object,
+    input: PasswordRegistration<'_>,
+    statement_timeout: Duration,
+) -> Result<Identity, RegistrationError> {
+    let tx = client
+        .build_transaction()
+        .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
+        .start()
+        .await
+        .map_err(database_error)?;
+    configure_transaction(&tx, statement_timeout).await?;
+    let normalized = normalize_email(input.email);
+    let inbox = registration_inbox(input.email);
+    let domain = input.domain_quota.as_ref().map(|quota| quota.0.as_str());
+    lock_email_keys(&tx, &normalized, &inbox, domain).await?;
     // A separate statement under READ COMMITTED sees the previous lock
     // holder's committed signup. No invitation is consumed on rejection.
     if let Some(domain) = domain
@@ -461,7 +477,7 @@ async fn create_account(
         tx.rollback().await.map_err(database_error)?;
         return Err(RegistrationError::DomainLimit);
     }
-    if existing_inbox(&tx, &normalized, &inbox).await? {
+    if existing_inbox(&tx, &normalized, &inbox, None).await? {
         tx.rollback().await.map_err(database_error)?;
         return Err(RegistrationError::ExistingEmail);
     }
@@ -479,7 +495,7 @@ async fn create_account(
         &[&input.email, &input.password_hash, &input.balance, &input.concurrency, &input.rpm_limit, &keys, &values],
     ).await.map_err(database_error)?;
     let Some(row) = row else {
-        let exists = existing_inbox(&tx, &normalized, &inbox).await?;
+        let exists = existing_inbox(&tx, &normalized, &inbox, None).await?;
         tx.rollback().await.map_err(database_error)?;
         return Err(if exists {
             RegistrationError::ExistingEmail
@@ -512,14 +528,16 @@ async fn create_account(
     Ok(user)
 }
 
-async fn existing_inbox(
+pub(crate) async fn existing_inbox(
     tx: &deadpool_postgres::Transaction<'_>,
     normalized: &str,
     inbox: &str,
+    except_owner: Option<i64>,
 ) -> Result<bool, RegistrationError> {
     let exact: bool = tx.query_one(
-        "SELECT EXISTS (SELECT 1 FROM public.users WHERE deleted_at IS NULL AND lower(trim(email))=$1)",
-        &[&normalized],
+        "SELECT EXISTS (SELECT 1 FROM public.users WHERE deleted_at IS NULL AND lower(trim(email))=$1
+             AND id IS DISTINCT FROM $2::bigint)",
+        &[&normalized, &except_owner],
     ).await.map_err(database_error)?.try_get(0).map_err(database_error)?;
     if exact {
         return Ok(true);
@@ -546,10 +564,10 @@ async fn existing_inbox(
         let exact = format!("{probe}@{domain}");
         let tagged = format!("{prefix}{domain}");
         let rows = tx.query(
-            "SELECT email FROM public.users WHERE deleted_at IS NULL
+            "SELECT email FROM public.users WHERE deleted_at IS NULL AND id IS DISTINCT FROM $3::bigint
              AND (replace(lower(trim(email)),'.','')=$1 OR replace(lower(trim(email)),'.','') LIKE $2)
              LIMIT 51",
-            &[&exact, &tagged],
+            &[&exact, &tagged, &except_owner],
         ).await.map_err(database_error)?;
         for row in &rows {
             let email: &str = row.try_get(0).map_err(database_error)?;

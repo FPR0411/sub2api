@@ -134,6 +134,14 @@ impl AuthState {
             .remove(&hash);
         Ok(())
     }
+    pub fn revoke_user(&self, user_id: i64) -> Result<(), SessionError> {
+        self.inner
+            .lock()
+            .map_err(|_| SessionError::Unavailable)?
+            .sessions
+            .retain(|_, session| session.user_id != user_id);
+        Ok(())
+    }
     pub fn revoke_family(&self, family: &str) -> Result<(), SessionError> {
         self.inner
             .lock()

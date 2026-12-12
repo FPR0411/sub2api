@@ -7,6 +7,9 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_postgres::Row;
 
+#[path = "email_binding_write.rs"]
+mod write;
+
 const SEND: &str = "/api/v1/user/account-bindings/email/send-code";
 const ALLOWED: &str = "registration_email_suffix_whitelist";
 const BLOCKED: &str = "registration_email_blacklist";
@@ -14,6 +17,12 @@ const SETTINGS: &[(&str, &str)] = &[
     ("backend_mode_enabled", "false"),
     ("registration_enabled", "false"),
     ("session_binding_enabled", "false"),
+    ("totp_enabled", "false"),
+    ("auth_source_default_email_grant_on_first_bind", "true"),
+    ("auth_source_default_email_balance", "2.25"),
+    ("auth_source_default_email_concurrency", "3"),
+    ("auth_source_default_email_subscriptions", "[]"),
+    ("default_subscriptions", "[]"),
     ("email_verify_enabled", "false"),
     ("turnstile_enabled", "true"),
     ("tencent_captcha_enabled", "false"),

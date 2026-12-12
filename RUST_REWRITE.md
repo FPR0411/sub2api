@@ -214,9 +214,13 @@ An existing email identity with source `auth_service_dual_write` can receive an 
 
 `POST /api/v1/user/account-bindings/email/send-code` authenticates the user before parsing the body. It checks the strict address policy and live account ownership before sending a loopback email. Aliases are folded for conflict detection, not for delivery or cooldown. Codes share the process-local registration mailbox store. Sending does not reserve or replace an address.
 
-### Next slice — P3.22c authenticated email binding and replacement
+### Closed slice — P3.22c authenticated email binding and replacement
 
-Test `POST /api/v1/user/account-bindings/email` with a delivered code and distinguish initial password setup from current password verification. Recheck credentials and inbox ownership under lock. Replace the owned email identity, update credentials and apply any first-bind defaults atomically. Check rollback, token/session invalidation and the returned Vue profile. Do not treat local revocation as distributed session support.
+A delivered mailbox code is consumed before rechecking address policy and password. The write uses the signup inbox locks and rechecks current credentials. The user, owned email identity, applicable first-bind grant and sanitized audit commit together. A successful bind clears local refresh sessions, and rehashing changes the access-token fingerprint even on a same-address bind. The returned profile is not a new token pair. Codes and session cleanup remain local.
+
+### Next slice — P3.22d third-party identity removal
+
+Check `DELETE /api/v1/user/account-bindings/{provider}` against the Go service, repository and Vue profile. Reject invalid providers and removing the last login method. Test absent identities, concurrent removal, related channels and adoption records, refreshed profile and the distinct refresh-session and MCP grant revocation requirements. Do not assume an unchanged credential fingerprint invalidates a previously issued access token.
 
 ## Delivery gates
 

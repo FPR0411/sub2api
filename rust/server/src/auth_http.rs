@@ -1,5 +1,7 @@
 //! Real database/password login with explicitly process-local refresh sessions.
 //! This transport is experimental: auth state is process-local.
+pub(super) mod email_binding;
+
 use crate::{
     AppState,
     email_verification::{COOLDOWN, SMTP_KEYS, Smtp, email_error, valid_address},
@@ -915,9 +917,17 @@ pub(super) async fn send_binding_code(
 ) -> Result<(), Response> {
     let email = verification_recipient(request).await?.to_ascii_lowercase();
     check_reserved_email(&email)?;
-    // Binding checks the strict policy before ownership. It does not open
-    // signup or consume the registrable-domain exception for new accounts.
     let repository = registration_settings(panel)?;
+    check_binding_policy(&repository, &email).await?;
+    check_binding_ownership(panel, user, &email).await?;
+    send_mailbox_code(panel, &repository, &email).await
+}
+
+// The binding policy never uses the domain-quota exception for signup.
+async fn check_binding_policy(
+    repository: &SettingsRepository<'_>,
+    email: &str,
+) -> Result<(), Response> {
     let settings = repository
         .get_many(&[
             "registration_email_blacklist",
@@ -925,18 +935,26 @@ pub(super) async fn send_binding_code(
         ])
         .await
         .map_err(|_| unavailable())?;
-    if let Some(allowed) = unmet_suffix_allowlist(&settings, &email)? {
+    if let Some(allowed) = unmet_suffix_allowlist(&settings, email)? {
         return Err(suffix_not_allowed(&allowed));
     }
+    Ok(())
+}
+
+async fn check_binding_ownership(
+    panel: &Panel,
+    user: &Identity,
+    email: &str,
+) -> Result<(), Response> {
     if panel
         .store
-        .binding_email_conflicts(user, &email)
+        .binding_email_conflicts(user, email)
         .await
         .map_err(registration_error)?
     {
         return Err(registration_error(RegistrationError::ExistingEmail));
     }
-    send_mailbox_code(panel, &repository, &email).await
+    Ok(())
 }
 
 async fn send_mailbox_code(

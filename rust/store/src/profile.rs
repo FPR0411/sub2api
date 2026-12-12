@@ -1,4 +1,5 @@
 //! Internal bounded avatar/auth-identity records, never public serialization.
+mod email_binding;
 mod first_bind;
 
 use crate::{
@@ -67,6 +68,8 @@ pub enum ProfileError {
     IdentityConflict,
     #[error("the authenticated credential changed before the update")]
     CredentialsChanged,
+    #[error("subscription group unavailable for email first bind")]
+    GrantUnavailable,
     #[error("profile update outcome not confirmed")]
     OutcomeUnknown,
     #[error(transparent)]
@@ -153,7 +156,7 @@ impl LocalStore {
             ).await.map_err(read_error)?;
             let role = changed.as_ref().ok_or(ProfileError::CredentialsChanged)?
                 .try_get::<_,&str>(0).map_err(read_error)?;
-            ensure_email_identity(&tx, user.id, &user.email).await?;
+            ensure_email_identity(&tx, user.id, &user.email, "user_repo_update").await?;
             insert_user_audit(&tx, user.id, role, "user.password.update", "PUT", "/api/v1/user/password").await?;
             tx.commit().await.map_err(|_| ProfileError::OutcomeUnknown)
         }).await.map_err(|_| ProfileError::OutcomeUnknown)??;
@@ -398,7 +401,7 @@ async fn update_transaction(
         }
         None => {}
     }
-    ensure_email_identity(&tx, user_id, &user.email).await?;
+    ensure_email_identity(&tx, user_id, &user.email, "user_repo_update").await?;
     let extras = read_profile_extras(&tx, user_id).await?;
     insert_user_audit(
         &tx,
@@ -419,7 +422,7 @@ async fn update_transaction(
     Ok((user, extras))
 }
 
-fn email_identity_subject(email: &str) -> Option<String> {
+pub fn email_identity_subject(email: &str) -> Option<String> {
     let subject = normalize_email(email);
     let synthetic = [
         "@linuxdo-connect.invalid",
@@ -450,13 +453,14 @@ async fn ensure_email_identity(
     tx: &deadpool_postgres::Transaction<'_>,
     user_id: i64,
     email: &str,
+    source: &str,
 ) -> Result<(), ProfileError> {
     if let Some(subject) = email_identity_subject(email) {
-        insert_email_identity(tx, user_id, &subject, "user_repo_update").await?;
+        insert_email_identity(tx, user_id, &subject, source).await?;
         let owner: i64 = tx
             .query_one(
                 "SELECT user_id FROM public.auth_identities WHERE provider_type='email'
-             AND provider_key='email' AND provider_subject=$1",
+                 AND provider_key='email' AND provider_subject=$1 FOR UPDATE",
                 &[&subject],
             )
             .await
