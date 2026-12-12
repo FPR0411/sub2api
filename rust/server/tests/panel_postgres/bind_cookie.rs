@@ -7,6 +7,9 @@ use axum::{
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
+#[path = "oauth_logout.rs"]
+mod oauth_logout;
+
 const ISSUE: &str = "/api/v1/auth/oauth/bind-token";
 const LOGOUT: &str = "/api/v1/auth/logout";
 const NAME: &str = "oauth_bind_access_token";
@@ -235,7 +238,7 @@ async fn unfinished_oauth_logout_is_explicit_but_still_revokes_the_submitted_ref
         &[],
         &[
             "oauth_bind_access_token=test",
-            "theme=dark; oauth_pending_session=synthetic",
+            "theme=dark; oauth_pending_session=synthetic; oauth_promo_code=synthetic",
         ],
         payload,
     )
@@ -245,7 +248,7 @@ async fn unfinished_oauth_logout_is_explicit_but_still_revokes_the_submitted_ref
         LOGOUT,
         "",
         &[],
-        &["oidc_oauth_state=synthetic"],
+        &["dingtalk_oauth_state=synthetic"],
         String::new(),
     )
     .await;
@@ -282,7 +285,7 @@ async fn unrelated_cookie_names_and_values_do_not_block_logout() {
         LOGOUT,
         "",
         &[],
-        &["ui=light; oauth_pending_browser_session=synthetic"],
+        &["ui=light; oauth_pending_browser_session=synthetic; email_oauth_provider=test"],
         String::new(),
     )
     .await;

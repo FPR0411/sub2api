@@ -599,15 +599,19 @@ pub(super) async fn refresh(State(state): State<Arc<AppState>>, request: Request
     }
 }
 pub(super) async fn logout(State(state): State<Arc<AppState>>, request: Request) -> Response {
-    use crate::panel::bind_cookie;
+    use crate::panel::{bind_cookie, oauth_logout};
     let secure = bind_cookie::secure(&request);
-    let pending = bind_cookie::pending_logout(request.headers());
-    let mut response = logout_refresh(&state, request, pending).await;
-    bind_cookie::clear(&mut response, secure);
+    let pending = oauth_logout::read(request.headers());
+    let mut response = logout_sessions(&state, request, pending).await;
+    oauth_logout::clear(&mut response, secure);
     response
 }
 
-async fn logout_refresh(state: &AppState, request: Request, pending: bool) -> Response {
+async fn logout_sessions(
+    state: &AppState,
+    request: Request,
+    pending: crate::panel::oauth_logout::Logout,
+) -> Response {
     let unsupported = || {
         failure(
             StatusCode::NOT_IMPLEMENTED,
@@ -615,25 +619,38 @@ async fn logout_refresh(state: &AppState, request: Request, pending: bool) -> Re
             "OAuth logout is unsupported in this build",
         )
     };
-    let req: RefreshRequest = body(request).await.unwrap_or_default();
     let Some(panel) = state.panel.as_ref() else {
-        return if pending {
+        return if pending.unsupported || pending.has_state {
             unsupported()
         } else {
             unavailable()
         };
     };
-    if let Some(token) = req.refresh_token.filter(|s| !s.is_empty())
-        && matches!(
-            panel.auth_state.revoke(&token),
-            Err(SessionError::Unavailable)
-        )
+    let req: RefreshRequest = body(request).await.unwrap_or_default();
+    let failed = req
+        .refresh_token
+        .filter(|s| !s.is_empty())
+        .is_some_and(|token| {
+            matches!(
+                panel.auth_state.revoke(&token),
+                Err(SessionError::Unavailable)
+            )
+        });
+    // As in Go, pending logout is best effort and reveals no lookup result.
+    // Do not let a locked row prevent browser cleanup or refresh revocation.
+    if let Some((session, browser)) = pending.pair
+        && panel
+            .store
+            .consume_pending_logout(&session, &browser)
+            .await
+            .is_err()
     {
+        eprintln!("pending OAuth logout could not be confirmed");
+    }
+    if failed {
         return unavailable();
     }
-    // Do not claim that an unfinished provider session was consumed, but
-    // never let that stop logout from burning the supplied local refresh.
-    if pending {
+    if pending.unsupported {
         return unsupported();
     }
     success(json!({"message":"Logged out successfully"}))

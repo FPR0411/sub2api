@@ -584,3 +584,29 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 140 passed outside the opt-in suites
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Pending OAuth logout and cookie scopes — P3.22i
+
+References under `backend/internal`: `handler/auth_handler.go:722-742`, `handler/auth_oauth_pending_flow.go:127-169,1480-1531`, `handler/auth_oauth_logout_test.go:15-68`, `handler/auth_linuxdo_oauth.go:1020-1038`, `service/auth_pending_identity_service.go:299-310,327-441`. The mounted method/path count stays at 50/743. No provider callback or external browser session was used.
+
+The first five synthetic PostgreSQL router tests reproduced two 501 responses, only one of 23 required deletion headers, and two valid sessions that were not consumed. The configured panel now decodes the first matching raw-base64url cookies across Cookie headers, including quoted values. Both decoded values must be nonblank even for a legacy row with no browser key. Rust additionally limits each encoded value to 4096 bytes and rejects invalid UTF-8 and NUL. Missing or invalid credentials, browser mismatch, an expired session or completion code, or replay all leave the existing row untouched and do not disclose the lookup result.
+
+The bounded store transaction takes a row lock, rechecks deadlines using a fresh statement timestamp and changes one live row at most. It clears the completion code hash and expiry and removes only `access_token`, `refresh_token`, `expires_in` and `token_type` from an object-valued `completion_response`. Unrelated fields, upstream claims, non-object completion data and other rows survive. Three concurrent consumers produced one winner; a real lock wait observed using `pg_blocking_pids` verified that replacing the browser key prevents the previous browser from consuming the row. A 500 ms lock timeout rolls back the pending operation. As in Go, HTTP logout is best effort: a blocked write still allows local refresh revocation and browser cleanup. The test verifies an unchanged row on timeout and consumption on a later request that explicitly resubmits the pair.
+
+Browsers normally omit cookies scoped to `/api/v1/auth/oauth` on `/api/v1/auth/logout`. Deletions therefore do not depend on incoming cookies. An offline comparison (`GO111MODULE=off`, `GOPROXY=off`, `go run target/p322i-cookie-check.go`) extracted the Go cleanup function and seven helpers from `aa5d53fe81509314f371d53e3b3aa6495ac88b00`, using a recorder and a synthetic secure flag in place of Gin. All 46 direct/Secure reference headers matched the Rust scope order and format. HTTP tests separately checked the 23 exact headers in each mode. Only empty deletion headers are cached. DingTalk and email-provider cookies and `oauth_promo_code` are not in that Go cleanup list; Rust still returns 501 for these after local cleanup. A missing panel cannot claim pending-session revocation. The ignored comparison fixture is not part of the product.
+
+Local commands (`SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`):
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked bind_cookie::oauth_logout:: -- --ignored --test-threads=1  # RED: 5 behavioral failures
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 email_binding::bind_cookie::  # 12 passed
+cargo test -p sub2api-server --test auth_http --offline --locked logout  # 1 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 email_binding::bind_cookie:: email_binding::session_binding:: email_binding::revoke_sessions::  # 26 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 email_binding::bind_cookie::oauth_logout::  # 8 passed after refactoring
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 124 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 140 passed outside the opt-in suites
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

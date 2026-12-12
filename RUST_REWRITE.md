@@ -238,9 +238,13 @@ When binding is enabled, a changed peer or normalized User-Agent on a bound JWT 
 
 `POST /api/v1/auth/oauth/bind-token` hands a verified access JWT to the browser via a scoped ten-minute HttpOnly cookie and an empty 204. Logout expires that cookie regardless of the incoming path and still revokes the submitted local refresh if other OAuth state is unsupported. No provider GET, callback, account binding or full browser acceptance yet.
 
-### Next slice — P3.22i pending OAuth logout
+### Closed slice — P3.22i pending OAuth logout
 
-Compare `consumePendingOAuthSessionOnLogout` and `clearOAuthLogoutCookies` with existing PostgreSQL rows. Test browser-key matching, expiration of both session and completion code, atomic consumption under contention, sanitizing the stored completion response, replay, and the exact cookie paths on logout. Preserve explicit failure for unsupported state. Do not start live provider traffic. Provider GET, handoff consumption, callback and identity persistence follow separately.
+The existing logout route emits all 23 deletions at their Go paths. A matching browser/session pair can consume a live PostgreSQL row exactly once and remove the stored completion credentials without returning them. Local refresh revocation precedes the best-effort pending write. Browser deletion alone does not prove database consumption. DingTalk, email OAuth and promo state outside the Go cleanup list still report 501 when supplied.
+
+### Next slice — P3.22j LinuxDo binding start
+
+Begin with `GET /api/v1/auth/oauth/linuxdo/bind/start`. Compare the forced binding intent, provider and backend-mode settings, handoff-cookie validation and expiry, return-path filtering, state, browser key, signed binding context, PKCE and authorization response with Go. Validate against synthetic loopback configurations without following live redirects. Keep provider callback, exchange, persistence and other providers separate from starting authorization.
 
 ## Delivery gates
 
