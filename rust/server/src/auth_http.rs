@@ -336,10 +336,10 @@ pub(super) async fn login(State(state): State<Arc<AppState>>, request: Request) 
             json!({"requires_2fa":true,"temp_token":token,"user_email_masked":masked_email(&user.email)}),
         );
     }
-    login_response(panel, &user, version, &bound, &settings, now, false)
+    login_response(panel, &user, version, &bound, &settings, now, false).await
 }
 
-fn login_response(
+async fn login_response(
     panel: &Panel,
     user: &Identity,
     version: i64,
@@ -357,6 +357,9 @@ fn login_response(
     } else {
         ""
     };
+    if panel.store.record_successful_login(user).await.is_err() {
+        eprintln!("Unable to record successful login activity");
+    }
     match token_pair(panel, user, version, bound, None, now, totp_verified) {
         Ok(mut pair) => {
             pair["user"] = user_json;
@@ -484,7 +487,7 @@ pub(super) async fn login_totp(State(state): State<Arc<AppState>>, request: Requ
     if let Err(error) = totp.finish(&req.temp_token, now, valid) {
         return challenge_error(error);
     }
-    login_response(panel, &user, version, &bound, &settings, now, true)
+    login_response(panel, &user, version, &bound, &settings, now, true).await
 }
 
 #[derive(Default, Deserialize)]

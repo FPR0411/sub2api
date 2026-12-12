@@ -1408,6 +1408,26 @@ async fn totp_login_requires_a_challenge_before_issuing_tokens() {
     let request = |path, data| router_json_request(router.clone(), "POST", path, "", data);
     let credentials = serde_json::json!({"email":email,"password":password});
     let prior = request("/api/v1/auth/login", credentials.clone()).await;
+    let activity_sql = "SELECT last_login_at,last_active_at FROM public.users WHERE id=$1";
+    let identity_sql = "SELECT user_id,metadata->>'source' FROM public.auth_identities WHERE provider_type='email' AND provider_key='email' AND provider_subject=$1";
+    let after_password = fixture.db.query_one(activity_sql, &[&id]).await.unwrap();
+    let password_identity = fixture.db.query_opt(identity_sql, &[&email]).await.unwrap();
+    fixture
+        .db
+        .execute(
+            "UPDATE public.users SET last_login_at=NULL,last_active_at=NULL WHERE id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    fixture
+        .db
+        .execute(
+            "DELETE FROM public.auth_identities WHERE user_id=$1 AND provider_type='email'",
+            &[&id],
+        )
+        .await
+        .unwrap();
     fixture.db.execute(set, &[&setting, &"true"]).await.unwrap();
     let stale_refresh = request(
         "/api/v1/auth/refresh",
@@ -1441,6 +1461,13 @@ async fn totp_login_requires_a_challenge_before_issuing_tokens() {
         .as_str()
         .unwrap_or_default();
     let path = "/api/v1/auth/login/2fa";
+    let wrong = request(
+        path,
+        serde_json::json!({"temp_token":token,"totp_code":"xxxxxx"}),
+    )
+    .await;
+    let before_totp = fixture.db.query_one(activity_sql, &[&id]).await.unwrap();
+    let identity_before_totp = fixture.db.query_opt(identity_sql, &[&email]).await.unwrap();
     let first = request(path, good(token));
     let second = request(path, good(token));
     let (one, two) = tokio::join!(first, second);
@@ -1449,11 +1476,14 @@ async fn totp_login_requires_a_challenge_before_issuing_tokens() {
     } else {
         (two, one)
     };
+    let after_totp = fixture.db.query_one(activity_sql, &[&id]).await.unwrap();
+    let totp_identity = fixture.db.query_opt(identity_sql, &[&email]).await.unwrap();
     let refresh = request(
         "/api/v1/auth/refresh",
         serde_json::json!({"refresh_token":winner.1["data"]["refresh_token"]}),
     )
     .await;
+    let after_refresh = fixture.db.query_one(activity_sql, &[&id]).await.unwrap();
     let replay = request(path, good(token)).await;
     if let Some(row) = before {
         let value: &str = row.get(0);
@@ -1475,6 +1505,30 @@ async fn totp_login_requires_a_challenge_before_issuing_tokens() {
     }
     fixture.cleanup().await;
     assert_eq!(prior.0, StatusCode::OK);
+    assert_eq!(wrong.1["reason"], "TOTP_INVALID_CODE");
+    assert!(identity_before_totp.is_none());
+    assert!(before_totp.get::<_, Option<SystemTime>>(0).is_none());
+    assert!(before_totp.get::<_, Option<SystemTime>>(1).is_none());
+    for column in 0..2 {
+        assert_eq!(
+            after_refresh.get::<_, Option<SystemTime>>(column),
+            after_totp.get::<_, Option<SystemTime>>(column)
+        );
+    }
+    for (activity, identity) in [
+        (after_password, password_identity),
+        (after_totp, totp_identity),
+    ] {
+        let login: Option<SystemTime> = activity.get(0);
+        assert!(
+            login.is_some(),
+            "successful login should record its timestamp"
+        );
+        assert_eq!(activity.get::<_, Option<SystemTime>>(1), login);
+        let row = identity.expect("successful login should backfill its email identity");
+        assert_eq!(row.get::<_, i64>(0), id);
+        assert_eq!(row.get::<_, &str>(1), "auth_service_login_backfill");
+    }
     assert_eq!(stale_refresh.0, StatusCode::UNAUTHORIZED);
     assert_eq!(stale_refresh.1["reason"], "TOKEN_REVOKED");
     assert_eq!(unknown.0, StatusCode::BAD_REQUEST);

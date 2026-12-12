@@ -159,6 +159,45 @@ impl LocalStore {
         Ok(())
     }
 
+    /// Best-effort activity update for a completed login using the authenticated credentials.
+    pub async fn record_successful_login(&self, user: &Identity) -> Result<(), ProfileError> {
+        let _admitted = self
+            .admission
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StoreError::Busy)?;
+        let object = tokio::time::timeout(self.limits.acquire_timeout, self.pool.get())
+            .await
+            .map_err(|_| StoreError::AcquireTimeout)?
+            .map_err(|_| StoreError::Unavailable)?;
+        let mut lease = QuarantinedClient {
+            object: Some(object),
+            clean: false,
+        };
+        let client = lease.object.as_mut().expect("owned until drop");
+        tokio::time::timeout(self.limits.operation_timeout, async {
+            let tx = client.transaction().await.map_err(read_error)?;
+            tx.batch_execute(&format!(
+                "SET LOCAL search_path = pg_catalog, public; SET LOCAL statement_timeout = {};",
+                self.limits.statement_timeout.as_millis(),
+            )).await.map_err(read_error)?;
+            let updated = tx.execute(
+                "UPDATE public.users SET
+                   last_login_at=GREATEST(last_login_at,statement_timestamp()),
+                   last_active_at=GREATEST(last_active_at,statement_timestamp()),
+                   updated_at=GREATEST(updated_at,statement_timestamp())
+                 WHERE id=$1 AND email=$2 AND password_hash=$3 AND deleted_at IS NULL AND status='active'",
+                &[&user.id, &user.email, &user.password_hash.expose_secret()],
+            ).await.map_err(read_error)?;
+            if updated == 1 && let Some(subject) = email_identity_subject(&user.email) {
+                insert_email_identity(&tx, user.id, &subject, "auth_service_login_backfill").await?;
+            }
+            tx.commit().await.map_err(|_| ProfileError::OutcomeUnknown)
+        }).await.map_err(|_| ProfileError::OutcomeUnknown)??;
+        lease.clean = true;
+        Ok(())
+    }
+
     /// Users/existence/status are intentionally a separate caller-owned lookup.
     pub async fn profile_extras_by_id(&self, user_id: i64) -> Result<ProfileExtras, ProfileError> {
         let _admitted = self
@@ -275,11 +314,7 @@ async fn update_transaction(
     Ok((user, extras))
 }
 
-async fn ensure_email_identity(
-    tx: &deadpool_postgres::Transaction<'_>,
-    user_id: i64,
-    email: &str,
-) -> Result<(), ProfileError> {
+fn email_identity_subject(email: &str) -> Option<String> {
     let subject = normalize_email(email);
     let synthetic = [
         "@linuxdo-connect.invalid",
@@ -287,13 +322,32 @@ async fn ensure_email_identity(
         "@wechat-connect.invalid",
         "@dingtalk-connect.invalid",
     ];
-    if !subject.is_empty() && !synthetic.iter().any(|suffix| subject.ends_with(suffix)) {
-        tx.execute(
-            "INSERT INTO public.auth_identities(user_id,provider_type,provider_key,provider_subject,verified_at,metadata)
-             VALUES($1,'email','email',$2,statement_timestamp(),'{\"source\":\"user_repo_update\"}')
-             ON CONFLICT(provider_type,provider_key,provider_subject) DO NOTHING",
-            &[&user_id,&subject],
-        ).await.map_err(read_error)?;
+    (!subject.is_empty() && !synthetic.iter().any(|suffix| subject.ends_with(suffix)))
+        .then_some(subject)
+}
+
+async fn insert_email_identity(
+    tx: &deadpool_postgres::Transaction<'_>,
+    user_id: i64,
+    subject: &str,
+    source: &str,
+) -> Result<(), ProfileError> {
+    tx.execute(
+        "INSERT INTO public.auth_identities(user_id,provider_type,provider_key,provider_subject,verified_at,metadata)
+         VALUES($1,'email','email',$2,statement_timestamp(),jsonb_build_object('source',$3::text))
+         ON CONFLICT(provider_type,provider_key,provider_subject) DO NOTHING",
+        &[&user_id, &subject, &source],
+    ).await.map_err(read_error)?;
+    Ok(())
+}
+
+async fn ensure_email_identity(
+    tx: &deadpool_postgres::Transaction<'_>,
+    user_id: i64,
+    email: &str,
+) -> Result<(), ProfileError> {
+    if let Some(subject) = email_identity_subject(email) {
+        insert_email_identity(tx, user_id, &subject, "user_repo_update").await?;
         let owner: i64 = tx
             .query_one(
                 "SELECT user_id FROM public.auth_identities WHERE provider_type='email'

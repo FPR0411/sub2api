@@ -40,7 +40,7 @@ Work is tracked by **closed deliverables**, not by edits or test-count percentag
 | P0 — frozen baseline and compatibility ledger | Pin the exact Go/Vue baseline; enumerate endpoint patterns and feature families; record current Rust route coverage, major config families and data/migration risks. | **Closed** — source identity checked against the pinned commit; current route delta and config/data boundaries recorded in `RUST_FEATURE_MATRIX.md`. |
 | P1 — bounded runtime foundation | Safe experimental config, bounded request/response/SSE handling, admission/cancellation and deterministic loopback mock behavior; explicitly keep production relay off. | **Closed for this boundary** — the loopback/mock path is tested. Slow-connection and whole-service hardening are intentionally reserved for P7, not silently treated as done. |
 | P2 — PostgreSQL compatibility substrate | Original migration semantics and reusable bounded DB/repository/transaction primitives verified with disposable PostgreSQL; no production data or rollout claim. | **Closed for this substrate only** — all 306 original SQL migrations and focused store primitives have local test evidence. Application startup migration, remote-DB/TLS policy and existing-data rollout remain P7 gates. |
-| P3 — identity and user self-service APIs | Complete each authenticated user workflow against original ownership, DTO, pagination, errors and persistence contracts; close one endpoint family before advancing. | **In progress** — auth/profile, key and group routes are partial. Usage and platform quota reads, local authenticated rate limits, self-service profile writes, password changes and TOTP reads have passed focused checks. P3.15 has passed local verification. |
+| P3 — identity and user self-service APIs | Complete each authenticated user workflow against original ownership, DTO, pagination, errors and persistence contracts; close one endpoint family before advancing. | **In progress** — auth/profile, key and group routes are partial. Usage and platform quota reads, local authenticated rate limits, self-service profile writes, password changes, TOTP reads and login with TOTP have passed focused checks. P3.16 covers successful login activity. |
 | P4 — durable usage and billing integration | Join provider usage extraction to idempotent PostgreSQL settlement, usage-log writes, retry/reconciliation and quota/window updates; prove no billable work is silently lost. | Not started end-to-end — tested billing repository primitives are not connected to HTTP requests. |
 | P5 — account scheduling and production provider gateway | Account selection/locks/failover, credentials and OAuth refresh, then protocol/provider adapters behind the P4 billing gate. No real provider calls during tests. | Not started — current gateway is loopback mock only. |
 | P6 — remaining user/admin/business surface | Finish user APIs, admin scopes and workflows, subscriptions, payment, monitoring, audit, backup, MCP/plugin and background-job parity, or document any deliberate unsupported capability. | Not started. |
@@ -146,9 +146,17 @@ Mounted authenticated routes use a per-user 60-second global budget. Usage route
 
 The authenticated TOTP reads return the stored enrollment, optional Unix timestamp, global feature flag and the verification method selected by the email-verification setting and the user's stored role. Administrators use password verification.
 
-### Locally verified slice — P3.15 password login with TOTP
+### Closed slice — P3.15 password login with TOTP
 
-Password login issues a five-minute challenge, and `POST /api/v1/auth/login/2fa` verifies a six-digit TOTP code using the existing Go AES-256-GCM ciphertext. Tests cover single-use completion, expiry and per-user attempts. Challenge state is process-local, and the remote branch update remains pending. Enrollment, OAuth binding and recording successful login activity are separate work.
+Password login issues a five-minute challenge, and `POST /api/v1/auth/login/2fa` verifies a six-digit TOTP code using the existing Go AES-256-GCM ciphertext. Tests cover single-use completion, expiry and per-user attempts. Challenge state is process-local. The fork branch was verified at `86f3da398a62510a5d9b57057aa5a8177b1abf0c`. Enrollment and OAuth binding are separate work.
+
+### Closed slice — P3.16 successful login activity
+
+Completed password and TOTP authentication record the Go login timestamps and backfill the canonical email identity. Pending challenges, wrong codes and token refreshes leave login activity alone. Backfill preserves existing identity ownership. Provider first-bind grants remain a separate flow.
+
+### Next slice — P3.17 TOTP enrollment
+
+Port password-verified setup and enable, with bounded setup state, Go-compatible encrypted persistence and audit. Email verification uses its own transport and will be covered with the email workflow.
 
 ## Delivery gates
 
