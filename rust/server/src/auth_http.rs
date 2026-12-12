@@ -26,7 +26,9 @@ use sub2api_auth::{access_claims, derived_token_version, session_binding_hash, s
 use sub2api_store::{
     identity::{Identity, IdentityError},
     profile::ProfileExtras,
-    registration::{InvitationStatus, PasswordRegistration, RegistrationError, registration_inbox},
+    registration::{
+        DomainQuota, InvitationStatus, PasswordRegistration, RegistrationError, registration_inbox,
+    },
     settings::{SettingsLimits, SettingsRepository, SettingsValues},
 };
 const BODY_LIMIT: usize = 16 * 1024;
@@ -843,23 +845,11 @@ async fn send_registration_code(panel: &Panel, request: Request) -> Result<(), R
         return Err(response);
     }
     check_registration_open(&settings, &email)?;
-    if panel
-        .store
-        .registration_email_exists(&email)
-        .await
-        .map_err(|_| unavailable())?
-    {
-        return Err(failure(
-            StatusCode::CONFLICT,
-            "EMAIL_EXISTS",
-            "email already exists",
-        ));
-    }
     let policy = repository
         .get_many(REGISTRATION_ADDRESS_SETTINGS)
         .await
         .map_err(|_| unavailable())?;
-    check_registration_address(&policy, &email)?;
+    check_registration_address(panel, &policy, &email).await?;
     let smtp_settings = repository
         .get_many(SMTP_KEYS)
         .await
@@ -899,7 +889,36 @@ fn check_registration_open(settings: &SettingsValues, email: &str) -> Result<(),
     Ok(())
 }
 
-fn check_registration_address(settings: &SettingsValues, email: &str) -> Result<(), Response> {
+fn registration_error(error: RegistrationError) -> Response {
+    match error {
+        RegistrationError::DomainLimit => failure(
+            StatusCode::BAD_REQUEST,
+            "EMAIL_DOMAIN_REGISTRATION_LIMIT",
+            "this email domain cannot register another account; use a mainstream email or contact support to add the enterprise domain",
+        ),
+        RegistrationError::InvalidInvitation => invalid_invitation(),
+        RegistrationError::ExistingEmail => {
+            failure(StatusCode::CONFLICT, "EMAIL_EXISTS", "email already exists")
+        }
+        _ => unavailable(),
+    }
+}
+
+async fn check_registration_address(
+    panel: &Panel,
+    settings: &SettingsValues,
+    email: &str,
+) -> Result<Option<DomainQuota>, Response> {
+    // Preserve duplicate-inbox precedence over the domain limit. Creation
+    // repeats both checks under the original Go transaction locks.
+    if panel
+        .store
+        .registration_email_exists(email)
+        .await
+        .map_err(registration_error)?
+    {
+        return Err(registration_error(RegistrationError::ExistingEmail));
+    }
     let string_list = |key| -> Result<Vec<String>, Response> {
         let value = settings.get(key).unwrap_or_default().trim();
         if value.is_empty() {
@@ -920,33 +939,43 @@ fn check_registration_address(settings: &SettingsValues, email: &str) -> Result<
             "this email address is not allowed",
         ));
     }
-    let whitelist = string_list("registration_email_suffix_whitelist")?;
+    let raw = string_list("registration_email_suffix_whitelist")?;
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let whitelist = crate::public_settings::normalize_registration_suffixes(raw.into_iter());
+    if whitelist.is_empty() {
+        // Malformed non-empty policy must never silently open registration.
+        return Err(unavailable());
+    }
     let domain = email
         .rsplit_once('@')
-        .map(|(_, domain)| domain.to_ascii_lowercase())
+        .map(|(_, domain)| domain.trim_end_matches('.').to_ascii_lowercase())
         .unwrap_or_default();
-    if !whitelist.is_empty()
-        && !whitelist.iter().any(|suffix| {
-            let suffix = suffix.trim().to_ascii_lowercase();
-            if let Some(base) = suffix.strip_prefix("*.") {
-                return domain == base
-                    || domain
-                        .strip_suffix(base)
-                        .is_some_and(|prefix| prefix.ends_with('.'));
-            }
-            domain == suffix.strip_prefix('@').unwrap_or(&suffix)
-        })
-    {
-        if settings.get("registration_email_domain_quota_enabled") == Some("true") {
-            return Err(registration_unsupported());
+    if whitelist.iter().any(|suffix| {
+        if let Some(base) = suffix.strip_prefix("*.") {
+            return domain == base
+                || domain
+                    .strip_suffix(base)
+                    .is_some_and(|prefix| prefix.ends_with('.'));
         }
-        return Err((StatusCode::BAD_REQUEST, Json(json!({
-            "code":400,"reason":"EMAIL_SUFFIX_NOT_ALLOWED",
-            "message":format!("email suffix is not allowed, allowed suffixes: {}", whitelist.join(", ")),
-            "metadata":{"allowed_suffixes":whitelist.join(","),"allowed_suffix_count":whitelist.len().to_string()}
-        }))).into_response());
+        suffix.strip_prefix('@') == Some(domain.as_str())
+    }) {
+        return Ok(None);
     }
-    Ok(())
+    if settings.get("registration_email_domain_quota_enabled") == Some("true") {
+        return panel
+            .store
+            .check_registration_domain(email)
+            .await
+            .map(Some)
+            .map_err(registration_error);
+    }
+    Err((StatusCode::BAD_REQUEST, Json(json!({
+        "code":400,"reason":"EMAIL_SUFFIX_NOT_ALLOWED",
+        "message":format!("email suffix is not allowed, allowed suffixes: {}", whitelist.join(", ")),
+        "metadata":{"allowed_suffixes":whitelist.join(","),"allowed_suffix_count":whitelist.len().to_string()}
+    }))).into_response())
 }
 
 async fn register_password(panel: &Panel, request: Request) -> Result<Value, Response> {
@@ -1020,7 +1049,7 @@ async fn register_password(panel: &Panel, request: Request) -> Result<Value, Res
         .get_many(SIGNUP_SETTINGS)
         .await
         .map_err(|_| unavailable())?;
-    check_registration_address(&signup, &input.email)?;
+    let domain_quota = check_registration_address(panel, &signup, &input.email).await?;
     let defaults = signup_defaults(&signup, &input)?;
     let hash = panel
         .passwords
@@ -1042,6 +1071,7 @@ async fn register_password(panel: &Panel, request: Request) -> Result<Value, Res
         .store
         .create_password_account(PasswordRegistration {
             invitation,
+            domain_quota,
             email: &input.email,
             password_hash: hash.expose_hash(),
             balance: &balance,
@@ -1050,13 +1080,7 @@ async fn register_password(panel: &Panel, request: Request) -> Result<Value, Res
             settings: &expected,
         })
         .await
-        .map_err(|error| match error {
-            RegistrationError::InvalidInvitation => invalid_invitation(),
-            RegistrationError::ExistingEmail => {
-                failure(StatusCode::CONFLICT, "EMAIL_EXISTS", "email already exists")
-            }
-            _ => unavailable(),
-        })?;
+        .map_err(registration_error)?;
     let version = derived_token_version(&user.email, user.password_hash.expose_secret(), 0);
     let bound = if signup.get("session_binding_enabled") == Some("true") {
         &bound

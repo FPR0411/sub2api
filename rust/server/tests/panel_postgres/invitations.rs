@@ -1,4 +1,4 @@
-//! Invitation HTTP contracts against the original database schema.
+//! Invitation and registration quota contracts against the original database schema.
 use super::{Fixture, StatusCode, SystemTime, application, panel_config, router_json_request};
 use serde_json::{Value, json};
 
@@ -12,6 +12,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("aliyun_captcha_enabled", "false"),
     ("registration_email_blacklist", "[]"),
     ("registration_email_suffix_whitelist", "[]"),
+    ("registration_email_domain_quota_enabled", "false"),
     ("default_subscriptions", "[]"),
     ("default_platform_quotas", "{}"),
     ("default_balance", "2.25"),
@@ -41,6 +42,7 @@ impl Invitations {
             ("balance", "unused", false),
             ("invitation", "unused", true),
             ("invitation", "expired", false),
+            ("invitation", "unused", false),
         ] {
             let row = f.db.query_one(
                 "INSERT INTO public.redeem_codes(code,type,value,status,expires_at)
@@ -214,6 +216,7 @@ async fn stale_preflight_rolls_back_the_insert_and_disabled_invites_are_ignored(
             store
                 .create_password_account(PasswordRegistration {
                     invitation: Some(invitation),
+                    domain_quota: None,
                     email: &emails[1],
                     password_hash: &"x".repeat(60),
                     balance: "0",
@@ -247,6 +250,154 @@ async fn stale_preflight_rolls_back_the_insert_and_disabled_invites_are_ignored(
     assert!(untouched);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get::<_, &str>(1), emails[0]);
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn domain_quota_serializes_sibling_subdomains_before_spending_invitations() {
+    let mut fixture = Invitations::new().await;
+    let apex = format!("{}.co.uk", fixture.f.prefix);
+    let emails = [
+        format!("one@a.{apex}"),
+        format!("two@b.{apex}"),
+        format!("three@{apex}"),
+    ];
+    let codes = [&fixture.codes[0], &fixture.codes[4]];
+    let first = application(panel_config()).unwrap();
+    let second = application(panel_config()).unwrap();
+    fixture
+        .set(
+            "registration_email_suffix_whitelist",
+            r#"["Allowed.Invalid","@allowed.invalid","*.school.invalid"]"#,
+        )
+        .await;
+    let strict = register(&first, &emails[0], codes[0]).await;
+    fixture
+        .set("registration_email_domain_quota_enabled", "true")
+        .await;
+    let (a, b) = tokio::join!(
+        register(&first, &emails[0], codes[0]),
+        register(&second, &emails[1], codes[1])
+    );
+    let (winner, loser, idx) = if a.0 == StatusCode::OK {
+        (a, b, 0)
+    } else {
+        (b, a, 1)
+    };
+    let before = fixture.f.db.query(
+        "SELECT u.email,r.code FROM public.users u LEFT JOIN public.redeem_codes r ON r.used_by=u.id
+         WHERE u.email=ANY($1)", &[&&emails[..]],
+    ).await.unwrap();
+    let send = router_json_request(
+        second.clone(),
+        "POST",
+        "/api/v1/auth/send-verify-code",
+        "",
+        json!({"email":emails[2]}),
+    )
+    .await;
+    let duplicate = register(&second, &emails[idx], codes[1 - idx]).await;
+    let root = register(&second, &emails[2], codes[1 - idx]).await;
+    // Matching wildcard includes the base itself. The losing invitation must still work.
+    fixture
+        .set(
+            "registration_email_suffix_whitelist",
+            &json!([format!("*.{apex}")]).to_string(),
+        )
+        .await;
+    let retry = register(&second, &emails[2], codes[1 - idx]).await;
+    let rows = fixture
+        .f
+        .db
+        .query(
+            "SELECT id FROM public.users WHERE email=ANY($1)",
+            &[&&emails[..]],
+        )
+        .await
+        .unwrap();
+    fixture
+        .f
+        .users
+        .extend(rows.iter().map(|row| row.get::<_, i64>(0)));
+    let winning_code = codes[idx].to_owned();
+    fixture.finish().await;
+    assert_eq!(winner.0, StatusCode::OK);
+    assert_eq!(strict.1["reason"], "EMAIL_SUFFIX_NOT_ALLOWED");
+    assert_eq!(
+        strict.1["metadata"],
+        json!({"allowed_suffixes":"@allowed.invalid,*.school.invalid","allowed_suffix_count":"2"})
+    );
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].get::<_, &str>(0), emails[idx]);
+    assert_eq!(before[0].get::<_, &str>(1), winning_code);
+    for rejected in [loser, root, send] {
+        assert_eq!(rejected.0, StatusCode::BAD_REQUEST);
+        assert_eq!(rejected.1["reason"], "EMAIL_DOMAIN_REGISTRATION_LIMIT");
+    }
+    assert_eq!(duplicate.1["reason"], "EMAIL_EXISTS");
+    assert_eq!(retry.0, StatusCode::OK);
+    assert_eq!(rows.len(), 2);
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn domain_quota_matches_live_apex_and_ignores_deleted_and_private_siblings() {
+    let mut fixture = Invitations::new().await;
+    let router = application(panel_config()).unwrap();
+    let apex = format!("{}.github.io", fixture.f.prefix);
+    let sibling = format!("alt-{}.github.io", fixture.f.prefix);
+    let (old_id, _, _) = fixture.f.user("user").await;
+    fixture
+        .f
+        .db
+        .execute(
+            "UPDATE public.users SET email=$2 WHERE id=$1",
+            &[&old_id, &format!("prior@{}.", apex.to_uppercase())],
+        )
+        .await
+        .unwrap();
+    fixture.set("invitation_code_enabled", "false").await;
+    fixture
+        .set(
+            "registration_email_suffix_whitelist",
+            r#"["@elsewhere.invalid"]"#,
+        )
+        .await;
+    fixture
+        .set("registration_email_domain_quota_enabled", "true")
+        .await;
+    let emails = [format!("a@child.{apex}"), format!("b@child.{sibling}")];
+    let blocked = register(&router, &emails[0], "").await;
+    let independent = register(&router, &emails[1], "").await;
+    fixture
+        .f
+        .db
+        .execute(
+            "UPDATE public.users SET deleted_at=now() WHERE id=$1",
+            &[&old_id],
+        )
+        .await
+        .unwrap();
+    let retry = register(&router, &emails[0], "").await;
+    let rows = fixture
+        .f
+        .db
+        .query(
+            "SELECT id FROM public.users WHERE email=ANY($1)",
+            &[&&emails[..]],
+        )
+        .await
+        .unwrap();
+    fixture
+        .f
+        .users
+        .extend(rows.iter().map(|row| row.get::<_, i64>(0)));
+    fixture.finish().await;
+    assert_eq!(blocked.0, StatusCode::BAD_REQUEST);
+    assert_eq!(blocked.1["reason"], "EMAIL_DOMAIN_REGISTRATION_LIMIT");
+    assert_eq!(independent.0, StatusCode::OK);
+    assert_eq!(retry.0, StatusCode::OK);
+    assert_eq!(rows.len(), 2);
 }
 
 #[tokio::test]

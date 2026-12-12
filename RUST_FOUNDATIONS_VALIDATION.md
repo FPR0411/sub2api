@@ -295,3 +295,21 @@ cargo fmt --all --check  # passed
 cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Registration domain quotas — P3.21e
+
+`cargo test -p sub2api-server --test panel_postgres --offline --locked invitations::domain_quota -- --ignored --test-threads=1` first returned 501 for both the allowed first account and the occupied domain (expected 200 and 400). The two passing tests now cover sibling subdomains of a `co.uk` registrable domain across two applications, the winning invitation, reuse of the losing invitation after wildcard allowlisting, duplicate email precedence, rejection before sending mail, a stored uppercase apex with a root dot, soft deletion and separate `github.io` tenants. Domain checks use the original advisory lock name and a fresh READ COMMITTED statement before insertion. A non-empty suffix list containing only malformed entries causes a service error in Rust. Go ignores malformed entries and can interpret that case as an empty list.
+
+The `golang.org/x/net v0.62.0` module matched `backend/go.sum`. Its `publicsuffix/table.go` pins [the February 6 snapshot](https://github.com/publicsuffix/list/commit/d6c92f1bbb7433e5db7b8405c25d4035fb8ff376). All 10,133 rules in [psl 2.1.187](https://crates.io/crates/psl/2.1.187) matched its ASCII rule set after punycode conversion. A local probe compared each rule at three depths plus eight additional cases against Go's `EffectiveTLDPlusOne` with the original fallback. The 30,407 ASCII cases matched. Of 457 extra literal Unicode cases, 297 initially differed. `cargo test -p sub2api-store --lib --offline --locked registration_domain_matches_go_public_suffix_rules` reproduced `child.公司.cn` instead of `公司.cn`. Keeping the original label boundaries and restricting suffix lookup to the ASCII rules fixed this case. The production helper matched all 30,864 cases on rerun. The differential probe was local. Nine representative checks remain in the Rust source.
+
+The following local checks passed with `CARGO_BUILD_JOBS=2` and `SUB2API_LOCAL_DB_TESTS=1`.
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 invitations:: password_registration public_registration_verification  # 8 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 53 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 138 passed, opt-in suites excluded
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings
+cargo build --release --offline --locked -p sub2api-server
+```

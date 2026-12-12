@@ -134,10 +134,12 @@ fn registration_email_suffixes(raw: &str) -> Vec<String> {
     let Ok(items) = serde_json::from_str::<Vec<Option<String>>>(raw.trim()) else {
         return Vec::new();
     };
+    normalize_registration_suffixes(items.into_iter().flatten())
+}
+
+pub(super) fn normalize_registration_suffixes(items: impl Iterator<Item = String>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     items
-        .into_iter()
-        .flatten()
         .filter_map(|raw| {
             // Go applies simple (single-codepoint) Unicode lowercase.
             let value: String = raw

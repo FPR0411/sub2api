@@ -186,9 +186,13 @@ Password registration creates an active user and sets the balance, concurrency, 
 
 `POST /api/v1/auth/validate-invitation-code` reports the Go type/status result without reserving the code. Registration checks expiry before consuming an email code and conditionally updates the same invitation record in the user-creation transaction. If another writer wins, the losing account is rolled back. Preflight rate limits are process-local.
 
-### Next slice — P3.21e registration domain quotas
+### Closed slice — P3.21e registration domain quotas
 
-Cover both email delivery and account creation for domains outside a configured suffix allowlist. Match Go's registrable-domain calculation and advisory lock order, test concurrent sibling subdomains, and ensure a rejected signup does not spend an invitation. Keep non-allowlisted quota handling explicitly unsupported until those checks pass.
+When a non-empty suffix allowlist and the quota switch are enabled, addresses outside the list share one live account per registrable domain. Email delivery and registration use the same checks. Account creation rechecks live users after taking the Go-compatible domain lock and before claiming an invitation. The pinned suffix rules and their Unicode behavior have been checked against `golang.org/x/net v0.62.0`.
+
+### Next slice — P3.21f signup platform quotas
+
+Read global limits and email-source overrides from the existing settings. Verify the resulting rows through the authenticated platform-quota API, including absent, zero and inherited values. Track default subscriptions and promo or referral processing separately.
 
 ## Delivery gates
 

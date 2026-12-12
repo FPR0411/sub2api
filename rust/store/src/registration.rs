@@ -1,4 +1,6 @@
 //! Transactional creation of password accounts in the existing Go schema.
+mod domain;
+
 use crate::{
     LocalStore, QuarantinedClient, StoreError, database_error,
     identity::{Identity, IdentityError, normalize_email, read_identity_row},
@@ -9,6 +11,8 @@ use std::time::Duration;
 pub enum RegistrationError {
     #[error("email already exists")]
     ExistingEmail,
+    #[error("registration domain already in use")]
+    DomainLimit,
     #[error("invalid or used invitation code")]
     InvalidInvitation,
     #[error("registration settings changed")]
@@ -38,8 +42,13 @@ pub enum InvitationStatus<'a> {
     Available(Invitation<'a>),
 }
 
+/// Only non-allowlisted registrations with the quota switch enabled carry a key.
+/// The unlocked read is advisory; creation rechecks it after locking this domain.
+pub struct DomainQuota(String);
+
 pub struct PasswordRegistration<'a> {
     pub invitation: Option<Invitation<'a>>,
+    pub domain_quota: Option<DomainQuota>,
     pub email: &'a str,
     pub password_hash: &'a str,
     pub balance: &'a str,
@@ -74,7 +83,77 @@ pub fn registration_inbox(email: &str) -> String {
     format!("{local}@{domain}")
 }
 
+fn registration_domain(email: &str) -> Result<String, RegistrationError> {
+    if email.len() > 1020 || email.contains('\0') {
+        return Err(RegistrationError::InvalidInput);
+    }
+    let normalized = normalize_email(email);
+    let (local, domain) = normalized
+        .split_once('@')
+        .ok_or(RegistrationError::InvalidInput)?;
+    let domain = domain.trim_end_matches('.');
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return Err(RegistrationError::InvalidInput);
+    }
+    Ok(domain::registrable_domain(domain).to_owned())
+}
+
+#[test]
+fn registration_domain_matches_go_public_suffix_rules() {
+    // Go's lookup table is ASCII (including punycode). It does not IDNA-encode
+    // the input before looking up an email's domain.
+    for (address, expected) in [
+        ("x@deep.child.公司.cn", "公司.cn"),
+        ("x@deep.child.xn--55qx5d.cn", "child.xn--55qx5d.cn"),
+        ("x@deep.child.aéroport.ci", "aéroport.ci"),
+        ("x@deep.学校.ORG.UK.", "学校.org.uk"),
+        ("x@a.b.github.io", "b.github.io"),
+        ("x@www.city.kawasaki.jp", "city.kawasaki.jp"),
+        ("x@team.example.co.uk", "example.co.uk"),
+        ("x@192.0.2.10", "192.0.2.10"),
+        ("x@sub.example.invalid", "example.invalid"),
+    ] {
+        assert_eq!(registration_domain(address).unwrap(), expected, "{address}");
+    }
+}
+
+async fn domain_in_use(
+    tx: &deadpool_postgres::Transaction<'_>,
+    domain: &str,
+) -> Result<bool, RegistrationError> {
+    let escaped = domain
+        .replace('!', "!!")
+        .replace('%', "!%")
+        .replace('_', "!_");
+    let exact = format!("%@{escaped}");
+    let children = format!("%@%.{escaped}");
+    let row = tx
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM public.users WHERE deleted_at IS NULL
+         AND (rtrim(lower(trim(email)), '.') LIKE $1 ESCAPE '!'
+           OR rtrim(lower(trim(email)), '.') LIKE $2 ESCAPE '!'))",
+            &[&exact, &children],
+        )
+        .await
+        .map_err(database_error)?;
+    Ok(row.try_get(0).map_err(database_error)?)
+}
+
 impl LocalStore {
+    pub async fn check_registration_domain(
+        &self,
+        email: &str,
+    ) -> Result<DomainQuota, RegistrationError> {
+        let domain = registration_domain(email)?;
+        let taken = self
+            .registration_read(async |tx| domain_in_use(tx, &domain).await)
+            .await?;
+        if taken {
+            return Err(RegistrationError::DomainLimit);
+        }
+        Ok(DomainQuota(domain))
+    }
+
     pub async fn registration_email_exists(&self, email: &str) -> Result<bool, RegistrationError> {
         if email.is_empty() || email.len() > 1020 || email.contains('\0') {
             return Err(RegistrationError::InvalidInput);
@@ -159,6 +238,11 @@ impl LocalStore {
         &self,
         input: PasswordRegistration<'_>,
     ) -> Result<Identity, RegistrationError> {
+        if let Some(quota) = &input.domain_quota
+            && quota.0 != registration_domain(input.email)?
+        {
+            return Err(RegistrationError::InvalidInput);
+        }
         if input.email.is_empty()
             || input.email.len() > 1020
             || input.email.contains('\0')
@@ -196,6 +280,7 @@ impl LocalStore {
             || matches!(
                 &result,
                 Err(RegistrationError::ExistingEmail
+                    | RegistrationError::DomainLimit
                     | RegistrationError::SettingsChanged
                     | RegistrationError::InvalidInvitation)
             )
@@ -223,21 +308,39 @@ async fn create_account(
     input: PasswordRegistration<'_>,
     statement_timeout: Duration,
 ) -> Result<Identity, RegistrationError> {
-    let tx = client.transaction().await.map_err(database_error)?;
+    let tx = client
+        .build_transaction()
+        .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
+        .start()
+        .await
+        .map_err(database_error)?;
     configure_transaction(&tx, statement_timeout).await?;
     let normalized = normalize_email(input.email);
     let inbox = registration_inbox(input.email);
+    let domain = input.domain_quota.as_ref().map(|quota| quota.0.as_str());
     // Key names and lexical lock order match Go, including for a concurrent legacy writer.
-    for key in [
+    let locks = [
         format!("users:email-alias-identity:{inbox}"),
         format!("users:normalized-email:{normalized}"),
-    ] {
+    ];
+    for key in locks
+        .into_iter()
+        .chain(domain.map(|d| format!("users:registration-email-domain:{d}")))
+    {
         let lock_id = key.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
         }) as i64;
         tx.query_one("SELECT pg_advisory_xact_lock($1)", &[&lock_id])
             .await
             .map_err(database_error)?;
+    }
+    // A separate statement under READ COMMITTED sees the previous lock
+    // holder's committed signup. No invitation is consumed on rejection.
+    if let Some(domain) = domain
+        && domain_in_use(&tx, domain).await?
+    {
+        tx.rollback().await.map_err(database_error)?;
+        return Err(RegistrationError::DomainLimit);
     }
     if existing_inbox(&tx, &normalized, &inbox).await? {
         tx.rollback().await.map_err(database_error)?;
