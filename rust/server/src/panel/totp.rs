@@ -1,7 +1,7 @@
 use super::{Authenticated, Scope, authenticate, peer_ip, user_agent};
 use crate::{
     AppState, auth_http,
-    totp_login::{ChallengeError, SETUP_TTL},
+    totp_login::{ChallengeError, SETUP_TTL, STEP_UP_TTL, StepUpKey},
 };
 use axum::{
     Json,
@@ -129,7 +129,7 @@ fn version(auth: &Authenticated) -> i64 {
     derived_token_version(&auth.user.email, auth.user.password_hash.expose_secret(), 0)
 }
 
-fn authenticate_totp_request<'a>(
+pub(super) fn authenticate_totp_request<'a>(
     state: &'a AppState,
     request: &Request,
 ) -> impl Future<Output = Result<Authenticated, Response>> + Send + use<'a> {
@@ -340,4 +340,92 @@ pub(crate) async fn disable_totp(State(state): State<Arc<AppState>>, request: Re
 
 fn totp_success() -> Response {
     Json(json!({"code":0,"message":"success","data":{"success":true}})).into_response()
+}
+
+#[derive(Deserialize)]
+struct StepUpRequest {
+    code: String,
+}
+
+fn step_up_key(auth: &Authenticated) -> Option<(StepUpKey, &str)> {
+    let encrypted = auth
+        .user
+        .totp_secret_encrypted
+        .as_ref()
+        .filter(|_| auth.user.totp_enabled)?
+        .expose_secret();
+    Some((
+        StepUpKey::new(auth.user.id, version(auth), &auth.session_id, encrypted),
+        encrypted,
+    ))
+}
+
+pub(crate) async fn step_up(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let auth = match authenticate_totp_request(&state, &request).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let input = match auth_http::body::<StepUpRequest>(request).await {
+        Ok(input) if !input.code.is_empty() => input,
+        _ => return super::handler_error(StatusCode::BAD_REQUEST, 400, "TOTP code is required"),
+    };
+    let Some((key, encrypted)) = step_up_key(&auth) else {
+        return auth_http::failure(
+            StatusCode::BAD_REQUEST,
+            "TOTP_NOT_SETUP",
+            "totp is not set up for this account",
+        );
+    };
+    let panel = state.panel.as_ref().expect("authentication requires panel");
+    let Some(totp) = &panel.totp_login else {
+        return unavailable();
+    };
+    let now = match auth_http::clock() {
+        Ok(now) => now,
+        Err(response) => return response,
+    };
+    let valid = match totp.verify(encrypted, &input.code, now) {
+        Ok(valid) => valid,
+        Err(_) => {
+            return auth_http::failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "TOTP_VERIFY_ERROR",
+                "failed to verify totp code",
+            );
+        }
+    };
+    match totp.grant_step_up(key, now, valid) {
+        Ok(()) => Json(
+            json!({"code":0,"message":"success","data":{"verified":true,"expires_in":STEP_UP_TTL}}),
+        )
+        .into_response(),
+        Err(error) => auth_http::challenge_error(error),
+    }
+}
+
+pub(super) fn require_step_up(panel: &super::Panel, auth: &Authenticated) -> Result<(), Response> {
+    let Some((key, _)) = step_up_key(auth) else {
+        return Err(super::error(
+            StatusCode::FORBIDDEN,
+            "STEP_UP_TOTP_NOT_ENABLED",
+            "This operation requires two-factor authentication; please enable TOTP first",
+        ));
+    };
+    let unavailable = || {
+        super::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "STEP_UP_UNAVAILABLE",
+            "Step-up verification service unavailable",
+        )
+    };
+    let totp = panel.totp_login.as_ref().ok_or_else(unavailable)?;
+    let now = auth_http::clock().map_err(|_| unavailable())?;
+    if !totp.has_step_up(key, now).map_err(|_| unavailable())? {
+        return Err(super::error(
+            StatusCode::FORBIDDEN,
+            "STEP_UP_REQUIRED",
+            "This operation requires recent two-factor verification",
+        ));
+    }
+    Ok(())
 }

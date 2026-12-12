@@ -15,6 +15,8 @@ const MAX_ATTEMPTS: u8 = 5;
 const MAX_CHALLENGES: usize = 1_024;
 const MAX_USER_CHALLENGES: usize = 8;
 const MAX_ATTEMPT_USERS: usize = 1_024;
+pub(super) const STEP_UP_TTL: u64 = 900;
+const MAX_STEP_UP_GRANTS: usize = 1_024;
 
 type TokenHash = [u8; 32];
 
@@ -38,6 +40,26 @@ struct LoginState {
     challenges: HashMap<TokenHash, Challenge>,
     attempts: HashMap<i64, (u8, u64)>,
     setups: HashMap<i64, Setup>,
+    step_up_grants: HashMap<StepUpKey, u64>,
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+pub(super) struct StepUpKey {
+    user_id: i64,
+    digest: TokenHash,
+}
+
+impl StepUpKey {
+    pub fn new(user_id: i64, version: i64, sid: &str, encrypted: &str) -> Self {
+        let mut digest = Sha256::new();
+        digest.update(version.to_be_bytes());
+        digest.update(Sha256::digest(sid.as_bytes()));
+        digest.update(Sha256::digest(encrypted.as_bytes()));
+        Self {
+            user_id,
+            digest: digest.finalize().into(),
+        }
+    }
 }
 
 struct Setup {
@@ -102,21 +124,38 @@ impl TotpLogin {
         let hash = token_hash(token).ok_or(ChallengeError::Invalid)?;
         let mut state = self.state.lock().map_err(|_| ChallengeError::Unavailable)?;
         let challenge = state.live_challenge(&hash, now)?;
-        if valid {
-            state.challenges.remove(&hash);
-            state.attempts.remove(&challenge.user_id);
-            return Ok(());
-        }
-        state.attempts.retain(|_, (_, expires)| *expires > now);
-        if state.attempts.len() >= MAX_ATTEMPT_USERS
-            && !state.attempts.contains_key(&challenge.user_id)
+        state.record_attempt(challenge.user_id, now, valid)?;
+        state.challenges.remove(&hash);
+        Ok(())
+    }
+
+    pub fn grant_step_up(
+        &self,
+        key: StepUpKey,
+        now: u64,
+        valid: bool,
+    ) -> Result<(), ChallengeError> {
+        let mut state = self.state.lock().map_err(|_| ChallengeError::Unavailable)?;
+        state.check_attempts(key.user_id, now)?;
+        state.record_attempt(key.user_id, now, valid)?;
+        state.step_up_grants.retain(|_, expires| *expires > now);
+        if state.step_up_grants.len() >= MAX_STEP_UP_GRANTS
+            && !state.step_up_grants.contains_key(&key)
         {
             return Err(ChallengeError::Unavailable);
         }
-        let attempt = state.attempts.entry(challenge.user_id).or_default();
-        attempt.0 += 1;
-        attempt.1 = now.saturating_add(ATTEMPT_TTL);
-        Err(ChallengeError::WrongCode)
+        state
+            .step_up_grants
+            .insert(key, now.saturating_add(STEP_UP_TTL));
+        Ok(())
+    }
+
+    pub fn has_step_up(&self, key: StepUpKey, now: u64) -> Result<bool, ChallengeError> {
+        let state = self.state.lock().map_err(|_| ChallengeError::Unavailable)?;
+        Ok(state
+            .step_up_grants
+            .get(&key)
+            .is_some_and(|expires| *expires > now))
     }
 
     pub fn issue_setup(
@@ -253,14 +292,39 @@ impl LoginState {
             .get(hash)
             .filter(|entry| entry.expires_at > now)
             .ok_or(ChallengeError::Invalid)?;
+        self.check_attempts(challenge.user_id, now)?;
+        Ok(challenge)
+    }
+
+    fn check_attempts(&self, user_id: i64, now: u64) -> Result<(), ChallengeError> {
         if self
             .attempts
-            .get(&challenge.user_id)
+            .get(&user_id)
             .is_some_and(|(count, expires)| *expires > now && *count >= MAX_ATTEMPTS)
         {
             return Err(ChallengeError::TooManyAttempts);
         }
-        Ok(challenge)
+        Ok(())
+    }
+
+    fn record_attempt(
+        &mut self,
+        user_id: i64,
+        now: u64,
+        valid: bool,
+    ) -> Result<(), ChallengeError> {
+        if valid {
+            self.attempts.remove(&user_id);
+            return Ok(());
+        }
+        self.attempts.retain(|_, (_, expires)| *expires > now);
+        if self.attempts.len() >= MAX_ATTEMPT_USERS && !self.attempts.contains_key(&user_id) {
+            return Err(ChallengeError::Unavailable);
+        }
+        let attempt = self.attempts.entry(user_id).or_default();
+        attempt.0 += 1;
+        attempt.1 = now.saturating_add(ATTEMPT_TTL);
+        Err(ChallengeError::WrongCode)
     }
 }
 
@@ -348,6 +412,43 @@ mod tests {
             totp.finish_setup(7, 13, &token, "xxxxxx", 102),
             Err(ChallengeError::TooManyAttempts)
         );
+    }
+
+    #[test]
+    fn step_up_expires_and_shares_wrong_code_attempts_with_login() {
+        let totp = TotpLogin::new(&[0x42; 32]).unwrap();
+        let key = StepUpKey::new(7, 13, "first", "enrollment");
+        let login = totp.issue(7, 13, 100).unwrap();
+        assert_eq!(
+            totp.finish(&login, 100, false),
+            Err(ChallengeError::WrongCode)
+        );
+        for _ in 1..MAX_ATTEMPTS {
+            assert_eq!(
+                totp.grant_step_up(key, 101, false),
+                Err(ChallengeError::WrongCode)
+            );
+        }
+        assert_eq!(
+            totp.grant_step_up(key, 102, true),
+            Err(ChallengeError::TooManyAttempts)
+        );
+        assert_eq!(
+            totp.lookup(&login, 102).err(),
+            Some(ChallengeError::TooManyAttempts)
+        );
+        let granted_at = 101 + ATTEMPT_TTL;
+        assert!(totp.grant_step_up(key, granted_at, true).is_ok());
+        assert!(totp.has_step_up(key, granted_at + STEP_UP_TTL - 1).unwrap());
+        assert!(!totp.has_step_up(key, granted_at + STEP_UP_TTL).unwrap());
+        for other in [
+            StepUpKey::new(8, 13, "first", "enrollment"),
+            StepUpKey::new(7, 14, "first", "enrollment"),
+            StepUpKey::new(7, 13, "second", "enrollment"),
+            StepUpKey::new(7, 13, "first", "replacement"),
+        ] {
+            assert!(!totp.has_step_up(other, granted_at).unwrap());
+        }
     }
 
     #[test]

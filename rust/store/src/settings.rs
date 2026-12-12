@@ -1,5 +1,5 @@
 //! Bounded PostgreSQL settings repository; no public serialization of secrets.
-use crate::{LocalStore, QuarantinedClient, StoreError, database_error};
+use crate::{LocalStore, QuarantinedClient, StoreError, database_error, identity::Identity};
 use std::{collections::BTreeMap, fmt, time::SystemTime};
 
 /// Persistence resource caps, not application setting defaults. UTF-8 bytes are
@@ -48,6 +48,8 @@ pub enum SettingsError {
     OutputTooLarge,
     #[error("settings batch contains duplicate keys")]
     DuplicateKey,
+    #[error("administrator authorization changed before mutation")]
+    AuthorizationChanged,
     #[error("settings operation timed out; write outcome may be unknown")]
     OutcomeUnknown,
     #[error("settings commit outcome unknown")]
@@ -226,6 +228,22 @@ impl SettingsRepository<'_> {
         self.run(Operation::Delete(key)).await?;
         Ok(())
     }
+    /// Deletes the legacy key and records the verified administrator in one transaction.
+    pub async fn revoke_legacy_admin_key(
+        &self,
+        user: &Identity,
+        acknowledgement: &str,
+        step_up_enabled: bool,
+    ) -> Result<(), SettingsError> {
+        self.run(Operation::RevokeLegacyAdminKey {
+            user,
+            acknowledgement,
+            step_up_enabled,
+        })
+        .await?;
+        Ok(())
+    }
+
     /// Row existence, including empty values. Not the service's secret-configured
     /// policy, which may test nonempty or apply configuration fallback rules.
     pub async fn is_set(&self, key: &str) -> Result<bool, SettingsError> {
@@ -303,6 +321,11 @@ enum Operation<'a> {
     Read(Option<&'a [&'a str]>),
     Write(&'a [SettingWrite<'a>]),
     Delete(&'a str),
+    RevokeLegacyAdminKey {
+        user: &'a Identity,
+        acknowledgement: &'a str,
+        step_up_enabled: bool,
+    },
     Exists(&'a str),
 }
 #[derive(Default)]
@@ -339,6 +362,62 @@ async fn transaction(
             tx.execute("DELETE FROM public.settings WHERE key=$1", &[&key])
                 .await
                 .map_err(database_error)?;
+            Outcome::default()
+        }
+        Operation::RevokeLegacyAdminKey {
+            user,
+            acknowledgement,
+            step_up_enabled,
+        } => {
+            let encrypted = user
+                .totp_secret_encrypted
+                .as_ref()
+                .map(|secret| secret.expose_secret());
+            let account = tx
+                .query_opt(
+                    "SELECT 1 FROM public.users WHERE id=$1 AND email=$2 AND password_hash=$3
+                   AND deleted_at IS NULL AND status='active' AND role='admin'
+                   AND (NOT $4 OR (totp_enabled AND totp_secret_encrypted IS NOT DISTINCT FROM $5))
+                 FOR SHARE",
+                    &[
+                        &user.id,
+                        &user.email,
+                        &user.password_hash.expose_secret(),
+                        &step_up_enabled,
+                        &encrypted,
+                    ],
+                )
+                .await
+                .map_err(database_error)?;
+            let ack_key = format!("admin_compliance_acknowledgement:{}", user.id);
+            let current_ack = tx
+                .query_opt(
+                    "SELECT 1 FROM public.settings WHERE key=$1 AND value=$2 FOR SHARE",
+                    &[&ack_key, &acknowledgement],
+                )
+                .await
+                .map_err(database_error)?;
+            let current_switch = tx.query_opt(
+                "SELECT value='true' FROM public.settings WHERE key='step_up_enabled' FOR SHARE",
+                &[],
+            ).await.map_err(database_error)?;
+            let current_step_up = current_switch
+                .as_ref()
+                .map(|row| row.try_get::<_, bool>(0))
+                .transpose()
+                .map_err(database_error)?
+                .unwrap_or(false);
+            if account.is_none() || current_ack.is_none() || current_step_up != step_up_enabled {
+                return Err(SettingsError::AuthorizationChanged);
+            }
+            tx.execute("DELETE FROM public.settings WHERE key='admin_api_key'", &[])
+                .await
+                .map_err(database_error)?;
+            tx.execute(
+                "INSERT INTO public.audit_logs(actor_user_id,actor_role,auth_method,action,method,path,status_code)
+                 VALUES($1,'admin','jwt','admin.admin_api_key.delete','DELETE','/api/v1/admin/settings/admin-api-key',200)",
+                &[&user.id],
+            ).await.map_err(database_error)?;
             Outcome::default()
         }
         Operation::Exists(key) => {

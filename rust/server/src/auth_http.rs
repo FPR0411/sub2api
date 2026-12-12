@@ -397,7 +397,7 @@ struct LoginTotpRequest {
     totp_code: String,
 }
 
-fn challenge_error(error: ChallengeError) -> Response {
+pub(super) fn challenge_error(error: ChallengeError) -> Response {
     match error {
         ChallengeError::Invalid => bad_request("Invalid or expired 2FA session"),
         ChallengeError::WrongCode => failure(

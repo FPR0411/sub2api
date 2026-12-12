@@ -1795,6 +1795,154 @@ async fn totp_enrollment_persists_only_after_the_owner_confirms() {
 
 #[tokio::test]
 #[ignore = "requires opted-in disposable PostgreSQL"]
+async fn totp_step_up_protects_admin_key_revocation_by_session() {
+    let mut fixture = Fixture::new().await;
+    let (id, email, version) = fixture.user("admin").await;
+    let (other_id, other_email, other_version) = fixture.user("user").await;
+    let other = signed_token(other_id, &other_email, "user", other_version);
+    // Go-generated ciphertext for a synthetic RFC 6238 secret.
+    let encrypted =
+        "AAAAAAAAAAAAAAAAs/elvRvCx7HeFnhbYMT/AJa7vDZ/ZOnti2Hdqc9BUWS0cfOsgFDYJQQpj1fQiHvk";
+    fixture
+        .db
+        .execute(
+            "UPDATE public.users SET totp_enabled=true,totp_secret_encrypted=$2 WHERE id=$1",
+            &[&id, &encrypted],
+        )
+        .await
+        .unwrap();
+    let keys = ["step_up_enabled", "admin_api_key"];
+    let before = fixture
+        .db
+        .query(
+            "SELECT key,value,updated_at FROM public.settings WHERE key=ANY($1)",
+            &[&&keys[..]],
+        )
+        .await
+        .unwrap();
+    let set = "INSERT INTO public.settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value";
+    fixture.db.execute(set, &[&keys[0], &"true"]).await.unwrap();
+    fixture
+        .db
+        .execute(set, &[&keys[1], &"synthetic-revocable-admin-key"])
+        .await
+        .unwrap();
+    let acknowledgement_key = format!("admin_compliance_acknowledgement:{id}");
+    let mut config = panel_config();
+    config.panel.as_mut().unwrap().totp_encryption_key = Some("42".repeat(32));
+    let router = application(config).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let session = |sid: &str| {
+        let claims = access_claims(id, &email, "admin", version, sid, "", now as i64, 600).unwrap();
+        sign_hs256(&claims, &JwtSecret::new(SECRET.as_bytes())).unwrap()
+    };
+    let first = session("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let second = session("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    let revoke = |token| {
+        router_json_request(
+            router.clone(),
+            "DELETE",
+            "/api/v1/admin/settings/admin-api-key",
+            token,
+            serde_json::Value::Null,
+        )
+    };
+    let verify = |token, payload| {
+        router_json_request(
+            router.clone(),
+            "POST",
+            "/api/v1/user/totp/step-up",
+            token,
+            payload,
+        )
+    };
+    let without_ack = revoke(&first).await;
+    fixture
+        .db
+        .execute(
+            set,
+            &[&acknowledgement_key, &r#"{"version":"v2026.06.10"}"#],
+        )
+        .await
+        .unwrap();
+    let ordinary_user = revoke(&other).await;
+    let without_grant = revoke(&first).await;
+    let wrong = verify(&first, serde_json::json!({"code":"xxxxxx"})).await;
+    let key = ring::hmac::Key::new(
+        ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+        b"12345678901234567890",
+    );
+    let mac = ring::hmac::sign(&key, &(now / 30).to_be_bytes());
+    let bytes = mac.as_ref();
+    let offset = usize::from(bytes[19] & 15);
+    let digest = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    let code = format!("{:06}", (digest & 0x7fff_ffff) % 1_000_000);
+    let verified = verify(&first, serde_json::json!({"code":code})).await;
+    let different_session = revoke(&second).await;
+    let row_sql = "SELECT EXISTS (SELECT 1 FROM public.settings WHERE key='admin_api_key')";
+    let retained: bool = fixture.db.query_one(row_sql, &[]).await.unwrap().get(0);
+    let revoked = revoke(&first).await;
+    let deleted: bool = !fixture
+        .db
+        .query_one(row_sql, &[])
+        .await
+        .unwrap()
+        .get::<_, bool>(0);
+    let audit: i64 = fixture.db.query_one("SELECT count(*) FROM public.audit_logs WHERE actor_user_id=$1 AND action='admin.admin_api_key.delete' AND status_code=200 AND request_body='' AND credential_masked=''", &[&id]).await.unwrap().get(0);
+    fixture
+        .db
+        .execute(
+            "DELETE FROM public.audit_logs WHERE actor_user_id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    fixture
+        .db
+        .execute(
+            "DELETE FROM public.settings WHERE key=ANY($1) OR key=$2",
+            &[&&keys[..], &acknowledgement_key],
+        )
+        .await
+        .unwrap();
+    for setting in before {
+        let key: &str = setting.get(0);
+        let value: &str = setting.get(1);
+        let updated_at: SystemTime = setting.get(2);
+        fixture
+            .db
+            .execute(
+                "INSERT INTO public.settings(key,value,updated_at) VALUES($1,$2,$3)",
+                &[&key, &value, &updated_at],
+            )
+            .await
+            .unwrap();
+    }
+    fixture.cleanup().await;
+    assert_eq!(without_ack.0, StatusCode::LOCKED);
+    assert_eq!(without_ack.1["code"], "ADMIN_COMPLIANCE_ACK_REQUIRED");
+    assert_eq!(ordinary_user.0, StatusCode::FORBIDDEN);
+    assert_eq!(without_grant.0, StatusCode::FORBIDDEN);
+    assert_eq!(without_grant.1["code"], "STEP_UP_REQUIRED");
+    assert_eq!(wrong.1["reason"], "TOTP_INVALID_CODE");
+    assert_eq!(verified.0, StatusCode::OK);
+    assert_eq!(
+        verified.1["data"],
+        serde_json::json!({"verified":true,"expires_in":900})
+    );
+    assert_eq!(different_session.1["code"], "STEP_UP_REQUIRED");
+    assert!(retained);
+    assert_eq!(revoked.0, StatusCode::OK);
+    assert_eq!(revoked.1["data"]["message"], "Admin API key deleted");
+    assert!(deleted);
+    assert_eq!(audit, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
 async fn key_create_generates_an_owned_key_and_rejects_unsupported_controls() {
     let mut f = Fixture::new().await;
     let (id, email, version) = f.user("user").await;

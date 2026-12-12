@@ -29,9 +29,12 @@ use sub2api_store::{
     settings::SettingsError,
 };
 
+mod admin_key;
 mod totp;
+pub(super) use admin_key::revoke_legacy_admin_key;
 pub(super) use totp::{
     disable_totp, enable_totp, read_totp_status, read_totp_verification_method, start_totp_setup,
+    step_up,
 };
 
 pub(super) struct Panel {
@@ -144,6 +147,7 @@ fn user_agent(headers: &HeaderMap) -> String {
 struct Authenticated {
     user: Identity,
     settings: BTreeMap<String, String>,
+    session_id: String,
 }
 
 async fn authenticate(
@@ -292,7 +296,11 @@ async fn authenticate(
         );
         return Err(response);
     }
-    Ok(Authenticated { user, settings })
+    Ok(Authenticated {
+        user,
+        settings,
+        session_id: claims.sid,
+    })
 }
 
 /// Headers are checked before any database work so an unauthenticated request
@@ -305,7 +313,7 @@ pub(super) async fn read_profile(State(state): State<Arc<AppState>>, request: Re
     let peer = peer_ip(&request);
     let agent = user_agent(&headers);
     let is_me = request.uri().path().ends_with("/auth/me");
-    let Authenticated { user, settings } =
+    let Authenticated { user, settings, .. } =
         match authenticate(&state, &headers, &peer, &agent, Scope::Global).await {
             Ok(auth) => auth,
             Err(response) => return response,

@@ -162,9 +162,13 @@ The password path creates a five-minute enrollment session bound to the user and
 
 Password-verified disable clears the enrollment and records one sanitized success audit in the same transaction. The write checks the authenticated credentials and enrollment snapshot. The status read reports the cleared enrollment, and password-only login resumes.
 
-### Next slice — P3.19 TOTP step-up
+### Closed slice — P3.19 TOTP step-up for legacy administrator key revocation
 
-Port verification and session-bound grants together with a protected operation. Verify that the operation rejects missing and expired grants and accepts a valid grant from the same session.
+TOTP verification grants 15 minutes of elevated access to the current session. The legacy administrator key revocation is the first protected operation. It checks the stored administrator role, the current compliance acknowledgement and the step-up setting. Email verification and the remaining administrator operations are tracked separately.
+
+### Next slice — P3.20 verification email for TOTP
+
+Port the verification-code service and validate delivery through a local mail fixture. Cover code lifetime, cooldown, one-time consumption and the existing choice between email and password verification.
 
 ## Delivery gates
 
