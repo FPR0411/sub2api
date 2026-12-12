@@ -2244,6 +2244,126 @@ async fn password_registration_checks_go_gates_before_creating_an_account() {
 
 #[tokio::test]
 #[ignore = "requires opted-in disposable PostgreSQL"]
+async fn password_registration_creates_one_account_for_concurrent_email_aliases() {
+    let mut fixture = Fixture::new().await;
+    let first_email = format!("{}alias@gmail.com", fixture.prefix);
+    let second_email = format!("{}.alias+signup@googlemail.com", fixture.prefix);
+    let password = "synthetic-signup-password";
+    let settings = [
+        ("backend_mode_enabled", "false"),
+        ("registration_enabled", "true"),
+        ("email_verify_enabled", "false"),
+        ("invitation_code_enabled", "false"),
+        ("turnstile_enabled", "false"),
+        ("tencent_captcha_enabled", "false"),
+        ("aliyun_captcha_enabled", "false"),
+        ("session_binding_enabled", "false"),
+        ("registration_email_suffix_whitelist", "[]"),
+        ("registration_email_blacklist", "[]"),
+        ("default_balance", "12.5"),
+        ("default_concurrency", "7"),
+        ("default_user_rpm_limit", "21"),
+        ("default_subscriptions", "[]"),
+        ("default_platform_quotas", "{}"),
+        ("auth_source_default_email_grant_on_signup", "false"),
+    ];
+    let keys: Vec<&str> = settings.iter().map(|(key, _)| *key).collect();
+    let before = fixture
+        .db
+        .query(
+            "SELECT key,value,updated_at FROM public.settings WHERE key=ANY($1)",
+            &[&keys],
+        )
+        .await
+        .unwrap();
+    for (key, value) in settings {
+        fixture.db.execute("INSERT INTO public.settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value", &[&key,&value]).await.unwrap();
+    }
+    let first_router = application(panel_config()).unwrap();
+    let second_router = application(panel_config()).unwrap();
+    let register = |router, email| {
+        router_json_request(
+            router,
+            "POST",
+            "/api/v1/auth/register",
+            "",
+            serde_json::json!({"email":email,"password":password,"role":"admin","balance":99}),
+        )
+    };
+    let (first, second) = tokio::join!(
+        register(first_router.clone(), &first_email),
+        register(second_router, &second_email)
+    );
+    let (winner, duplicate) = if first.0 == StatusCode::OK {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let rows = fixture.db.query("SELECT id,email,role,status,balance::text,concurrency,rpm_limit,signup_source,last_login_at IS NOT NULL AND last_active_at IS NOT NULL,password_hash LIKE '$2a$%' FROM public.users WHERE email=$1 OR email=$2", &[&first_email,&second_email]).await.unwrap();
+    fixture
+        .users
+        .extend(rows.iter().map(|row| row.get::<_, i64>(0)));
+    let access = winner.1["data"]["access_token"]
+        .as_str()
+        .unwrap_or_default();
+    let profile = get("/api/v1/user/profile", access).await;
+    let email = winner.1["data"]["user"]["email"]
+        .as_str()
+        .unwrap_or_default();
+    let login = router_json_request(
+        first_router,
+        "POST",
+        "/api/v1/auth/login",
+        "",
+        serde_json::json!({"email":email,"password":password}),
+    )
+    .await;
+    fixture
+        .db
+        .execute("DELETE FROM public.settings WHERE key=ANY($1)", &[&keys])
+        .await
+        .unwrap();
+    for setting in before {
+        let key: &str = setting.get(0);
+        let value: &str = setting.get(1);
+        let updated_at: SystemTime = setting.get(2);
+        fixture
+            .db
+            .execute(
+                "INSERT INTO public.settings(key,value,updated_at) VALUES($1,$2,$3)",
+                &[&key, &value, &updated_at],
+            )
+            .await
+            .unwrap();
+    }
+    fixture.cleanup().await;
+    assert_eq!(winner.0, StatusCode::OK);
+    assert_eq!(duplicate.0, StatusCode::CONFLICT);
+    assert_eq!(duplicate.1["reason"], "EMAIL_EXISTS");
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.get::<_, &str>(1), email);
+    assert_eq!(row.get::<_, &str>(2), "user");
+    assert_eq!(row.get::<_, &str>(3), "active");
+    assert_eq!(row.get::<_, &str>(4), "12.50000000");
+    assert_eq!(row.get::<_, i32>(5), 7);
+    assert_eq!(row.get::<_, i32>(6), 21);
+    assert_eq!(row.get::<_, &str>(7), "email");
+    assert!(row.get::<_, bool>(8));
+    assert!(row.get::<_, bool>(9));
+    assert_eq!(winner.1["data"]["user"]["id"], row.get::<_, i64>(0));
+    assert_eq!(winner.1["data"]["token_type"], "Bearer");
+    assert!(
+        winner.1["data"]["refresh_token"]
+            .as_str()
+            .is_some_and(|token| token.starts_with("rt_"))
+    );
+    assert_eq!(profile.0, StatusCode::OK);
+    assert_eq!(login.0, StatusCode::OK);
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
 async fn key_create_generates_an_owned_key_and_rejects_unsupported_controls() {
     let mut f = Fixture::new().await;
     let (id, email, version) = f.user("user").await;

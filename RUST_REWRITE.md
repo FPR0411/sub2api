@@ -172,11 +172,15 @@ A local SMTP fixture verifies account-bound email codes for TOTP setup and disab
 
 ### Closed slice — P3.21a registration request gates
 
-The PostgreSQL-backed register route checks backend mode, request format, local admission, CAPTCHA settings, registration enablement, reserved addresses and required verification fields. Requests that pass these checks still receive `REGISTRATION_UNSUPPORTED` until the account transaction is available.
+The PostgreSQL-backed register route checks backend mode, request format, local admission, CAPTCHA settings, registration enablement, reserved addresses and required verification fields.
 
-### Next slice — P3.21b password account creation
+### Closed slice — P3.21b password account creation
 
-Add the transactional password registration path and test duplicate canonical addresses, signup defaults and token issuance. Add the public verification endpoint with its own admission policy before supporting email-required registration.
+Password registration creates an active user and sets the balance, concurrency, RPM and login timestamps in the existing schema. It rechecks settings in the insertion statement, uses the Go transaction lock keys to serialize inbox aliases, and returns the access and refresh token pair. The supported path covers installations without invite or email requirements or supplemental signup grants.
+
+### Next slice — P3.21c public verification email
+
+Port `POST /api/v1/auth/send-verify-code` with its own admission policy and the registration address checks. Use a loopback SMTP fixture. Verify and consume the resulting code during email-required registration.
 
 ## Delivery gates
 

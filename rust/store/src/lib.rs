@@ -10,6 +10,7 @@ pub mod key_detail;
 mod key_group;
 pub mod key_list;
 pub mod key_update;
+pub mod registration;
 pub mod settings;
 pub mod usage_list;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};

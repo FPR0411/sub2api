@@ -25,7 +25,8 @@ use sub2api_auth::{access_claims, derived_token_version, session_binding_hash, s
 use sub2api_store::{
     identity::{Identity, IdentityError},
     profile::ProfileExtras,
-    settings::SettingsLimits,
+    registration::{PasswordRegistration, RegistrationError, registration_inbox},
+    settings::{SettingsLimits, SettingsValues},
 };
 const BODY_LIMIT: usize = 16 * 1024;
 const ACCESS_SECONDS: i64 = 24 * 3600;
@@ -626,6 +627,8 @@ struct RegisterRequest {
     password: String,
     verify_code: Option<String>,
     invitation_code: Option<String>,
+    promo_code: Option<String>,
+    aff_code: Option<String>,
 }
 
 const REGISTRATION_SETTINGS: &[&str] = &[
@@ -638,9 +641,25 @@ const REGISTRATION_SETTINGS: &[&str] = &[
     "aliyun_captcha_enabled",
 ];
 
-fn registration_captcha_error(
-    settings: &sub2api_store::settings::SettingsValues,
-) -> Option<Response> {
+const SIGNUP_SETTINGS: &[&str] = &[
+    "session_binding_enabled",
+    "promo_code_enabled",
+    "registration_email_blacklist",
+    "registration_email_suffix_whitelist",
+    "registration_email_domain_quota_enabled",
+    "default_balance",
+    "default_concurrency",
+    "default_user_rpm_limit",
+    "default_subscriptions",
+    "default_platform_quotas",
+    "auth_source_default_email_grant_on_signup",
+    "auth_source_default_email_balance",
+    "auth_source_default_email_concurrency",
+    "auth_source_default_email_subscriptions",
+    "auth_source_default_email_platform_quotas",
+];
+
+fn registration_captcha_error(settings: &SettingsValues) -> Option<Response> {
     let providers = [
         (
             "turnstile_enabled",
@@ -673,12 +692,13 @@ fn registration_captcha_error(
 }
 
 pub(super) async fn register(State(state): State<Arc<AppState>>, request: Request) -> Response {
-    if let Some(panel) = state.panel.as_ref()
-        && let Err(response) = check_registration_request(panel, request).await
-    {
-        return response;
+    let Some(panel) = state.panel.as_ref() else {
+        return registration_unsupported();
+    };
+    match register_password(panel, request).await {
+        Ok(pair) => success(pair),
+        Err(response) => response,
     }
-    registration_unsupported()
 }
 
 fn registration_unsupported() -> Response {
@@ -689,10 +709,15 @@ fn registration_unsupported() -> Response {
     )
 }
 
-async fn check_registration_request(panel: &Panel, request: Request) -> Result<(), Response> {
+async fn register_password(panel: &Panel, request: Request) -> Result<Value, Response> {
     let repository = panel
         .store
-        .settings(SettingsLimits::default())
+        .settings(SettingsLimits {
+            value_bytes: 65536,
+            query_rows: 32,
+            output_bytes: 256 * 1024,
+            ..SettingsLimits::default()
+        })
         .map_err(|_| unavailable())?;
     let settings = repository
         .get_many(REGISTRATION_SETTINGS)
@@ -701,15 +726,14 @@ async fn check_registration_request(panel: &Panel, request: Request) -> Result<(
     if settings.get("backend_mode_enabled") == Some("true") {
         return Err((StatusCode::FORBIDDEN, Json(json!({"code":403,"message":"Backend mode is active. Registration and self-service auth flows are disabled."}))).into_response());
     }
-    rate(
-        &panel.auth_state,
-        "auth-register",
-        &peer(&request),
-        5,
-        clock()?,
-    )?;
+    let peer = peer(&request);
+    let bound = binding(&peer, request.headers());
+    rate(&panel.auth_state, "auth-register", &peer, 5, clock()?)?;
     let input: RegisterRequest = body(request).await?;
-    if !valid_email(&input.email) || input.password.chars().take(6).count() < 6 {
+    if input.email.chars().take(256).count() > 255
+        || !valid_email(&input.email)
+        || input.password.chars().take(6).count() < 6
+    {
         return Err(bad_request(
             "Invalid request: a valid email and a password of at least six characters are required",
         ));
@@ -757,12 +781,193 @@ async fn check_registration_request(panel: &Panel, request: Request) -> Result<(
             Some(_) => registration_unsupported(),
         });
     }
-    if needs_email && input.verify_code.as_deref().is_none_or(str::is_empty) {
+    if needs_email {
+        return Err(if input.verify_code.as_deref().is_none_or(str::is_empty) {
+            failure(
+                StatusCode::BAD_REQUEST,
+                "EMAIL_VERIFY_REQUIRED",
+                "email verification is required",
+            )
+        } else {
+            registration_unsupported()
+        });
+    }
+    let signup = repository
+        .get_many(SIGNUP_SETTINGS)
+        .await
+        .map_err(|_| unavailable())?;
+    let defaults = signup_defaults(&signup, &input)?;
+    let hash = panel
+        .passwords
+        .hash(input.password.as_bytes())
+        .await
+        .map_err(|error| match error {
+            sub2api_auth::password::PasswordError::InputTooLong => {
+                bad_request("Invalid request: password exceeds 72 bytes")
+            }
+            _ => unavailable(),
+        })?;
+    let expected: Vec<_> = REGISTRATION_SETTINGS
+        .iter()
+        .map(|key| (*key, settings.get(key)))
+        .chain(SIGNUP_SETTINGS.iter().map(|key| (*key, signup.get(key))))
+        .collect();
+    let balance = format!("{:.8}", defaults.balance);
+    let user = panel
+        .store
+        .create_password_account(PasswordRegistration {
+            email: &input.email,
+            password_hash: hash.expose_hash(),
+            balance: &balance,
+            concurrency: defaults.concurrency,
+            rpm_limit: defaults.rpm_limit,
+            settings: &expected,
+        })
+        .await
+        .map_err(|error| match error {
+            RegistrationError::ExistingEmail => {
+                failure(StatusCode::CONFLICT, "EMAIL_EXISTS", "email already exists")
+            }
+            _ => unavailable(),
+        })?;
+    let version = derived_token_version(&user.email, user.password_hash.expose_secret(), 0);
+    let bound = if signup.get("session_binding_enabled") == Some("true") {
+        &bound
+    } else {
+        ""
+    };
+    let user_json = user_dto(&user)?;
+    let mut pair = token_pair(panel, &user, version, bound, None, clock()?, false)?;
+    pair["user"] = user_json;
+    Ok(pair)
+}
+
+struct SignupDefaults {
+    balance: f64,
+    concurrency: i32,
+    rpm_limit: i32,
+}
+
+fn signup_defaults(
+    settings: &SettingsValues,
+    input: &RegisterRequest,
+) -> Result<SignupDefaults, Response> {
+    let string_list = |key| -> Result<Vec<String>, Response> {
+        let value = settings.get(key).unwrap_or_default().trim();
+        if value.is_empty() {
+            return Ok(Vec::new());
+        }
+        serde_json::from_str::<Option<Vec<String>>>(value)
+            .map(Option::unwrap_or_default)
+            .map_err(|_| unavailable())
+    };
+    let inbox = registration_inbox(&input.email);
+    if string_list("registration_email_blacklist")?
+        .iter()
+        .any(|blocked| registration_inbox(blocked) == inbox)
+    {
         return Err(failure(
             StatusCode::BAD_REQUEST,
-            "EMAIL_VERIFY_REQUIRED",
-            "email verification is required",
+            "EMAIL_BLOCKED",
+            "this email address is not allowed",
         ));
     }
-    Ok(())
+    let whitelist = string_list("registration_email_suffix_whitelist")?;
+    let domain = input
+        .email
+        .rsplit_once('@')
+        .map(|(_, domain)| domain.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !whitelist.is_empty()
+        && !whitelist.iter().any(|suffix| {
+            let suffix = suffix.trim().to_ascii_lowercase();
+            if let Some(base) = suffix.strip_prefix("*.") {
+                return domain == base
+                    || domain
+                        .strip_suffix(base)
+                        .is_some_and(|prefix| prefix.ends_with('.'));
+            }
+            domain == suffix.strip_prefix('@').unwrap_or(&suffix)
+        })
+    {
+        if settings.get("registration_email_domain_quota_enabled") == Some("true") {
+            return Err(registration_unsupported());
+        }
+        return Err((StatusCode::BAD_REQUEST, Json(json!({
+            "code":400,"reason":"EMAIL_SUFFIX_NOT_ALLOWED",
+            "message":format!("email suffix is not allowed, allowed suffixes: {}", whitelist.join(", ")),
+            "metadata":{"allowed_suffixes":whitelist.join(","),"allowed_suffix_count":whitelist.len().to_string()}
+        }))).into_response());
+    }
+    let provider_grant = settings.get("auth_source_default_email_grant_on_signup") == Some("true");
+    // Keep signup closed when configured grants cannot yet be applied atomically.
+    for (key, empty) in [
+        ("default_subscriptions", "[]"),
+        ("default_platform_quotas", "{}"),
+    ] {
+        if settings
+            .get(key)
+            .is_some_and(|value| !matches!(value.trim(), "" | "null") && value.trim() != empty)
+        {
+            return Err(registration_unsupported());
+        }
+    }
+    if provider_grant
+        && [
+            "auth_source_default_email_subscriptions",
+            "auth_source_default_email_platform_quotas",
+        ]
+        .iter()
+        .any(|key| {
+            settings
+                .get(key)
+                .is_some_and(|value| !matches!(value.trim(), "" | "[]" | "{}" | "null"))
+        })
+        || settings.get("promo_code_enabled") == Some("true")
+            && input
+                .promo_code
+                .as_deref()
+                .is_some_and(|code| !code.is_empty())
+        || input
+            .aff_code
+            .as_deref()
+            .is_some_and(|code| !code.trim().is_empty())
+    {
+        return Err(registration_unsupported());
+    }
+    let number = |key| {
+        settings
+            .get(key)
+            .and_then(|raw| raw.parse::<f64>().ok())
+            .filter(|value| value.is_finite() && *value >= 0.0)
+    };
+    let positive_int = |key| {
+        settings
+            .get(key)
+            .and_then(|raw| raw.parse::<i32>().ok())
+            .filter(|value| *value > 0)
+    };
+    let mut balance = number("default_balance").unwrap_or(0.0);
+    let mut concurrency = positive_int("default_concurrency").unwrap_or(5);
+    if provider_grant {
+        balance = settings
+            .get("auth_source_default_email_balance")
+            .and_then(|raw| raw.trim().parse::<f64>().ok())
+            .filter(|value| value.is_finite())
+            .map_or(0.0, |value| if value >= 0.0 { value } else { balance });
+        concurrency = settings
+            .get("auth_source_default_email_concurrency")
+            .and_then(|raw| raw.trim().parse::<i32>().ok())
+            .map_or(5, |value| if value > 0 { value } else { concurrency });
+    }
+    let rpm_limit = settings
+        .get("default_user_rpm_limit")
+        .and_then(|raw| raw.parse::<i32>().ok())
+        .filter(|value| *value >= 0)
+        .unwrap_or(0);
+    Ok(SignupDefaults {
+        balance,
+        concurrency,
+        rpm_limit,
+    })
 }
