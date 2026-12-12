@@ -1,6 +1,8 @@
 //! Internal bounded avatar/auth-identity records, never public serialization.
 mod email_binding;
 mod first_bind;
+mod unbind;
+pub use unbind::UnbindResult;
 
 use crate::{
     LocalStore, QuarantinedClient, StoreError, database_error,
@@ -64,6 +66,10 @@ pub enum ProfileError {
     Timeout,
     #[error("profile owner no longer active")]
     Missing,
+    #[error("invalid sign-in provider")]
+    InvalidProvider,
+    #[error("cannot remove the last sign-in method")]
+    LastSignInMethod,
     #[error("email identity belongs to another user")]
     IdentityConflict,
     #[error("the authenticated credential changed before the update")]
@@ -86,6 +92,50 @@ pub struct ProfilePatch<'a> {
 }
 
 impl LocalStore {
+    // Both binding and removal require a fresh snapshot after waiting for
+    // locks. Return a lease to the pool only after confirmed commit/rollback.
+    async fn identity_write<T>(
+        &self,
+        write: impl AsyncFnOnce(&deadpool_postgres::Transaction<'_>) -> Result<T, ProfileError>,
+    ) -> Result<T, ProfileError> {
+        let _slot = self
+            .admission
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StoreError::Busy)?;
+        let object = tokio::time::timeout(self.limits.acquire_timeout, self.pool.get())
+            .await
+            .map_err(|_| StoreError::AcquireTimeout)?
+            .map_err(|_| StoreError::Unavailable)?;
+        let mut lease = QuarantinedClient {
+            object: Some(object),
+            clean: false,
+        };
+        let client = lease.object.as_mut().expect("owned until drop");
+        let result = tokio::time::timeout(self.limits.operation_timeout, async {
+            let tx = client
+                .build_transaction()
+                .isolation_level(IsolationLevel::ReadCommitted)
+                .start()
+                .await
+                .map_err(read_error)?;
+            crate::registration::configure_transaction(&tx, self.limits.statement_timeout).await?;
+            let result = write(&tx).await;
+            if result.is_ok() {
+                tx.commit()
+                    .await
+                    .map_err(|_| ProfileError::OutcomeUnknown)?;
+            } else {
+                tx.rollback().await.map_err(read_error)?;
+            }
+            Ok::<_, ProfileError>(result)
+        })
+        .await
+        .map_err(|_| ProfileError::OutcomeUnknown)??;
+        lease.clean = true;
+        result
+    }
+
     pub async fn update_profile(
         &self,
         user_id: i64,

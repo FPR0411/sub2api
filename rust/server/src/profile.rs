@@ -64,7 +64,7 @@ pub fn project(
         .collect::<Result<Vec<_>>>()?;
     let mut summaries = PROVIDERS
         .iter()
-        .map(|p| summary(p, user, &records))
+        .map(|p| summary(p, user, &records, extras))
         .collect::<Result<Vec<_>>>()?;
     apply_availability(&mut summaries, binding_settings);
     let mut identities = Map::new();
@@ -280,7 +280,12 @@ fn matching<'a>(provider: &str, records: &'a [Record<'a>]) -> Vec<&'a Record<'a>
         .filter(|r| trim(&r.raw.provider_type).to_lowercase() == provider)
         .collect()
 }
-fn summary(provider: &'static str, user: &Identity, records: &[Record<'_>]) -> Result<Summary> {
+fn summary(
+    provider: &'static str,
+    user: &Identity,
+    records: &[Record<'_>],
+    extras: &ProfileExtras,
+) -> Result<Summary> {
     let mut s = Summary::new(provider);
     let mut filtered = matching(provider, records);
     filtered.sort_by(|a, b| {
@@ -336,10 +341,7 @@ fn summary(provider: &'static str, user: &Identity, records: &[Record<'_>]) -> R
         s.hint = mask_opaque(&primary.raw.provider_subject);
         s.key = trim(&primary.raw.provider_key).into();
         s.verified = primary.raw.verified_at;
-        s.can_unbind = email_login(user, records)
-            || PROVIDERS[1..]
-                .iter()
-                .any(|p| *p != provider && !matching(p, records).is_empty());
+        s.can_unbind = extras.can_unbind(user, provider);
         if s.can_unbind {
             s.note_key = "profile.authBindings.notes.canUnbind";
             s.note = "You can unbind this sign-in method.";
@@ -354,22 +356,6 @@ fn summary(provider: &'static str, user: &Identity, records: &[Record<'_>]) -> R
         );
     }
     Ok(s)
-}
-fn email_login(user: &Identity, records: &[Record<'_>]) -> bool {
-    if trim(&user.email).is_empty() || reserved(&user.email) {
-        return false;
-    }
-    let source = sub2api_auth::normalize_email(&user.signup_source);
-    source.is_empty()
-        || source == "email"
-        || matching("email", records).iter().any(|r| {
-            matches!(
-                r.first(&["source"]).as_str(),
-                "auth_service_email_bind"
-                    | "auth_service_login_backfill"
-                    | "auth_service_dual_write"
-            )
-        })
 }
 fn mask_email(email: &str) -> String {
     let email = trim(email);

@@ -315,6 +315,68 @@ fn authenticate_global_request<'a>(
     async move { authenticate(state, &headers, &peer, &agent, Scope::Global).await }
 }
 
+pub(super) async fn unbind_identity(
+    State(state): State<Arc<AppState>>,
+    provider: Result<Path<String>, axum::extract::rejection::PathRejection>,
+    request: Request,
+) -> Response {
+    use crate::auth_http::failure;
+    let auth = match authenticate_global_request(&state, &request).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let panel = state.panel.as_ref().expect("authentication requires panel");
+    // No captured parameter on the static /email route. Authenticate first,
+    // then reject it just like an unsupported or malformed provider name.
+    let provider = provider.map(|Path(p)| p).unwrap_or_default();
+    let changed = match panel.store.unbind_identity(&auth.user, &provider).await {
+        Ok(outcome) => outcome,
+        Err(ProfileError::InvalidProvider) => {
+            return failure(
+                StatusCode::BAD_REQUEST,
+                "IDENTITY_PROVIDER_INVALID",
+                "identity provider is invalid",
+            );
+        }
+        Err(ProfileError::LastSignInMethod) => {
+            return failure(
+                StatusCode::CONFLICT,
+                "IDENTITY_UNBIND_LAST_METHOD",
+                "bind another sign-in method before unbinding this provider",
+            );
+        }
+        Err(ProfileError::CredentialsChanged) => {
+            return error(
+                StatusCode::UNAUTHORIZED,
+                "TOKEN_REVOKED",
+                "Token has been revoked (password changed)",
+            );
+        }
+        Err(ProfileError::OutcomeUnknown) => {
+            return failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                "identity removal outcome not confirmed",
+            );
+        }
+        Err(_) => {
+            return failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                "service temporarily unavailable",
+            );
+        }
+    };
+    if changed.removed && panel.auth_state.revoke_user(changed.user.id).is_err() {
+        return failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "refresh revocation not confirmed",
+        );
+    }
+    profile_response(&changed.user, &changed.extras, &auth.settings, None)
+}
+
 pub(super) async fn bind_email(State(state): State<Arc<AppState>>, request: Request) -> Response {
     let auth = match authenticate_global_request(&state, &request).await {
         Ok(auth) => auth,

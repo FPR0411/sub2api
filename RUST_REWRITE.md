@@ -218,9 +218,13 @@ An existing email identity with source `auth_service_dual_write` can receive an 
 
 A delivered mailbox code is consumed before rechecking address policy and password. The write uses the signup inbox locks and rechecks current credentials. The user, owned email identity, applicable first-bind grant and sanitized audit commit together. A successful bind clears local refresh sessions, and rehashing changes the access-token fingerprint even on a same-address bind. The returned profile is not a new token pair. Codes and session cleanup remain local.
 
-### Next slice — P3.22d third-party identity removal
+### Closed slice — P3.22d third-party identity removal
 
-Check `DELETE /api/v1/user/account-bindings/{provider}` against the Go service, repository and Vue profile. Reject invalid providers and removing the last login method. Test absent identities, concurrent removal, related channels and adoption records, refreshed profile and the distinct refresh-session and MCP grant revocation requirements. Do not assume an unchanged credential fingerprint invalidates a previously issued access token.
+`DELETE /api/v1/user/account-bindings/{provider}` now shares its last-login-method policy with the profile projection. An owner lock serializes concurrent removals. Identity cleanup and MCP grant revocation commit together. Only actual removal clears the user's process-local refresh sessions, including those waiting for database checks. No new credential fingerprint is generated: this does not immediately invalidate an existing access JWT.
+
+### Next slice — P3.22e user-initiated session revocation
+
+Test `POST /api/v1/auth/revoke-all-sessions` against the Go route, handler, token-version implementation and Vue client. Reuse user-scoped MCP and refresh revocation without touching identity records or credentials. Cover competing rotations, an unrelated user, repeat calls, failure handling and the behavior of old access JWTs. Keep distributed revocation and the OAuth binding handshake as explicit follow-up work.
 
 ## Delivery gates
 

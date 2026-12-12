@@ -199,14 +199,14 @@ fn token_pair(
     user: &Identity,
     version: i64,
     bound: &str,
-    family: Option<&str>,
+    rotation: Option<&crate::refresh::Rotation<'_>>,
     now: u64,
     totp_verified: bool,
 ) -> Result<Value, Response> {
     let (refresh, session) = panel
         .auth_state
-        .issue(user.id, version, bound, family, now, totp_verified)
-        .map_err(|_| unavailable())?;
+        .issue(user.id, version, bound, rotation, now, totp_verified)
+        .map_err(refresh_error)?;
     let access = i64::try_from(now)
         .map_err(|_| unavailable())
         .and_then(|now| {
@@ -540,10 +540,11 @@ pub(super) async fn refresh(State(state): State<Arc<AppState>>, request: Request
     let Some(panel) = state.panel.as_ref() else {
         return unavailable();
     };
-    let session = match panel.auth_state.consume(&token, now) {
+    let rotation = match panel.auth_state.consume(&token, now) {
         Ok(v) => v,
         Err(e) => return refresh_error(e),
     };
+    let session = &rotation.session;
     let user = match panel.store.identity_by_id(session.user_id).await {
         Ok(v) => v,
         Err(IdentityError::Missing) => return refresh_error(SessionError::Invalid),
@@ -595,7 +596,7 @@ pub(super) async fn refresh(State(state): State<Arc<AppState>>, request: Request
         &user,
         version,
         bound,
-        Some(&session.family),
+        Some(&rotation),
         now,
         session.totp_verified,
     ) {

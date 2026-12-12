@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_postgres::Row;
 
+#[path = "identity_unbind.rs"]
+mod unbind;
 #[path = "email_binding_write.rs"]
 mod write;
 

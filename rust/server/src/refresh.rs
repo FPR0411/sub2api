@@ -18,6 +18,7 @@ pub(super) struct Session {
     pub family: String,
     pub binding: String,
     pub expires_at: u64,
+    rotating: bool,
 }
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -39,6 +40,21 @@ struct Inner {
 #[derive(Default)]
 pub(super) struct AuthState {
     inner: Mutex<Inner>,
+}
+/// A consumed refresh stays in the bounded map while the caller awaits I/O.
+/// It cannot be consumed again. Revocation can still find it, and cancellation
+/// removes it without keeping a second index or a lock across an await.
+pub(super) struct Rotation<'a> {
+    state: &'a AuthState,
+    hash: [u8; 32],
+    pub session: Session,
+}
+impl Drop for Rotation<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.state.inner.lock() {
+            inner.sessions.remove(&self.hash);
+        }
+    }
 }
 impl AuthState {
     /// Sliding window keyed by original middleware namespace + socket peer IP.
@@ -72,21 +88,21 @@ impl AuthState {
         user_id: i64,
         token_version: i64,
         binding: &str,
-        family: Option<&str>,
+        rotation: Option<&Rotation<'_>>,
         now: u64,
         totp_verified: bool,
     ) -> Result<(String, Session), SessionError> {
-        if binding.len() > 64
-            || family.is_some_and(|s| s.len() != 32 || !s.bytes().all(|c| c.is_ascii_hexdigit()))
-        {
+        if binding.len() > 64 {
             return Err(SessionError::Invalid);
         }
         let token = format!("rt_{}", random_hex::<32>()?);
-        let family = match family {
-            Some(s) => s.to_owned(),
+        let hash = hash_token(&token)?;
+        let family = match rotation {
+            Some(previous) => previous.session.family.clone(),
             None => random_hex::<16>()?,
         };
         let session = Session {
+            rotating: false,
             user_id,
             token_version,
             totp_verified,
@@ -98,6 +114,25 @@ impl AuthState {
         };
         let mut inner = self.inner.lock().map_err(|_| SessionError::Unavailable)?;
         inner.sessions.retain(|_, v| v.expires_at > now);
+        if inner.sessions.contains_key(&hash) {
+            return Err(SessionError::Unavailable);
+        }
+        if let Some(previous) = rotation {
+            // Checking the reservation and inserting its successor must be
+            // atomic with respect to revoke_user, revoke_family and logout.
+            if !std::ptr::eq(previous.state, self)
+                || !inner.sessions.get(&previous.hash).is_some_and(|old| {
+                    old.rotating
+                        && old.user_id == user_id
+                        && old.token_version == token_version
+                        && old.family == session.family
+                        && old.totp_verified == totp_verified
+                })
+            {
+                return Err(SessionError::Invalid);
+            }
+            inner.sessions.remove(&previous.hash);
+        }
         if inner.sessions.len() >= MAX_SESSIONS
             || inner
                 .sessions
@@ -108,22 +143,27 @@ impl AuthState {
         {
             return Err(SessionError::Capacity);
         }
-        let hash = hash_token(&token)?;
-        if inner.sessions.contains_key(&hash) {
-            return Err(SessionError::Unavailable);
-        }
         inner.sessions.insert(hash, session.clone());
         Ok((token, session))
     }
-    /// Removal and returning a value share one lock; concurrent reuse has one winner.
-    pub fn consume(&self, token: &str, now: u64) -> Result<Session, SessionError> {
+    /// Single-winner claim. A dropped or rejected request still burns its token.
+    pub fn consume(&self, token: &str, now: u64) -> Result<Rotation<'_>, SessionError> {
         let hash = hash_token(token)?;
         let mut inner = self.inner.lock().map_err(|_| SessionError::Unavailable)?;
-        let session = inner.sessions.remove(&hash).ok_or(SessionError::Invalid)?;
+        let session = inner.sessions.get_mut(&hash).ok_or(SessionError::Invalid)?;
+        if session.rotating {
+            return Err(SessionError::Invalid);
+        }
         if session.expires_at <= now {
+            inner.sessions.remove(&hash);
             return Err(SessionError::Expired);
         }
-        Ok(session)
+        session.rotating = true;
+        Ok(Rotation {
+            state: self,
+            hash,
+            session: session.clone(),
+        })
     }
     pub fn revoke(&self, token: &str) -> Result<(), SessionError> {
         let hash = hash_token(token)?;
@@ -185,14 +225,14 @@ mod tests {
     #[test]
     fn refresh_ttl_revoke_family_and_resource_caps_fail_closed() {
         let state = AuthState::default();
-        let (token, first) = state.issue(7, 42, "", None, 100, false).unwrap();
+        let (token, _) = state.issue(7, 42, "", None, 100, false).unwrap();
         assert!(matches!(
             state.consume(&token, 100 + REFRESH_TTL_SECONDS),
             Err(SessionError::Expired)
         ));
-        let (token, _) = state
-            .issue(7, 42, "", Some(&first.family), 200, false)
-            .unwrap();
+        let (prior, first) = state.issue(7, 42, "", None, 199, false).unwrap();
+        let rotation = state.consume(&prior, 200).unwrap();
+        let (token, _) = state.issue(7, 42, "", Some(&rotation), 200, false).unwrap();
         state.revoke_family(&first.family).unwrap();
         assert!(matches!(
             state.consume(&token, 201),
@@ -251,6 +291,49 @@ mod tests {
         );
     }
     #[test]
+    fn revocation_during_refresh_cannot_recreate_a_removed_session() {
+        let state = AuthState::default();
+        let (token, _) = state.issue(7, 42, "", None, 100, false).unwrap();
+        let (other, _) = state.issue(8, 43, "", None, 100, false).unwrap();
+        let pending = state.consume(&token, 101).unwrap();
+        let unrelated = state.consume(&other, 101).unwrap();
+        // The HTTP handler awaits the database here. Unbinding a provider
+        // does not change the credential version, but revokes all refreshes.
+        state.revoke_user(7).unwrap();
+        assert!(
+            matches!(
+                state.issue(7, 42, "", Some(&pending), 102, false),
+                Err(SessionError::Invalid)
+            ),
+            "an in-flight refresh survived user revocation"
+        );
+        assert!(state.issue(8, 43, "", Some(&unrelated), 102, false).is_ok());
+        assert!(state.issue(7, 42, "", None, 103, false).is_ok());
+    }
+    #[test]
+    fn pending_refreshes_burn_on_cancellation_and_rotate_only_once() {
+        let state = AuthState::default();
+        let (token, first) = state.issue(7, 42, "", None, 100, true).unwrap();
+        let pending = state.consume(&token, 101).unwrap();
+        assert!(matches!(
+            state.consume(&token, 101),
+            Err(SessionError::Invalid)
+        ));
+        let (fresh, session) = state.issue(7, 42, "", Some(&pending), 101, true).unwrap();
+        assert!(session.family == first.family);
+        assert!(matches!(
+            state.issue(7, 42, "", Some(&pending), 101, true),
+            Err(SessionError::Invalid)
+        ));
+        drop(pending);
+        drop(state.consume(&fresh, 102).unwrap());
+        assert!(state.inner.lock().unwrap().sessions.is_empty());
+        assert!(matches!(
+            state.consume(&fresh, 103),
+            Err(SessionError::Invalid)
+        ));
+    }
+    #[test]
     fn issued_refresh_is_real_and_atomic_single_use() {
         let state = AuthState::default();
         let issued = state.issue(7, 42, "binding", None, 100, false);
@@ -262,7 +345,7 @@ mod tests {
         assert!(token.starts_with("rt_"));
         assert_eq!(token.len(), 67);
         assert_eq!(session.family.len(), 32);
-        assert_eq!(state.consume(&token, 101).unwrap().user_id, 7);
+        assert_eq!(state.consume(&token, 101).unwrap().session.user_id, 7);
         assert!(matches!(
             state.consume(&token, 101),
             Err(SessionError::Invalid)

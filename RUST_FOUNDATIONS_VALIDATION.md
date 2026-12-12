@@ -465,3 +465,30 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 138 passed, opt-in suites excluded
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Third-party sign-in removal and refresh rotation — P3.22d
+
+References under `backend/internal`: `handler/user_handler.go:316-348`, `service/user_service.go:431-465,789-846,886-901`, `repository/user_profile_identity_repo.go:363-403`, `service/auth_service.go:1928-1971`, `repository/mcp_oauth.go:53-66,206-219` and `server/middleware/audit_log.go:230,332-360`. Vue calls `frontend/src/api/user.ts:113-115` and uses the returned profile in `frontend/src/components/user/profile/ProfileIdentityBindingsSection.vue:580-590`.
+
+Before mounting DELETE, four HTTP tests returned 404. The fifth first exposed a fixture SQL parameter used as both varchar and text. After fixing its casts and restoring the interrupted synthetic fixture on the disposable database, that case returned 404 instead of 200 as well. All five then passed against PostgreSQL. Axum needs an explicit DELETE on the static email route to reach the same invalid-provider response. This and the wildcard handler count as one Go pattern, increasing the baseline count from 46 to 47, excluding `/readyz`.
+
+The profile and transaction share the last-method decision. Two OIDC subjects are one method. An OAuth signup with a display-only email cannot remove its last provider; an eligible email identity can enable removal. A reserved address is never a fallback. Racing OIDC and DingTalk removals leave one method and return one success and one 409. The transaction locks the active owner, checks credentials, then locks bounded identity and avatar records before reading their sizes and contents. It preserves unrelated owners, other providers and adoption choices. Migration 108 cascades channel deletion. A sanitized success audit uses the Go route template. Unlike separate Go repository and service calls, MCP revocation here shares the removal transaction: a blocked grant update timed out and rolled back removal and audit, left refresh usable and allowed retry.
+
+Actual removal revokes both user and admin MCP grants and clears local refreshes. Absence is idempotent and does not clear later logins. A previously issued access JWT remained usable because the email and password hash did not change. A separate failing test reproduced a local refresh that could recreate a session after user revocation during database I/O. The in-flight token is now reserved in the original bounded map, consumed once, checked at successor insertion under the same lock, and removed on cancellation. No mutex spans I/O. Other users can rotate and a subsequent fresh login still works. This is not distributed revocation, full replay-family tracking or Vue browser acceptance.
+
+Local commands (`SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`, fixed loopback fixture only):
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked email_binding::unbind:: -- --ignored --test-threads=1  # 4 HTTP failures plus 1 fixture error
+cargo test -p sub2api-server --test panel_postgres --offline --locked email_binding::unbind::unbind_clears_owned -- --ignored --test-threads=1  # corrected fixture, 404 vs 200
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 email_binding::unbind::  # 5 passed
+cargo test -p sub2api-server --lib --offline --locked revocation_during_refresh  # RED: an in-flight refresh survived user revocation
+cargo test -p sub2api-server --lib --offline --locked refresh::tests::  # 6 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 email_binding:: first_bind:: refresh profile_write  # 26 passed after transaction refactor
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 93 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 140 passed outside the opt-in suites
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

@@ -1,14 +1,11 @@
 //! Commit an authenticated email/password replacement. Delivery is not a reservation.
 use super::{
-    Identity, LocalStore, ProfileError, QuarantinedClient, StoreError, email_identity_subject,
-    ensure_email_identity, first_bind, insert_user_audit, read_error, read_identity_row,
+    Identity, LocalStore, ProfileError, email_identity_subject, ensure_email_identity, first_bind,
+    insert_user_audit, read_error, read_identity_row,
 };
-use crate::registration::{
-    RegistrationError, configure_transaction, existing_inbox, lock_email_keys, registration_inbox,
-};
+use crate::registration::{RegistrationError, existing_inbox, lock_email_keys, registration_inbox};
 use deadpool_postgres::Transaction;
-use tokio::time::timeout;
-use tokio_postgres::{IsolationLevel, error::SqlState};
+use tokio_postgres::error::SqlState;
 
 impl LocalStore {
     /// The caller has already verified mailbox control and, for a replacement,
@@ -28,42 +25,10 @@ impl LocalStore {
         {
             return Err(ProfileError::DataLimit);
         }
-        let _slot = self
-            .admission
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| StoreError::Busy)?;
-        let object = timeout(self.limits.acquire_timeout, self.pool.get())
-            .await
-            .map_err(|_| StoreError::AcquireTimeout)?
-            .map_err(|_| StoreError::Unavailable)?;
-        let mut lease = QuarantinedClient {
-            object: Some(object),
-            clean: false,
-        };
-        let client = lease.object.as_mut().expect("owned until drop");
-        let result = timeout(self.limits.operation_timeout, async {
-            let tx = client
-                .build_transaction()
-                .isolation_level(IsolationLevel::ReadCommitted)
-                .start()
-                .await
-                .map_err(read_error)?;
-            configure_transaction(&tx, self.limits.statement_timeout).await?;
-            let result = replace(&tx, user, email, password_hash, &self.server_timezone).await;
-            if result.is_ok() {
-                tx.commit()
-                    .await
-                    .map_err(|_| ProfileError::OutcomeUnknown)?;
-            } else {
-                tx.rollback().await.map_err(read_error)?;
-            }
-            Ok::<_, ProfileError>(result)
+        self.identity_write(async |tx| {
+            replace(tx, user, email, password_hash, &self.server_timezone).await
         })
         .await
-        .map_err(|_| ProfileError::OutcomeUnknown)??;
-        lease.clean = true;
-        result
     }
 }
 

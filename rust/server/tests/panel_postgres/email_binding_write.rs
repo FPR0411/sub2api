@@ -7,7 +7,7 @@ const PASSWORD: &str = "synthetic-mailbox-password";
 const TERMS: &str = "auth_source_default_email_subscriptions";
 
 impl Binding {
-    async fn writer(synthetic: bool) -> Self {
+    pub(super) async fn writer(synthetic: bool) -> Self {
         let mut b = Self::new().await;
         b.set("turnstile_enabled", "false").await;
         let worker = PasswordWorker::new(Default::default()).unwrap();
@@ -33,6 +33,10 @@ impl Binding {
              VALUES($1,'oidc','oidc',$2)", &[&b.id, &b.f.prefix],
         ).await.unwrap();
         b
+    }
+
+    pub(super) async fn password_login(&self) -> (StatusCode, Value) {
+        self.login(&self.email, PASSWORD).await
     }
 
     async fn login(&self, email: &str, password: &str) -> (StatusCode, Value) {
