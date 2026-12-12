@@ -1646,6 +1646,62 @@ async fn totp_enrollment_persists_only_after_the_owner_confirms() {
         serde_json::json!({"temp_token":login.1["data"]["temp_token"],"totp_code":code}),
     )
     .await;
+    let pending_login = post(
+        "/api/v1/auth/login",
+        "",
+        serde_json::json!({"email":email,"password":password}),
+    )
+    .await;
+    let disable_path = "/api/v1/user/totp/disable";
+    let wrong_disable = post(
+        disable_path,
+        &token,
+        serde_json::json!({"password":"wrong"}),
+    )
+    .await;
+    let still_enabled = fixture
+        .db
+        .query_one(read, &[&id])
+        .await
+        .unwrap()
+        .get::<_, bool>(0);
+    let disable_body = serde_json::json!({"password":password});
+    let (disable_a, disable_b) = tokio::join!(
+        post(disable_path, &token, disable_body.clone()),
+        post(disable_path, &token, disable_body),
+    );
+    let cleared = fixture.db.query_one(read, &[&id]).await.unwrap();
+    let status = router_json_request(
+        router.clone(),
+        "GET",
+        "/api/v1/user/totp/status",
+        &token,
+        serde_json::Value::Null,
+    )
+    .await;
+    let password_login = post(
+        "/api/v1/auth/login",
+        "",
+        serde_json::json!({"email":email,"password":password}),
+    )
+    .await;
+    let rejected_challenge = post(
+        "/api/v1/auth/login/2fa",
+        "",
+        serde_json::json!({"temp_token":pending_login.1["data"]["temp_token"],"totp_code":code}),
+    )
+    .await;
+    let disable_again = post(
+        disable_path,
+        &token,
+        serde_json::json!({"password":password}),
+    )
+    .await;
+    let disable_audit: i64 = fixture.db.query_one(
+        "SELECT count(*) FROM public.audit_logs WHERE actor_user_id=$1 AND method='POST'
+           AND action='user.totp.disable.create' AND status_code=200 AND request_body='' AND credential_masked=''",
+        &[&id],
+    ).await.unwrap().get(0);
     let audit = fixture.db.query_one(
         "SELECT count(*),COALESCE(bool_and(request_body='' AND credential_masked=''),false)
          FROM public.audit_logs WHERE actor_user_id=$1 AND method='POST' AND action='user.totp.enable.create' AND status_code=200",
@@ -1711,6 +1767,30 @@ async fn totp_enrollment_persists_only_after_the_owner_confirms() {
     assert!(audit.get::<_, bool>(1));
     assert_eq!(login.1["data"]["requires_2fa"], true);
     assert_eq!(complete.0, StatusCode::OK);
+    assert_eq!(wrong_disable.0, StatusCode::BAD_REQUEST);
+    assert_eq!(wrong_disable.1["reason"], "PASSWORD_INCORRECT");
+    assert!(still_enabled);
+    assert_eq!(
+        [disable_a.0, disable_b.0]
+            .into_iter()
+            .filter(|status| *status == StatusCode::OK)
+            .count(),
+        1
+    );
+    assert!(!cleared.get::<_, bool>(0));
+    assert!(cleared.get::<_, Option<SystemTime>>(1).is_none());
+    assert!(cleared.get::<_, Option<String>>(2).is_none());
+    assert_eq!(status.0, StatusCode::OK);
+    assert_eq!(status.1["data"]["enabled"], false);
+    assert!(status.1["data"].get("enabled_at").is_none());
+    assert_eq!(password_login.0, StatusCode::OK);
+    assert!(password_login.1["data"]["access_token"].is_string());
+    assert_eq!(pending_login.1["data"]["requires_2fa"], true);
+    assert_eq!(rejected_challenge.0, StatusCode::BAD_REQUEST);
+    assert_eq!(rejected_challenge.1["reason"], "TOTP_NOT_SETUP");
+    assert_eq!(disable_again.0, StatusCode::BAD_REQUEST);
+    assert_eq!(disable_again.1["reason"], "TOTP_NOT_SETUP");
+    assert_eq!(disable_audit, 1);
 }
 
 #[tokio::test]

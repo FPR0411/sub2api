@@ -87,6 +87,7 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
         )
         .route("/api/v1/user/totp/setup", post(panel::start_totp_setup))
         .route("/api/v1/user/totp/enable", post(panel::enable_totp))
+        .route("/api/v1/user/totp/disable", post(panel::disable_totp))
         .route("/api/v1/usage", get(panel::read_usage_list))
         .route(
             "/api/v1/user/api-keys/{id}/usage/daily",

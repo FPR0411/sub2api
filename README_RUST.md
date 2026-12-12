@@ -34,7 +34,7 @@ cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignor
 
 本地实验配置的 `panel.totp_encryption_key` 使用与 Go 相同的加密密钥，由 64 个十六进制字符组成。全局和个人均启用 TOTP 时，密码登录返回五分钟有效的挑战，`POST /api/v1/auth/login/2fa` 校验通过后签发令牌。挑战与错误次数保存在当前进程中，重启会清空。
 
-`POST /api/v1/user/totp/setup` 校验当前密码后返回五分钟有效的注册会话和验证器链接。`POST /api/v1/user/totp/enable` 验证动态码后，在同一事务保存加密密钥、启用状态和成功审计。普通账号采用邮箱验证时，注册依赖后续的邮件流程。
+`POST /api/v1/user/totp/setup` 校验当前密码后返回五分钟有效的注册会话和验证器链接。`POST /api/v1/user/totp/enable` 验证动态码后，在同一事务保存加密密钥、启用状态和成功审计。`POST /api/v1/user/totp/disable` 校验密码后清除加密密钥和启用时间，并记录成功审计，账号随后可用密码登录。普通账号采用邮箱验证时，注册和停用依赖后续的邮件流程。
 
 `GET /api/v1/keys/{id}` 只读取登录用户自己的未删除 API Key，保留原有配额、有效限速窗口和关联分组响应；凭据响应禁止缓存。对不存在、已删除和不属于当前用户的 ID 返回相同的 `404`，避免暴露归属。当前构建不提供共享实时并发计数（该字段为 0）。同一 PostgreSQL 测试套件验证了权限和响应。
 

@@ -163,6 +163,18 @@ impl LocalStore {
         if encrypted.is_empty() || encrypted.len() > 512 {
             return Err(ProfileError::DataLimit);
         }
+        self.write_totp_enrollment(user, Some(encrypted)).await
+    }
+
+    pub async fn disable_totp(&self, user: &Identity) -> Result<(), ProfileError> {
+        self.write_totp_enrollment(user, None).await
+    }
+
+    async fn write_totp_enrollment(
+        &self,
+        user: &Identity,
+        replacement: Option<&str>,
+    ) -> Result<(), ProfileError> {
         let _admitted = self
             .admission
             .clone()
@@ -183,16 +195,32 @@ impl LocalStore {
                 "SET LOCAL search_path = pg_catalog, public; SET LOCAL statement_timeout = {};",
                 self.limits.statement_timeout.as_millis(),
             )).await.map_err(read_error)?;
-            let changed = tx.query_opt(
-                "UPDATE public.users SET totp_enabled=true,totp_secret_encrypted=$4,
-                   totp_enabled_at=statement_timestamp(),updated_at=statement_timestamp()
-                 WHERE id=$1 AND email=$2 AND password_hash=$3 AND deleted_at IS NULL AND status='active'
-                   AND NOT totp_enabled AND EXISTS (SELECT 1 FROM public.settings WHERE key='totp_enabled' AND value='true')
-                 RETURNING role",
-                &[&user.id,&user.email,&user.password_hash.expose_secret(),&encrypted],
-            ).await.map_err(read_error)?;
+            let password_hash = user.password_hash.expose_secret();
+            let (changed, action, path) = if let Some(encrypted) = replacement {
+                let row = tx.query_opt(
+                    "UPDATE public.users SET totp_enabled=true,totp_secret_encrypted=$4,
+                       totp_enabled_at=statement_timestamp(),updated_at=statement_timestamp()
+                     WHERE id=$1 AND email=$2 AND password_hash=$3 AND deleted_at IS NULL AND status='active'
+                       AND NOT totp_enabled AND EXISTS (SELECT 1 FROM public.settings WHERE key='totp_enabled' AND value='true')
+                     RETURNING role",
+                    &[&user.id, &user.email, &password_hash, &encrypted],
+                ).await.map_err(read_error)?;
+                (row, "user.totp.enable.create", "/api/v1/user/totp/enable")
+            } else {
+                let previous_secret = user.totp_secret_encrypted.as_ref().map(|secret| secret.expose_secret());
+                let row = tx.query_opt(
+                    "UPDATE public.users SET totp_enabled=false,totp_secret_encrypted=NULL,
+                       totp_enabled_at=NULL,updated_at=statement_timestamp()
+                     WHERE id=$1 AND email=$2 AND password_hash=$3 AND deleted_at IS NULL AND status='active'
+                       AND totp_enabled AND totp_secret_encrypted IS NOT DISTINCT FROM $4
+                       AND totp_enabled_at IS NOT DISTINCT FROM $5
+                     RETURNING role",
+                    &[&user.id, &user.email, &password_hash, &previous_secret, &user.totp_enabled_at],
+                ).await.map_err(read_error)?;
+                (row, "user.totp.disable.create", "/api/v1/user/totp/disable")
+            };
             let role: &str = changed.as_ref().ok_or(ProfileError::CredentialsChanged)?.try_get(0).map_err(read_error)?;
-            insert_user_audit(&tx, user.id, role, "user.totp.enable.create", "POST", "/api/v1/user/totp/enable").await?;
+            insert_user_audit(&tx, user.id, role, action, "POST", path).await?;
             tx.commit().await.map_err(|_| ProfileError::OutcomeUnknown)
         }).await.map_err(|_| ProfileError::OutcomeUnknown)??;
         lease.clean = true;

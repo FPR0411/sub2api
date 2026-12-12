@@ -140,9 +140,52 @@ fn authenticate_totp_request<'a>(
 }
 
 #[derive(Deserialize)]
-struct SetupRequest {
+struct VerificationRequest {
     password: Option<String>,
     email_code: Option<String>,
+}
+
+async fn verify_identity(
+    panel: &super::Panel,
+    auth: &Authenticated,
+    input: VerificationRequest,
+) -> Result<(), Response> {
+    if uses_email(auth) {
+        return Err(match input.email_code.as_deref() {
+            None | Some("") => auth_http::failure(
+                StatusCode::BAD_REQUEST,
+                "VERIFY_CODE_REQUIRED",
+                "email verification code is required",
+            ),
+            Some(_) => auth_http::failure(
+                StatusCode::NOT_IMPLEMENTED,
+                "EMAIL_VERIFICATION_UNSUPPORTED",
+                "email verification is unsupported in this build",
+            ),
+        });
+    }
+    let Some(password) = input.password.filter(|password| !password.is_empty()) else {
+        return Err(auth_http::failure(
+            StatusCode::BAD_REQUEST,
+            "PASSWORD_REQUIRED",
+            "password is required",
+        ));
+    };
+    match panel
+        .passwords
+        .verify(password.as_bytes(), auth.user.password_hash.expose_secret())
+        .await
+    {
+        Ok(true) => Ok(()),
+        Ok(false) | Err(PasswordError::MalformedHash | PasswordError::InputTooLong) => {
+            Err(auth_http::failure(
+                StatusCode::BAD_REQUEST,
+                "PASSWORD_INCORRECT",
+                "current password is incorrect",
+            ))
+        }
+        Err(_) => Err(unavailable()),
+    }
 }
 
 pub(crate) async fn start_totp_setup(
@@ -159,54 +202,17 @@ pub(crate) async fn start_totp_setup(
     if auth.user.totp_enabled {
         return already_enabled();
     }
-    let input: SetupRequest = match auth_http::body(request).await {
+    let input = match auth_http::body(request).await {
         Ok(input) => input,
         Err(response) => return response,
     };
-    if uses_email(&auth) {
-        return match input.email_code.as_deref() {
-            None | Some("") => auth_http::failure(
-                StatusCode::BAD_REQUEST,
-                "VERIFY_CODE_REQUIRED",
-                "email verification code is required",
-            ),
-            Some(_) => auth_http::failure(
-                StatusCode::NOT_IMPLEMENTED,
-                "EMAIL_VERIFICATION_UNSUPPORTED",
-                "email verification is unsupported in this build",
-            ),
-        };
-    }
-    let Some(password) = input
-        .password
-        .as_deref()
-        .filter(|password| !password.is_empty())
-    else {
-        return auth_http::failure(
-            StatusCode::BAD_REQUEST,
-            "PASSWORD_REQUIRED",
-            "password is required",
-        );
-    };
     let panel = state.panel.as_ref().expect("authentication requires panel");
+    if let Err(response) = verify_identity(panel, &auth, input).await {
+        return response;
+    }
     let Some(totp) = &panel.totp_login else {
         return unavailable();
     };
-    match panel
-        .passwords
-        .verify(password.as_bytes(), auth.user.password_hash.expose_secret())
-        .await
-    {
-        Ok(true) => (),
-        Ok(false) | Err(PasswordError::MalformedHash | PasswordError::InputTooLong) => {
-            return auth_http::failure(
-                StatusCode::BAD_REQUEST,
-                "PASSWORD_INCORRECT",
-                "current password is incorrect",
-            );
-        }
-        Err(_) => return unavailable(),
-    }
     let now = match auth_http::clock() {
         Ok(now) => now,
         Err(response) => return response,
@@ -295,10 +301,43 @@ pub(crate) async fn enable_totp(State(state): State<Arc<AppState>>, request: Req
         Err(ChallengeError::Unavailable) => return unavailable(),
     };
     match panel.store.enable_totp(&auth.user, &encrypted).await {
-        Ok(()) => {
-            Json(json!({"code":0,"message":"success","data":{"success":true}})).into_response()
-        }
+        Ok(()) => totp_success(),
         Err(ProfileError::CredentialsChanged) => expired_setup(),
         Err(_) => unavailable(),
     }
+}
+
+pub(crate) async fn disable_totp(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let auth = match authenticate_totp_request(&state, &request).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let input = match auth_http::body(request).await {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+    if !auth.user.totp_enabled {
+        return auth_http::failure(
+            StatusCode::BAD_REQUEST,
+            "TOTP_NOT_SETUP",
+            "totp is not set up for this account",
+        );
+    }
+    let panel = state.panel.as_ref().expect("authentication requires panel");
+    if let Err(response) = verify_identity(panel, &auth, input).await {
+        return response;
+    }
+    match panel.store.disable_totp(&auth.user).await {
+        Ok(()) => totp_success(),
+        Err(ProfileError::CredentialsChanged) => auth_http::failure(
+            StatusCode::CONFLICT,
+            "TOTP_ENROLLMENT_CHANGED",
+            "totp enrollment or account credentials changed",
+        ),
+        Err(_) => unavailable(),
+    }
+}
+
+fn totp_success() -> Response {
+    Json(json!({"code":0,"message":"success","data":{"success":true}})).into_response()
 }

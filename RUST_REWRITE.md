@@ -158,9 +158,13 @@ Completed password and TOTP authentication record the Go login timestamps and ba
 
 The password path creates a five-minute enrollment session bound to the user and credential version. Confirmation consumes a setup after a valid dynamic code and commits the Go-compatible encrypted secret, enabled timestamp and sanitized audit in one transaction. The email-code path depends on the email workflow.
 
-### Next slice — P3.18 TOTP disable
+### Closed slice — P3.18 TOTP disable
 
-Port password-verified disable and verify that it clears stored enrollment, updates the status read and resumes password-only login. Preserve the verification-method rule and audit the successful mutation.
+Password-verified disable clears the enrollment and records one sanitized success audit in the same transaction. The write checks the authenticated credentials and enrollment snapshot. The status read reports the cleared enrollment, and password-only login resumes.
+
+### Next slice — P3.19 TOTP step-up
+
+Port verification and session-bound grants together with a protected operation. Verify that the operation rejects missing and expired grants and accepts a valid grant from the same session.
 
 ## Delivery gates
 
