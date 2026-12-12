@@ -1,7 +1,7 @@
 use super::{Authenticated, Scope, authenticate, peer_ip, user_agent};
 use crate::{
     AppState, auth_http,
-    email_verification::{EmailError, SMTP_KEYS, Smtp},
+    email_verification::{EmailError, SMTP_KEYS, Smtp, email_error},
     totp_login::{ChallengeError, SETUP_TTL, STEP_UP_TTL, StepUpKey},
 };
 use axum::{
@@ -189,37 +189,6 @@ async fn verify_identity(
         }
         Err(_) => Err(unavailable()),
     }
-}
-
-fn email_error(error: EmailError) -> Response {
-    let (status, reason, message) = match error {
-        EmailError::Unconfigured => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "EMAIL_NOT_CONFIGURED",
-            "email service not configured",
-        ),
-        EmailError::Unavailable => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "EMAIL_SEND_UNAVAILABLE",
-            "email verification service temporarily unavailable",
-        ),
-        EmailError::Cooldown => (
-            StatusCode::TOO_MANY_REQUESTS,
-            "VERIFY_CODE_TOO_FREQUENT",
-            "please wait before requesting a new code",
-        ),
-        EmailError::InvalidCode => (
-            StatusCode::BAD_REQUEST,
-            "INVALID_VERIFY_CODE",
-            "invalid or expired verification code",
-        ),
-        EmailError::TooManyAttempts => (
-            StatusCode::TOO_MANY_REQUESTS,
-            "VERIFY_CODE_MAX_ATTEMPTS",
-            "too many failed attempts, please request a new code",
-        ),
-    };
-    auth_http::failure(status, reason, message)
 }
 
 pub(crate) async fn send_totp_code(

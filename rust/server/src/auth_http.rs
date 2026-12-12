@@ -2,6 +2,7 @@
 //! This transport is experimental: auth state is process-local.
 use crate::{
     AppState,
+    email_verification::{COOLDOWN, SMTP_KEYS, Smtp, email_error, valid_address},
     panel::Panel,
     refresh::{AuthState, SessionError},
     totp_login::ChallengeError,
@@ -26,7 +27,7 @@ use sub2api_store::{
     identity::{Identity, IdentityError},
     profile::ProfileExtras,
     registration::{PasswordRegistration, RegistrationError, registration_inbox},
-    settings::{SettingsLimits, SettingsValues},
+    settings::{SettingsLimits, SettingsRepository, SettingsValues},
 };
 const BODY_LIMIT: usize = 16 * 1024;
 const ACCESS_SECONDS: i64 = 24 * 3600;
@@ -641,6 +642,12 @@ const REGISTRATION_SETTINGS: &[&str] = &[
     "aliyun_captcha_enabled",
 ];
 
+const REGISTRATION_ADDRESS_SETTINGS: &[&str] = &[
+    "registration_email_blacklist",
+    "registration_email_suffix_whitelist",
+    "registration_email_domain_quota_enabled",
+];
+
 const SIGNUP_SETTINGS: &[&str] = &[
     "session_binding_enabled",
     "promo_code_enabled",
@@ -709,8 +716,8 @@ fn registration_unsupported() -> Response {
     )
 }
 
-async fn register_password(panel: &Panel, request: Request) -> Result<Value, Response> {
-    let repository = panel
+fn registration_settings(panel: &Panel) -> Result<SettingsRepository<'_>, Response> {
+    panel
         .store
         .settings(SettingsLimits {
             value_bytes: 65536,
@@ -718,7 +725,12 @@ async fn register_password(panel: &Panel, request: Request) -> Result<Value, Res
             output_bytes: 256 * 1024,
             ..SettingsLimits::default()
         })
-        .map_err(|_| unavailable())?;
+        .map_err(|_| unavailable())
+}
+
+async fn registration_access(
+    repository: &SettingsRepository<'_>,
+) -> Result<SettingsValues, Response> {
     let settings = repository
         .get_many(REGISTRATION_SETTINGS)
         .await
@@ -726,6 +738,156 @@ async fn register_password(panel: &Panel, request: Request) -> Result<Value, Res
     if settings.get("backend_mode_enabled") == Some("true") {
         return Err((StatusCode::FORBIDDEN, Json(json!({"code":403,"message":"Backend mode is active. Registration and self-service auth flows are disabled."}))).into_response());
     }
+    Ok(settings)
+}
+
+#[derive(Deserialize)]
+struct SendVerificationRequest {
+    email: String,
+}
+
+pub(super) async fn send_verification_code(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    let Some(panel) = state.panel.as_ref() else {
+        return unavailable();
+    };
+    match send_registration_code(panel, request).await {
+        Ok(()) => {
+            success(json!({"message":"Verification code sent successfully","countdown":COOLDOWN}))
+        }
+        Err(response) => response,
+    }
+}
+
+async fn send_registration_code(panel: &Panel, request: Request) -> Result<(), Response> {
+    let repository = registration_settings(panel)?;
+    let settings = registration_access(&repository).await?;
+    rate(
+        &panel.auth_state,
+        "auth-send-verify-code",
+        &peer(&request),
+        5,
+        clock()?,
+    )?;
+    let SendVerificationRequest { email } = body(request).await?;
+    if !valid_email(&email) || !valid_address(&email) {
+        return Err(bad_request("Invalid request: a valid email is required"));
+    }
+    if let Some(response) = registration_captcha_error(&settings) {
+        return Err(response);
+    }
+    check_registration_open(&settings, &email)?;
+    if panel
+        .store
+        .registration_email_exists(&email)
+        .await
+        .map_err(|_| unavailable())?
+    {
+        return Err(failure(
+            StatusCode::CONFLICT,
+            "EMAIL_EXISTS",
+            "email already exists",
+        ));
+    }
+    let policy = repository
+        .get_many(REGISTRATION_ADDRESS_SETTINGS)
+        .await
+        .map_err(|_| unavailable())?;
+    check_registration_address(&policy, &email)?;
+    let smtp_settings = repository
+        .get_many(SMTP_KEYS)
+        .await
+        .map_err(|_| unavailable())?;
+    let smtp = Smtp::from_settings(&smtp_settings).map_err(email_error)?;
+    panel
+        .email_verification
+        .send_registration(smtp, &email, clock()?)
+        .await
+        .map_err(email_error)
+}
+
+fn check_registration_open(settings: &SettingsValues, email: &str) -> Result<(), Response> {
+    if settings.get("registration_enabled") != Some("true") {
+        return Err(failure(
+            StatusCode::FORBIDDEN,
+            "REGISTRATION_DISABLED",
+            "registration is currently disabled",
+        ));
+    }
+    let email = email.to_ascii_lowercase();
+    if [
+        "@linuxdo-connect.invalid",
+        "@oidc-connect.invalid",
+        "@wechat-connect.invalid",
+        "@dingtalk-connect.invalid",
+    ]
+    .iter()
+    .any(|suffix| email.ends_with(suffix))
+    {
+        return Err(failure(
+            StatusCode::BAD_REQUEST,
+            "EMAIL_RESERVED",
+            "email is reserved",
+        ));
+    }
+    Ok(())
+}
+
+fn check_registration_address(settings: &SettingsValues, email: &str) -> Result<(), Response> {
+    let string_list = |key| -> Result<Vec<String>, Response> {
+        let value = settings.get(key).unwrap_or_default().trim();
+        if value.is_empty() {
+            return Ok(Vec::new());
+        }
+        serde_json::from_str::<Option<Vec<String>>>(value)
+            .map(Option::unwrap_or_default)
+            .map_err(|_| unavailable())
+    };
+    let inbox = registration_inbox(email);
+    if string_list("registration_email_blacklist")?
+        .iter()
+        .any(|blocked| registration_inbox(blocked) == inbox)
+    {
+        return Err(failure(
+            StatusCode::BAD_REQUEST,
+            "EMAIL_BLOCKED",
+            "this email address is not allowed",
+        ));
+    }
+    let whitelist = string_list("registration_email_suffix_whitelist")?;
+    let domain = email
+        .rsplit_once('@')
+        .map(|(_, domain)| domain.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !whitelist.is_empty()
+        && !whitelist.iter().any(|suffix| {
+            let suffix = suffix.trim().to_ascii_lowercase();
+            if let Some(base) = suffix.strip_prefix("*.") {
+                return domain == base
+                    || domain
+                        .strip_suffix(base)
+                        .is_some_and(|prefix| prefix.ends_with('.'));
+            }
+            domain == suffix.strip_prefix('@').unwrap_or(&suffix)
+        })
+    {
+        if settings.get("registration_email_domain_quota_enabled") == Some("true") {
+            return Err(registration_unsupported());
+        }
+        return Err((StatusCode::BAD_REQUEST, Json(json!({
+            "code":400,"reason":"EMAIL_SUFFIX_NOT_ALLOWED",
+            "message":format!("email suffix is not allowed, allowed suffixes: {}", whitelist.join(", ")),
+            "metadata":{"allowed_suffixes":whitelist.join(","),"allowed_suffix_count":whitelist.len().to_string()}
+        }))).into_response());
+    }
+    Ok(())
+}
+
+async fn register_password(panel: &Panel, request: Request) -> Result<Value, Response> {
+    let repository = registration_settings(panel)?;
+    let settings = registration_access(&repository).await?;
     let peer = peer(&request);
     let bound = binding(&peer, request.headers());
     rate(&panel.auth_state, "auth-register", &peer, 5, clock()?)?;
@@ -748,29 +910,7 @@ async fn register_password(panel: &Panel, request: Request) -> Result<Value, Res
     {
         return Err(response);
     }
-    if settings.get("registration_enabled") != Some("true") {
-        return Err(failure(
-            StatusCode::FORBIDDEN,
-            "REGISTRATION_DISABLED",
-            "registration is currently disabled",
-        ));
-    }
-    let email = input.email.to_ascii_lowercase();
-    if [
-        "@linuxdo-connect.invalid",
-        "@oidc-connect.invalid",
-        "@wechat-connect.invalid",
-        "@dingtalk-connect.invalid",
-    ]
-    .iter()
-    .any(|suffix| email.ends_with(suffix))
-    {
-        return Err(failure(
-            StatusCode::BAD_REQUEST,
-            "EMAIL_RESERVED",
-            "email is reserved",
-        ));
-    }
+    check_registration_open(&settings, &input.email)?;
     if settings.get("invitation_code_enabled") == Some("true") {
         return Err(match input.invitation_code.as_deref() {
             None | Some("") => failure(
@@ -782,20 +922,27 @@ async fn register_password(panel: &Panel, request: Request) -> Result<Value, Res
         });
     }
     if needs_email {
-        return Err(if input.verify_code.as_deref().is_none_or(str::is_empty) {
-            failure(
-                StatusCode::BAD_REQUEST,
-                "EMAIL_VERIFY_REQUIRED",
-                "email verification is required",
-            )
-        } else {
-            registration_unsupported()
-        });
+        let code = input
+            .verify_code
+            .as_deref()
+            .filter(|code| !code.is_empty())
+            .ok_or_else(|| {
+                failure(
+                    StatusCode::BAD_REQUEST,
+                    "EMAIL_VERIFY_REQUIRED",
+                    "email verification is required",
+                )
+            })?;
+        panel
+            .email_verification
+            .verify_registration(&input.email, code, clock()?)
+            .map_err(email_error)?;
     }
     let signup = repository
         .get_many(SIGNUP_SETTINGS)
         .await
         .map_err(|_| unavailable())?;
+    check_registration_address(&signup, &input.email)?;
     let defaults = signup_defaults(&signup, &input)?;
     let hash = panel
         .passwords
@@ -852,53 +999,6 @@ fn signup_defaults(
     settings: &SettingsValues,
     input: &RegisterRequest,
 ) -> Result<SignupDefaults, Response> {
-    let string_list = |key| -> Result<Vec<String>, Response> {
-        let value = settings.get(key).unwrap_or_default().trim();
-        if value.is_empty() {
-            return Ok(Vec::new());
-        }
-        serde_json::from_str::<Option<Vec<String>>>(value)
-            .map(Option::unwrap_or_default)
-            .map_err(|_| unavailable())
-    };
-    let inbox = registration_inbox(&input.email);
-    if string_list("registration_email_blacklist")?
-        .iter()
-        .any(|blocked| registration_inbox(blocked) == inbox)
-    {
-        return Err(failure(
-            StatusCode::BAD_REQUEST,
-            "EMAIL_BLOCKED",
-            "this email address is not allowed",
-        ));
-    }
-    let whitelist = string_list("registration_email_suffix_whitelist")?;
-    let domain = input
-        .email
-        .rsplit_once('@')
-        .map(|(_, domain)| domain.to_ascii_lowercase())
-        .unwrap_or_default();
-    if !whitelist.is_empty()
-        && !whitelist.iter().any(|suffix| {
-            let suffix = suffix.trim().to_ascii_lowercase();
-            if let Some(base) = suffix.strip_prefix("*.") {
-                return domain == base
-                    || domain
-                        .strip_suffix(base)
-                        .is_some_and(|prefix| prefix.ends_with('.'));
-            }
-            domain == suffix.strip_prefix('@').unwrap_or(&suffix)
-        })
-    {
-        if settings.get("registration_email_domain_quota_enabled") == Some("true") {
-            return Err(registration_unsupported());
-        }
-        return Err((StatusCode::BAD_REQUEST, Json(json!({
-            "code":400,"reason":"EMAIL_SUFFIX_NOT_ALLOWED",
-            "message":format!("email suffix is not allowed, allowed suffixes: {}", whitelist.join(", ")),
-            "metadata":{"allowed_suffixes":whitelist.join(","),"allowed_suffix_count":whitelist.len().to_string()}
-        }))).into_response());
-    }
     let provider_grant = settings.get("auth_source_default_email_grant_on_signup") == Some("true");
     // Keep signup closed when configured grants cannot yet be applied atomically.
     for (key, empty) in [

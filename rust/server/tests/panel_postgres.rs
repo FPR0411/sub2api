@@ -2364,6 +2364,172 @@ async fn password_registration_creates_one_account_for_concurrent_email_aliases(
 
 #[tokio::test]
 #[ignore = "requires opted-in disposable PostgreSQL"]
+async fn public_registration_verification_checks_delivery_and_consumes_the_code_once() {
+    let mut fixture = Fixture::new().await;
+    let (_, existing, _) = fixture.user("user").await;
+    let (local, domain) = existing.split_once('@').unwrap();
+    let existing_alias = format!("{local}+signup@{domain}");
+    let email = format!("{}@example.invalid", fixture.prefix);
+    let other = format!("{}+other@example.invalid", fixture.prefix);
+    let blocked = format!("{}-blocked@example.invalid", fixture.prefix);
+    let blacklist = serde_json::json!([blocked]).to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let settings = [
+        ("backend_mode_enabled", "false"),
+        ("registration_enabled", "true"),
+        ("email_verify_enabled", "true"),
+        ("invitation_code_enabled", "false"),
+        ("turnstile_enabled", "false"),
+        ("tencent_captcha_enabled", "false"),
+        ("aliyun_captcha_enabled", "false"),
+        ("session_binding_enabled", "false"),
+        ("registration_email_suffix_whitelist", "[]"),
+        ("registration_email_blacklist", blacklist.as_str()),
+        ("default_subscriptions", "[]"),
+        ("default_platform_quotas", "{}"),
+        ("auth_source_default_email_grant_on_signup", "false"),
+        ("smtp_host", "127.0.0.1"),
+        ("smtp_port", port.as_str()),
+        ("smtp_from", "sender@example.invalid"),
+        ("smtp_username", ""),
+        ("smtp_password", ""),
+        ("smtp_use_tls", "false"),
+    ];
+    let keys: Vec<_> = settings.iter().map(|(key, _)| *key).collect();
+    let before = fixture
+        .db
+        .query(
+            "SELECT key,value,updated_at FROM public.settings WHERE key=ANY($1)",
+            &[&keys],
+        )
+        .await
+        .unwrap();
+    let set = "INSERT INTO public.settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value";
+    for (key, value) in settings {
+        fixture.db.execute(set, &[&key, &value]).await.unwrap();
+    }
+    let capture = tokio::spawn(async move { capture_verification_mail(&listener).await });
+    let router = application(panel_config()).unwrap();
+    let send = |data| {
+        router_json_request(
+            router.clone(),
+            "POST",
+            "/api/v1/auth/send-verify-code",
+            "",
+            data,
+        )
+    };
+    fixture
+        .db
+        .execute(set, &[&"backend_mode_enabled", &"true"])
+        .await
+        .unwrap();
+    let backend_only = send(serde_json::Value::Null).await;
+    fixture
+        .db
+        .execute(set, &[&"backend_mode_enabled", &"false"])
+        .await
+        .unwrap();
+    fixture
+        .db
+        .execute(set, &[&"registration_enabled", &"false"])
+        .await
+        .unwrap();
+    let disabled = send(serde_json::json!({"email": email})).await;
+    fixture
+        .db
+        .execute(set, &[&"registration_enabled", &"true"])
+        .await
+        .unwrap();
+    let duplicate = send(serde_json::json!({"email": existing_alias})).await;
+    let denied = send(serde_json::json!({"email": blocked})).await;
+    let sent = send(serde_json::json!({"email": email})).await;
+    let cooldown = send(serde_json::json!({"email": email.to_ascii_uppercase()})).await;
+    let limited = send(serde_json::json!({"email": other})).await;
+    let (recipient, code) = if sent.0 == StatusCode::OK {
+        tokio::time::timeout(std::time::Duration::from_secs(3), capture)
+            .await
+            .unwrap()
+            .unwrap()
+    } else {
+        capture.abort();
+        (String::new(), String::new())
+    };
+    let register = |email, code| {
+        router_json_request(
+            router.clone(),
+            "POST",
+            "/api/v1/auth/register",
+            "",
+            serde_json::json!({"email":email,"password":"synthetic-signup-password","verify_code":code}),
+        )
+    };
+    let wrong_recipient = register(other.as_str(), code.as_str()).await;
+    let wrong_code = register(email.as_str(), "not-a-code").await;
+    let (first, second) = tokio::join!(
+        register(email.as_str(), code.as_str()),
+        register(email.as_str(), code.as_str())
+    );
+    let (winner, replay) = if first.0 == StatusCode::OK {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let rows = fixture
+        .db
+        .query(
+            "SELECT id,email FROM public.users WHERE email=$1 OR email=$2",
+            &[&email, &other],
+        )
+        .await
+        .unwrap();
+    fixture
+        .users
+        .extend(rows.iter().map(|row| row.get::<_, i64>(0)));
+    fixture
+        .db
+        .execute("DELETE FROM public.settings WHERE key=ANY($1)", &[&keys])
+        .await
+        .unwrap();
+    for setting in before {
+        let key: &str = setting.get(0);
+        let value: &str = setting.get(1);
+        let updated_at: SystemTime = setting.get(2);
+        fixture
+            .db
+            .execute(
+                "INSERT INTO public.settings(key,value,updated_at) VALUES($1,$2,$3)",
+                &[&key, &value, &updated_at],
+            )
+            .await
+            .unwrap();
+    }
+    fixture.cleanup().await;
+    assert_eq!(sent.0, StatusCode::OK);
+    assert_eq!(
+        sent.1["data"],
+        serde_json::json!({"message":"Verification code sent successfully","countdown":60})
+    );
+    assert_eq!(backend_only.0, StatusCode::FORBIDDEN);
+    assert_eq!(disabled.1["reason"], "REGISTRATION_DISABLED");
+    assert_eq!(duplicate.1["reason"], "EMAIL_EXISTS");
+    assert_eq!(denied.1["reason"], "EMAIL_BLOCKED");
+    assert_eq!(cooldown.1["reason"], "VERIFY_CODE_TOO_FREQUENT");
+    assert_eq!(limited.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.1["error"], "rate limit exceeded");
+    assert_eq!(recipient, format!("<{email}>"));
+    assert_eq!(code.len(), 6);
+    assert_eq!(wrong_recipient.1["reason"], "INVALID_VERIFY_CODE");
+    assert_eq!(wrong_code.1["reason"], "INVALID_VERIFY_CODE");
+    assert_eq!(winner.0, StatusCode::OK);
+    assert_eq!(replay.1["reason"], "INVALID_VERIFY_CODE");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<_, &str>(1), email);
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
 async fn key_create_generates_an_owned_key_and_rejects_unsupported_controls() {
     let mut f = Fixture::new().await;
     let (id, email, version) = f.user("user").await;

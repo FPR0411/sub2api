@@ -14,7 +14,7 @@ use tokio::{
 use zeroize::Zeroizing;
 
 const CODE_TTL: u64 = 900;
-const COOLDOWN: u64 = 60;
+pub(super) const COOLDOWN: u64 = 60;
 const MAX_ATTEMPTS: u8 = 5;
 const MAX_CODES: usize = 1_024;
 const SMTP_TIMEOUT: Duration = Duration::from_secs(3);
@@ -36,8 +36,20 @@ struct Entry {
     delivered: bool,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum CodeKey {
+    Totp(i64),
+    Registration(String),
+}
+
+fn registration_key(email: &str) -> CodeKey {
+    // The mailbox must be the same address that received the code. Alias
+    // normalization belongs to duplicate detection, not proof of ownership.
+    CodeKey::Registration(email.to_ascii_lowercase())
+}
+
 pub(super) struct EmailVerification {
-    codes: Mutex<HashMap<i64, Entry>>,
+    codes: Mutex<HashMap<CodeKey, Entry>>,
     sends: Semaphore,
 }
 
@@ -59,6 +71,28 @@ impl EmailVerification {
         recipient: &str,
         now: u64,
     ) -> Result<(), EmailError> {
+        self.send_code(CodeKey::Totp(user_id), version, smtp, recipient, now)
+            .await
+    }
+
+    pub async fn send_registration(
+        &self,
+        smtp: Smtp,
+        recipient: &str,
+        now: u64,
+    ) -> Result<(), EmailError> {
+        self.send_code(registration_key(recipient), 0, smtp, recipient, now)
+            .await
+    }
+
+    async fn send_code(
+        &self,
+        key: CodeKey,
+        version: i64,
+        smtp: Smtp,
+        recipient: &str,
+        now: u64,
+    ) -> Result<(), EmailError> {
         if !valid_address(recipient) {
             return Err(EmailError::Unavailable);
         }
@@ -66,13 +100,13 @@ impl EmailVerification {
             .sends
             .try_acquire()
             .map_err(|_| EmailError::Unavailable)?;
-        let code = self.issue(user_id, version, now)?;
+        let code = self.issue(&key, version, now)?;
         tokio::time::timeout(SMTP_TIMEOUT, smtp.deliver(recipient, &code))
             .await
             .map_err(|_| EmailError::Unavailable)??;
         let mut codes = self.codes.lock().map_err(|_| EmailError::Unavailable)?;
         let entry = codes
-            .get_mut(&user_id)
+            .get_mut(&key)
             .filter(|entry| entry.issued_at == now && entry.version == version)
             .ok_or(EmailError::Unavailable)?;
         entry.delivered = true;
@@ -81,19 +115,26 @@ impl EmailVerification {
 
     fn issue(
         &self,
-        user_id: i64,
+        key: &CodeKey,
         version: i64,
         now: u64,
     ) -> Result<Zeroizing<[u8; 6]>, EmailError> {
         let mut codes = self.codes.lock().map_err(|_| EmailError::Unavailable)?;
         codes.retain(|_, entry| now.saturating_sub(entry.issued_at) < CODE_TTL);
         if codes
-            .get(&user_id)
+            .get(key)
             .is_some_and(|entry| now.saturating_sub(entry.issued_at) < COOLDOWN)
         {
             return Err(EmailError::Cooldown);
         }
-        if codes.len() >= MAX_CODES && !codes.contains_key(&user_id) {
+        let entries = codes
+            .keys()
+            .filter(|candidate| match key {
+                CodeKey::Totp(_) => matches!(candidate, CodeKey::Totp(_)),
+                CodeKey::Registration(_) => matches!(candidate, CodeKey::Registration(_)),
+            })
+            .count();
+        if entries >= MAX_CODES && !codes.contains_key(key) {
             return Err(EmailError::Unavailable);
         }
         let mut code = Zeroizing::new([0; 6]);
@@ -105,7 +146,7 @@ impl EmailVerification {
             *digit = b'0' + byte[0] % 10;
         }
         codes.insert(
-            user_id,
+            key.clone(),
             Entry {
                 code: code.clone(),
                 version,
@@ -124,9 +165,28 @@ impl EmailVerification {
         code: &str,
         now: u64,
     ) -> Result<(), EmailError> {
+        self.verify_code(&CodeKey::Totp(user_id), version, code, now)
+    }
+
+    pub fn verify_registration(
+        &self,
+        recipient: &str,
+        code: &str,
+        now: u64,
+    ) -> Result<(), EmailError> {
+        self.verify_code(&registration_key(recipient), 0, code, now)
+    }
+
+    fn verify_code(
+        &self,
+        key: &CodeKey,
+        version: i64,
+        code: &str,
+        now: u64,
+    ) -> Result<(), EmailError> {
         let mut codes = self.codes.lock().map_err(|_| EmailError::Unavailable)?;
         let entry = codes
-            .get_mut(&user_id)
+            .get_mut(key)
             .filter(|entry| {
                 entry.delivered
                     && entry.version == version
@@ -138,7 +198,7 @@ impl EmailVerification {
         }
         entry.attempts += 1;
         if bool::from(entry.code.as_slice().ct_eq(code.as_bytes())) {
-            codes.remove(&user_id);
+            codes.remove(key);
             return Ok(());
         }
         if entry.attempts == MAX_ATTEMPTS {
@@ -146,6 +206,38 @@ impl EmailVerification {
         }
         Err(EmailError::InvalidCode)
     }
+}
+
+pub(super) fn email_error(error: EmailError) -> axum::response::Response {
+    use axum::http::StatusCode;
+    let (status, reason, message) = match error {
+        EmailError::Unconfigured => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "EMAIL_NOT_CONFIGURED",
+            "email service not configured",
+        ),
+        EmailError::Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "EMAIL_SEND_UNAVAILABLE",
+            "email verification service temporarily unavailable",
+        ),
+        EmailError::Cooldown => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "VERIFY_CODE_TOO_FREQUENT",
+            "please wait before requesting a new code",
+        ),
+        EmailError::InvalidCode => (
+            StatusCode::BAD_REQUEST,
+            "INVALID_VERIFY_CODE",
+            "invalid or expired verification code",
+        ),
+        EmailError::TooManyAttempts => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "VERIFY_CODE_MAX_ATTEMPTS",
+            "too many failed attempts, please request a new code",
+        ),
+    };
+    crate::auth_http::failure(status, reason, message)
 }
 
 pub(super) const SMTP_KEYS: &[&str] = &[
@@ -218,7 +310,7 @@ impl Smtp {
     }
 }
 
-fn valid_address(value: &str) -> bool {
+pub(super) fn valid_address(value: &str) -> bool {
     value.len() <= 254
         && value.split_once('@').is_some_and(|(local, domain)| {
             !local.is_empty() && !domain.is_empty() && !domain.contains('@')
@@ -278,7 +370,7 @@ mod tests {
     #[test]
     fn email_code_binds_to_credentials_expires_and_has_a_single_consumer() {
         let verification = EmailVerification::default();
-        let code = verification.issue(1, 2, 100).unwrap();
+        let code = verification.issue(&CodeKey::Totp(1), 2, 100).unwrap();
         let code = std::str::from_utf8(&*code).unwrap();
         assert_eq!(
             verification.verify(1, 2, code, 100),
@@ -288,7 +380,7 @@ mod tests {
             .codes
             .lock()
             .unwrap()
-            .get_mut(&1)
+            .get_mut(&CodeKey::Totp(1))
             .unwrap()
             .delivered = true;
         assert_eq!(
@@ -313,16 +405,18 @@ mod tests {
     #[test]
     fn email_code_attempt_and_resend_limits_allow_a_replacement_after_cooldown() {
         let verification = EmailVerification::default();
-        let code = verification.issue(1, 2, 100).unwrap();
+        let code = verification.issue(&CodeKey::Totp(1), 2, 100).unwrap();
         verification
             .codes
             .lock()
             .unwrap()
-            .get_mut(&1)
+            .get_mut(&CodeKey::Totp(1))
             .unwrap()
             .delivered = true;
         assert_eq!(
-            verification.issue(1, 2, 100 + COOLDOWN - 1).err(),
+            verification
+                .issue(&CodeKey::Totp(1), 2, 100 + COOLDOWN - 1)
+                .err(),
             Some(EmailError::Cooldown)
         );
         for _ in 1..MAX_ATTEMPTS {
@@ -339,12 +433,14 @@ mod tests {
             verification.verify(1, 2, std::str::from_utf8(&*code).unwrap(), 102),
             Err(EmailError::TooManyAttempts)
         );
-        let replacement = verification.issue(1, 2, 100 + COOLDOWN).unwrap();
+        let replacement = verification
+            .issue(&CodeKey::Totp(1), 2, 100 + COOLDOWN)
+            .unwrap();
         verification
             .codes
             .lock()
             .unwrap()
-            .get_mut(&1)
+            .get_mut(&CodeKey::Totp(1))
             .unwrap()
             .delivered = true;
         assert!(

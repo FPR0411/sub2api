@@ -43,7 +43,7 @@ pub(super) struct Panel {
     pub(super) run_mode: String,
     pub(super) passwords: sub2api_auth::password::PasswordWorker,
     pub(super) auth_state: crate::refresh::AuthState,
-    email_verification: crate::email_verification::EmailVerification,
+    pub(super) email_verification: crate::email_verification::EmailVerification,
     pub(super) totp_login: Option<crate::totp_login::TotpLogin>,
     rate_limiter: PanelRateLimiter,
     profile_writes: Arc<tokio::sync::Semaphore>,

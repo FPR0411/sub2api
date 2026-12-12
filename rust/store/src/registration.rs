@@ -57,6 +57,39 @@ pub fn registration_inbox(email: &str) -> String {
 }
 
 impl LocalStore {
+    pub async fn registration_email_exists(&self, email: &str) -> Result<bool, RegistrationError> {
+        if email.is_empty() || email.len() > 1020 || email.contains('\0') {
+            return Err(RegistrationError::InvalidInput);
+        }
+        let _admitted = self.admission.try_acquire().map_err(|_| StoreError::Busy)?;
+        let object = tokio::time::timeout(self.limits.acquire_timeout, self.pool.get())
+            .await
+            .map_err(|_| StoreError::AcquireTimeout)?
+            .map_err(|_| StoreError::Unavailable)?;
+        let mut lease = QuarantinedClient {
+            object: Some(object),
+            clean: false,
+        };
+        let client = lease.object.as_mut().expect("owned until drop");
+        let exists = tokio::time::timeout(self.limits.operation_timeout, async {
+            let tx = client
+                .build_transaction()
+                .read_only(true)
+                .start()
+                .await
+                .map_err(database_error)?;
+            configure_transaction(&tx, self.limits.statement_timeout).await?;
+            let exists =
+                existing_inbox(&tx, &normalize_email(email), &registration_inbox(email)).await?;
+            tx.commit().await.map_err(database_error)?;
+            Ok::<_, RegistrationError>(exists)
+        })
+        .await
+        .map_err(|_| RegistrationError::OutcomeUnknown)??;
+        lease.clean = true;
+        Ok(exists)
+    }
+
     pub async fn create_password_account(
         &self,
         input: PasswordRegistration<'_>,
@@ -106,18 +139,25 @@ impl LocalStore {
     }
 }
 
+async fn configure_transaction(
+    tx: &deadpool_postgres::Transaction<'_>,
+    statement_timeout: Duration,
+) -> Result<(), StoreError> {
+    tx.batch_execute(&format!(
+        "SET LOCAL search_path = pg_catalog, public; SET LOCAL statement_timeout = {};",
+        statement_timeout.as_millis(),
+    ))
+    .await
+    .map_err(database_error)
+}
+
 async fn create_account(
     client: &mut deadpool_postgres::Object,
     input: PasswordRegistration<'_>,
     statement_timeout: Duration,
 ) -> Result<Identity, RegistrationError> {
     let tx = client.transaction().await.map_err(database_error)?;
-    tx.batch_execute(&format!(
-        "SET LOCAL search_path = pg_catalog, public; SET LOCAL statement_timeout = {};",
-        statement_timeout.as_millis(),
-    ))
-    .await
-    .map_err(database_error)?;
+    configure_transaction(&tx, statement_timeout).await?;
     let normalized = normalize_email(input.email);
     let inbox = registration_inbox(input.email);
     // Key names and lexical lock order match Go, including for a concurrent legacy writer.
