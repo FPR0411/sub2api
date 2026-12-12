@@ -2140,6 +2140,110 @@ async fn capture_verification_mail(listener: &tokio::net::TcpListener) -> (Strin
 
 #[tokio::test]
 #[ignore = "requires opted-in disposable PostgreSQL"]
+async fn password_registration_checks_go_gates_before_creating_an_account() {
+    let fixture = Fixture::new().await;
+    let email = format!("{}@example.invalid", fixture.prefix);
+    let keys = [
+        "backend_mode_enabled",
+        "registration_enabled",
+        "email_verify_enabled",
+        "invitation_code_enabled",
+        "turnstile_enabled",
+        "tencent_captcha_enabled",
+        "aliyun_captcha_enabled",
+    ];
+    let before = fixture
+        .db
+        .query(
+            "SELECT key,value,updated_at FROM public.settings WHERE key=ANY($1)",
+            &[&&keys[..]],
+        )
+        .await
+        .unwrap();
+    let clear = "DELETE FROM public.settings WHERE key=ANY($1)";
+    fixture.db.execute(clear, &[&&keys[..]]).await.unwrap();
+    let set = "INSERT INTO public.settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value";
+    let valid = serde_json::json!({"email":email,"password":"synthetic-signup-password"});
+    let register =
+        |router, payload| router_json_request(router, "POST", "/api/v1/auth/register", "", payload);
+    let router = application(panel_config()).unwrap();
+    let disabled = register(router.clone(), valid.clone()).await;
+    let malformed = register(
+        router.clone(),
+        serde_json::json!({"email":email,"password":"short"}),
+    )
+    .await;
+    fixture.db.execute(set, &[&keys[0], &"true"]).await.unwrap();
+    let backend_only = register(router.clone(), serde_json::Value::Null).await;
+    fixture
+        .db
+        .execute(set, &[&keys[0], &"false"])
+        .await
+        .unwrap();
+    fixture.db.execute(set, &[&keys[1], &"true"]).await.unwrap();
+    let reserved = register(router.clone(), serde_json::json!({"email":"synthetic@OIDC-CONNECT.INVALID","password":"synthetic-signup-password"})).await;
+    fixture.db.execute(set, &[&keys[3], &"true"]).await.unwrap();
+    let invited = register(router.clone(), valid.clone()).await;
+    fixture
+        .db
+        .execute(set, &[&keys[3], &"false"])
+        .await
+        .unwrap();
+    fixture.db.execute(set, &[&keys[2], &"true"]).await.unwrap();
+    let unverified = register(router.clone(), valid.clone()).await;
+    let throttled = register(router, valid.clone()).await;
+    fixture.db.execute(set, &[&keys[4], &"true"]).await.unwrap();
+    fixture.db.execute(set, &[&keys[5], &"true"]).await.unwrap();
+    let router = application(panel_config()).unwrap();
+    let conflict = register(router.clone(), valid.clone()).await;
+    fixture
+        .db
+        .execute(set, &[&keys[5], &"false"])
+        .await
+        .unwrap();
+    let captcha = register(router, valid).await;
+    let created: bool = fixture
+        .db
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM public.users WHERE email=$1)",
+            &[&email],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    fixture.db.execute(clear, &[&&keys[..]]).await.unwrap();
+    for setting in before {
+        let key: &str = setting.get(0);
+        let value: &str = setting.get(1);
+        let updated_at: SystemTime = setting.get(2);
+        fixture
+            .db
+            .execute(
+                "INSERT INTO public.settings(key,value,updated_at) VALUES($1,$2,$3)",
+                &[&key, &value, &updated_at],
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(disabled.0, StatusCode::FORBIDDEN);
+    assert_eq!(disabled.1["reason"], "REGISTRATION_DISABLED");
+    assert_eq!(malformed.0, StatusCode::BAD_REQUEST);
+    assert_eq!(backend_only.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        backend_only.1["message"],
+        "Backend mode is active. Registration and self-service auth flows are disabled."
+    );
+    assert_eq!(reserved.1["reason"], "EMAIL_RESERVED");
+    assert_eq!(invited.1["reason"], "INVITATION_CODE_REQUIRED");
+    assert_eq!(unverified.1["reason"], "EMAIL_VERIFY_REQUIRED");
+    assert_eq!(throttled.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(conflict.1["reason"], "CAPTCHA_PROVIDER_CONFLICT");
+    assert_eq!(captcha.1["reason"], "TURNSTILE_NOT_CONFIGURED");
+    assert!(!created);
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
 async fn key_create_generates_an_owned_key_and_rejects_unsupported_controls() {
     let mut f = Fixture::new().await;
     let (id, email, version) = f.user("user").await;

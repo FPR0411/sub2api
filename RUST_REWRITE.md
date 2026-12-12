@@ -170,9 +170,13 @@ TOTP verification grants 15 minutes of elevated access to the current session. T
 
 A local SMTP fixture verifies account-bound email codes for TOTP setup and disable, including delivery, cooldown and one-time consumption. The administrator password rule still applies. Delivery uses a numeric loopback SMTP address and waits for local acceptance. Shared code state, TLS, SMTP authentication, localization and the Go mail queue remain open compatibility work.
 
-### Next slice — P3.21 password registration and email verification
+### Closed slice — P3.21a registration request gates
 
-Start with the Go registration gates and the transactional password-registration path. Add the separate public verification endpoint with its admission policy before supporting email-required registration.
+The PostgreSQL-backed register route checks backend mode, request format, local admission, CAPTCHA settings, registration enablement, reserved addresses and required verification fields. Requests that pass these checks still receive `REGISTRATION_UNSUPPORTED` until the account transaction is available.
+
+### Next slice — P3.21b password account creation
+
+Add the transactional password registration path and test duplicate canonical addresses, signup defaults and token issuance. Add the public verification endpoint with its own admission policy before supporting email-required registration.
 
 ## Delivery gates
 

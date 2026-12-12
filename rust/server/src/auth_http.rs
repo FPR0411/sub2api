@@ -620,10 +620,149 @@ pub(super) async fn logout(State(state): State<Arc<AppState>>, request: Request)
     }
     success(json!({"message":"Logged out successfully"}))
 }
-pub(super) async fn register(State(_state): State<Arc<AppState>>, _request: Request) -> Response {
+#[derive(Deserialize)]
+struct RegisterRequest {
+    email: String,
+    password: String,
+    verify_code: Option<String>,
+    invitation_code: Option<String>,
+}
+
+const REGISTRATION_SETTINGS: &[&str] = &[
+    "backend_mode_enabled",
+    "registration_enabled",
+    "invitation_code_enabled",
+    "email_verify_enabled",
+    "turnstile_enabled",
+    "tencent_captcha_enabled",
+    "aliyun_captcha_enabled",
+];
+
+fn registration_captcha_error(
+    settings: &sub2api_store::settings::SettingsValues,
+) -> Option<Response> {
+    let providers = [
+        (
+            "turnstile_enabled",
+            "TURNSTILE_NOT_CONFIGURED",
+            "turnstile not configured",
+        ),
+        (
+            "tencent_captcha_enabled",
+            "TENCENT_CAPTCHA_NOT_CONFIGURED",
+            "tencent captcha not configured",
+        ),
+        (
+            "aliyun_captcha_enabled",
+            "ALIYUN_CAPTCHA_NOT_CONFIGURED",
+            "aliyun captcha not configured",
+        ),
+    ];
+    let mut enabled = providers
+        .into_iter()
+        .filter(|(key, _, _)| settings.get(key) == Some("true"));
+    let (_, reason, message) = enabled.next()?;
+    if enabled.next().is_some() {
+        return Some(failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "CAPTCHA_PROVIDER_CONFLICT",
+            "multiple captcha providers are enabled",
+        ));
+    }
+    Some(failure(StatusCode::SERVICE_UNAVAILABLE, reason, message))
+}
+
+pub(super) async fn register(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    if let Some(panel) = state.panel.as_ref()
+        && let Err(response) = check_registration_request(panel, request).await
+    {
+        return response;
+    }
+    registration_unsupported()
+}
+
+fn registration_unsupported() -> Response {
     failure(
         StatusCode::NOT_IMPLEMENTED,
         "REGISTRATION_UNSUPPORTED",
         "registration is unsupported in this build",
     )
+}
+
+async fn check_registration_request(panel: &Panel, request: Request) -> Result<(), Response> {
+    let repository = panel
+        .store
+        .settings(SettingsLimits::default())
+        .map_err(|_| unavailable())?;
+    let settings = repository
+        .get_many(REGISTRATION_SETTINGS)
+        .await
+        .map_err(|_| unavailable())?;
+    if settings.get("backend_mode_enabled") == Some("true") {
+        return Err((StatusCode::FORBIDDEN, Json(json!({"code":403,"message":"Backend mode is active. Registration and self-service auth flows are disabled."}))).into_response());
+    }
+    rate(
+        &panel.auth_state,
+        "auth-register",
+        &peer(&request),
+        5,
+        clock()?,
+    )?;
+    let input: RegisterRequest = body(request).await?;
+    if !valid_email(&input.email) || input.password.chars().take(6).count() < 6 {
+        return Err(bad_request(
+            "Invalid request: a valid email and a password of at least six characters are required",
+        ));
+    }
+    let needs_email = settings.get("email_verify_enabled") == Some("true");
+    let has_code = input
+        .verify_code
+        .as_deref()
+        .is_some_and(|code| !code.trim().is_empty());
+    if !(needs_email && has_code)
+        && let Some(response) = registration_captcha_error(&settings)
+    {
+        return Err(response);
+    }
+    if settings.get("registration_enabled") != Some("true") {
+        return Err(failure(
+            StatusCode::FORBIDDEN,
+            "REGISTRATION_DISABLED",
+            "registration is currently disabled",
+        ));
+    }
+    let email = input.email.to_ascii_lowercase();
+    if [
+        "@linuxdo-connect.invalid",
+        "@oidc-connect.invalid",
+        "@wechat-connect.invalid",
+        "@dingtalk-connect.invalid",
+    ]
+    .iter()
+    .any(|suffix| email.ends_with(suffix))
+    {
+        return Err(failure(
+            StatusCode::BAD_REQUEST,
+            "EMAIL_RESERVED",
+            "email is reserved",
+        ));
+    }
+    if settings.get("invitation_code_enabled") == Some("true") {
+        return Err(match input.invitation_code.as_deref() {
+            None | Some("") => failure(
+                StatusCode::BAD_REQUEST,
+                "INVITATION_CODE_REQUIRED",
+                "invitation code is required",
+            ),
+            Some(_) => registration_unsupported(),
+        });
+    }
+    if needs_email && input.verify_code.as_deref().is_none_or(str::is_empty) {
+        return Err(failure(
+            StatusCode::BAD_REQUEST,
+            "EMAIL_VERIFY_REQUIRED",
+            "email verification is required",
+        ));
+    }
+    Ok(())
 }
