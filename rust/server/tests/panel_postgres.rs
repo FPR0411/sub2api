@@ -2465,6 +2465,20 @@ async fn public_registration_verification_checks_delivery_and_consumes_the_code_
             serde_json::json!({"email":email,"password":"synthetic-signup-password","verify_code":code}),
         )
     };
+    fixture
+        .db
+        .execute(set, &[&"invitation_code_enabled", &"true"])
+        .await
+        .unwrap();
+    let bad_invitation = router_json_request(
+        router.clone(), "POST", "/api/v1/auth/register", "",
+        serde_json::json!({"email":email,"password":"synthetic-signup-password","verify_code":code,"invitation_code":fixture.prefix}),
+    ).await;
+    fixture
+        .db
+        .execute(set, &[&"invitation_code_enabled", &"false"])
+        .await
+        .unwrap();
     let wrong_recipient = register(other.as_str(), code.as_str()).await;
     let wrong_code = register(email.as_str(), "not-a-code").await;
     let (first, second) = tokio::join!(
@@ -2520,6 +2534,7 @@ async fn public_registration_verification_checks_delivery_and_consumes_the_code_
     assert_eq!(limited.1["error"], "rate limit exceeded");
     assert_eq!(recipient, format!("<{email}>"));
     assert_eq!(code.len(), 6);
+    assert_eq!(bad_invitation.1["reason"], "INVITATION_CODE_INVALID");
     assert_eq!(wrong_recipient.1["reason"], "INVALID_VERIFY_CODE");
     assert_eq!(wrong_code.1["reason"], "INVALID_VERIFY_CODE");
     assert_eq!(winner.0, StatusCode::OK);
@@ -2527,6 +2542,9 @@ async fn public_registration_verification_checks_delivery_and_consumes_the_code_
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get::<_, &str>(1), email);
 }
+
+#[path = "panel_postgres/invitations.rs"]
+mod invitations;
 
 #[tokio::test]
 #[ignore = "requires opted-in disposable PostgreSQL"]

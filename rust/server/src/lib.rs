@@ -151,6 +151,10 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
             "/api/v1/auth/send-verify-code",
             post(auth_http::send_verification_code),
         )
+        .route(
+            "/api/v1/auth/validate-invitation-code",
+            post(auth_http::validate_invitation_code),
+        )
         .route("/api/v1/settings/public", get(public_settings::read_public))
         .with_state(state))
 }

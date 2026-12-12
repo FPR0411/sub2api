@@ -182,9 +182,13 @@ Password registration creates an active user and sets the balance, concurrency, 
 
 `POST /api/v1/auth/send-verify-code` checks registration access, peer admission and the address policy, then returns the countdown after loopback SMTP accepts delivery. Email-required registration consumes the process-local code once. The code is bound to the case-normalized recipient and expires after 15 minutes.
 
-### Next slice — P3.21d invitation redemption
+### Closed slice — P3.21d invitation validation and redemption
 
-Reuse the original redeem-code records. Claim the invitation in the same transaction as user creation and test the duplicate-claim race and rollback on failure.
+`POST /api/v1/auth/validate-invitation-code` reports the Go type/status result without reserving the code. Registration checks expiry before consuming an email code and conditionally updates the same invitation record in the user-creation transaction. If another writer wins, the losing account is rolled back. Preflight rate limits are process-local.
+
+### Next slice — P3.21e registration domain quotas
+
+Cover both email delivery and account creation for domains outside a configured suffix allowlist. Match Go's registrable-domain calculation and advisory lock order, test concurrent sibling subdomains, and ensure a rejected signup does not spend an invitation. Keep non-allowlisted quota handling explicitly unsupported until those checks pass.
 
 ## Delivery gates
 

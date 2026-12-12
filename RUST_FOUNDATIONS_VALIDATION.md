@@ -279,3 +279,19 @@ With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_post
 ## Public registration email verification — P3.21c
 
 With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked public_registration_verification -- --ignored --test-threads=1` first returned 404 for `send-verify-code`. The passing fixture checks backend mode, disabled registration, existing inbox aliases, banned addresses, SMTP recipient and code, the countdown, case-insensitive cooldown, the separate send limit, rejection of wrong codes and wrong recipients, and exactly one account after concurrent submissions of the same code. The registration and TOTP caches each admit up to 1,024 entries and share a two-send SMTP limit. Codes expire after 15 minutes, the resend cooldown is 60 seconds, and five verification attempts are allowed. All code state is local to the process. HTTP success waits for unauthenticated loopback SMTP acceptance. Remote/TLS SMTP, localized templates and Go queue semantics remain pending. The serial PostgreSQL panel suite passed **48/48**. Offline workspace tests, formatting, strict Clippy and the release build passed.
+
+## Invitation validation and atomic registration — P3.21d
+
+Against the same disposable database with `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked invitations:: -- --ignored --test-threads=1` first failed on HTTP **404** for validation and **501** for invited registration (both expected 200). Both tests then passed. The expanded check `cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 invitations:: public_registration_verification` passed **4/4**.
+
+The public preflight checks backend mode, the separate process-local 10/minute limit, disabled-before-parse behavior, exact code, type and stored status. Go's `auth_handler.go:541-587` does not check `expires_at` here. Registration checks it before consuming email verification; a bad invitation left the same delivered email code usable. Two independent Rust applications sharing PostgreSQL produced one user and one `400 INVITATION_CODE_INVALID`. The winner's ID and a timestamp were recorded, and the code's face value did not affect the signup balance. A deterministic stale preflight test changed expiry before insertion and verified rollback. Disabled invitations and duplicate email failures left the code unused.
+
+The conditional update rechecks ID, code, type, state and expiry, whereas Go's `redeem_code_repo.go:324-339` checks only ID and state at update time. Rust reports database errors as service failures instead of classifying them as missing or invalid codes. No schema change, distributed rate limiter, frontend run or deployment. Local checks with two build jobs:
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 51 passed
+cargo test --workspace --offline --locked -q  # 137 passed, opt-in suites excluded
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

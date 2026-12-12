@@ -26,7 +26,7 @@ use sub2api_auth::{access_claims, derived_token_version, session_binding_hash, s
 use sub2api_store::{
     identity::{Identity, IdentityError},
     profile::ProfileExtras,
-    registration::{PasswordRegistration, RegistrationError, registration_inbox},
+    registration::{InvitationStatus, PasswordRegistration, RegistrationError, registration_inbox},
     settings::{SettingsLimits, SettingsRepository, SettingsValues},
 };
 const BODY_LIMIT: usize = 16 * 1024;
@@ -742,6 +742,70 @@ async fn registration_access(
 }
 
 #[derive(Deserialize)]
+struct InvitationRequest {
+    code: String,
+}
+
+pub(super) async fn validate_invitation_code(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    let Some(panel) = state.panel.as_ref() else {
+        return unavailable();
+    };
+    match invitation_preflight(panel, request).await {
+        Ok(None) => success(json!({"valid":true})),
+        Ok(Some(reason)) => success(json!({"valid":false,"error_code":reason})),
+        Err(response) => response,
+    }
+}
+
+async fn invitation_preflight(
+    panel: &Panel,
+    request: Request,
+) -> Result<Option<&'static str>, Response> {
+    let repository = registration_settings(panel)?;
+    let settings = registration_access(&repository).await?;
+    rate(
+        &panel.auth_state,
+        "validate-invitation",
+        &peer(&request),
+        10,
+        clock()?,
+    )?;
+    if settings.get("invitation_code_enabled") != Some("true") {
+        return Ok(Some("INVITATION_CODE_DISABLED"));
+    }
+    let InvitationRequest { code } = body(request).await?;
+    if code.is_empty() {
+        return Err(bad_request("Invalid request: code is required"));
+    }
+    // Go's public endpoint tests the stored status, not expires_at. Actual
+    // registration checks the deadline separately before verifying email.
+    Ok(
+        match panel
+            .store
+            .invitation_status(&code)
+            .await
+            .map_err(|_| unavailable())?
+        {
+            InvitationStatus::NotFound => Some("INVITATION_CODE_NOT_FOUND"),
+            InvitationStatus::WrongType => Some("INVITATION_CODE_INVALID"),
+            InvitationStatus::NotUnused => Some("INVITATION_CODE_USED"),
+            InvitationStatus::PastDeadline | InvitationStatus::Available(_) => None,
+        },
+    )
+}
+
+fn invalid_invitation() -> Response {
+    failure(
+        StatusCode::BAD_REQUEST,
+        "INVITATION_CODE_INVALID",
+        "invalid or used invitation code",
+    )
+}
+
+#[derive(Deserialize)]
 struct SendVerificationRequest {
     email: String,
 }
@@ -911,16 +975,30 @@ async fn register_password(panel: &Panel, request: Request) -> Result<Value, Res
         return Err(response);
     }
     check_registration_open(&settings, &input.email)?;
-    if settings.get("invitation_code_enabled") == Some("true") {
-        return Err(match input.invitation_code.as_deref() {
-            None | Some("") => failure(
-                StatusCode::BAD_REQUEST,
-                "INVITATION_CODE_REQUIRED",
-                "invitation code is required",
-            ),
-            Some(_) => registration_unsupported(),
-        });
-    }
+    let invitation = if settings.get("invitation_code_enabled") == Some("true") {
+        let code = input
+            .invitation_code
+            .as_deref()
+            .filter(|code| !code.is_empty())
+            .ok_or_else(|| {
+                failure(
+                    StatusCode::BAD_REQUEST,
+                    "INVITATION_CODE_REQUIRED",
+                    "invitation code is required",
+                )
+            })?;
+        let InvitationStatus::Available(invitation) = panel
+            .store
+            .invitation_status(code)
+            .await
+            .map_err(|_| unavailable())?
+        else {
+            return Err(invalid_invitation());
+        };
+        Some(invitation)
+    } else {
+        None
+    };
     if needs_email {
         let code = input
             .verify_code
@@ -963,6 +1041,7 @@ async fn register_password(panel: &Panel, request: Request) -> Result<Value, Res
     let user = panel
         .store
         .create_password_account(PasswordRegistration {
+            invitation,
             email: &input.email,
             password_hash: hash.expose_hash(),
             balance: &balance,
@@ -972,6 +1051,7 @@ async fn register_password(panel: &Panel, request: Request) -> Result<Value, Res
         })
         .await
         .map_err(|error| match error {
+            RegistrationError::InvalidInvitation => invalid_invitation(),
             RegistrationError::ExistingEmail => {
                 failure(StatusCode::CONFLICT, "EMAIL_EXISTS", "email already exists")
             }

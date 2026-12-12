@@ -9,6 +9,8 @@ use std::time::Duration;
 pub enum RegistrationError {
     #[error("email already exists")]
     ExistingEmail,
+    #[error("invalid or used invitation code")]
+    InvalidInvitation,
     #[error("registration settings changed")]
     SettingsChanged,
     #[error("unsupported account input")]
@@ -21,7 +23,23 @@ pub enum RegistrationError {
     Store(#[from] StoreError),
 }
 
+/// A preflight is not a reservation. Bind both the original row and exact code
+/// so deletion, replacement or concurrent consumption cannot change the claim.
+pub struct Invitation<'a> {
+    id: i64,
+    code: &'a str,
+}
+
+pub enum InvitationStatus<'a> {
+    NotFound,
+    WrongType,
+    NotUnused,
+    PastDeadline,
+    Available(Invitation<'a>),
+}
+
 pub struct PasswordRegistration<'a> {
+    pub invitation: Option<Invitation<'a>>,
     pub email: &'a str,
     pub password_hash: &'a str,
     pub balance: &'a str,
@@ -61,6 +79,54 @@ impl LocalStore {
         if email.is_empty() || email.len() > 1020 || email.contains('\0') {
             return Err(RegistrationError::InvalidInput);
         }
+        self.registration_read(async |tx| {
+            existing_inbox(tx, &normalize_email(email), &registration_inbox(email)).await
+        })
+        .await
+    }
+
+    pub async fn invitation_status<'a>(
+        &self,
+        code: &'a str,
+    ) -> Result<InvitationStatus<'a>, RegistrationError> {
+        // The original column is varchar(32); matching is case-sensitive and untrimmed.
+        if code.is_empty() || code.contains('\0') || code.chars().take(33).count() > 32 {
+            return Ok(InvitationStatus::NotFound);
+        }
+        self.registration_read(async move |tx| {
+            let Some(row) = tx
+                .query_opt(
+                    "SELECT id,type='invitation',status='unused',
+                        expires_at IS NOT NULL AND expires_at <= statement_timestamp()
+                 FROM public.redeem_codes WHERE code=$1",
+                    &[&code],
+                )
+                .await
+                .map_err(database_error)?
+            else {
+                return Ok(InvitationStatus::NotFound);
+            };
+            if !row.try_get::<_, bool>(1).map_err(database_error)? {
+                return Ok(InvitationStatus::WrongType);
+            }
+            if !row.try_get::<_, bool>(2).map_err(database_error)? {
+                return Ok(InvitationStatus::NotUnused);
+            }
+            if row.try_get::<_, bool>(3).map_err(database_error)? {
+                return Ok(InvitationStatus::PastDeadline);
+            }
+            Ok(InvitationStatus::Available(Invitation {
+                id: row.try_get(0).map_err(database_error)?,
+                code,
+            }))
+        })
+        .await
+    }
+
+    async fn registration_read<T>(
+        &self,
+        read: impl AsyncFnOnce(&deadpool_postgres::Transaction<'_>) -> Result<T, RegistrationError>,
+    ) -> Result<T, RegistrationError> {
         let _admitted = self.admission.try_acquire().map_err(|_| StoreError::Busy)?;
         let object = tokio::time::timeout(self.limits.acquire_timeout, self.pool.get())
             .await
@@ -71,7 +137,7 @@ impl LocalStore {
             clean: false,
         };
         let client = lease.object.as_mut().expect("owned until drop");
-        let exists = tokio::time::timeout(self.limits.operation_timeout, async {
+        let result = tokio::time::timeout(self.limits.operation_timeout, async {
             let tx = client
                 .build_transaction()
                 .read_only(true)
@@ -79,15 +145,14 @@ impl LocalStore {
                 .await
                 .map_err(database_error)?;
             configure_transaction(&tx, self.limits.statement_timeout).await?;
-            let exists =
-                existing_inbox(&tx, &normalize_email(email), &registration_inbox(email)).await?;
+            let result = read(&tx).await?;
             tx.commit().await.map_err(database_error)?;
-            Ok::<_, RegistrationError>(exists)
+            Ok::<_, RegistrationError>(result)
         })
         .await
         .map_err(|_| RegistrationError::OutcomeUnknown)??;
         lease.clean = true;
-        Ok(exists)
+        Ok(result)
     }
 
     pub async fn create_password_account(
@@ -130,7 +195,9 @@ impl LocalStore {
         if result.is_ok()
             || matches!(
                 &result,
-                Err(RegistrationError::ExistingEmail | RegistrationError::SettingsChanged)
+                Err(RegistrationError::ExistingEmail
+                    | RegistrationError::SettingsChanged
+                    | RegistrationError::InvalidInvitation)
             )
         {
             lease.clean = true;
@@ -198,7 +265,25 @@ async fn create_account(
             RegistrationError::SettingsChanged
         });
     };
-    let user = read_identity_row(&tx, row.try_get(0).map_err(database_error)?).await?;
+    let user_id: i64 = row.try_get(0).map_err(database_error)?;
+    if let Some(invitation) = input.invitation {
+        // Do not hold an invitation lock while hashing. Concurrent writers that
+        // lose the conditional update must roll back their new user as well.
+        let affected = tx
+            .execute(
+                "UPDATE public.redeem_codes SET status='used',used_by=$3,used_at=clock_timestamp()
+             WHERE id=$1 AND code=$2 AND type='invitation' AND status='unused'
+             AND (expires_at IS NULL OR expires_at > clock_timestamp())",
+                &[&invitation.id, &invitation.code, &user_id],
+            )
+            .await
+            .map_err(database_error)?;
+        if affected != 1 {
+            tx.rollback().await.map_err(database_error)?;
+            return Err(RegistrationError::InvalidInvitation);
+        }
+    }
+    let user = read_identity_row(&tx, user_id).await?;
     tx.commit()
         .await
         .map_err(|_| RegistrationError::OutcomeUnknown)?;

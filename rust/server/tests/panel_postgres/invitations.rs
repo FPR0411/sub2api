@@ -1,0 +1,327 @@
+//! Invitation HTTP contracts against the original database schema.
+use super::{Fixture, StatusCode, SystemTime, application, panel_config, router_json_request};
+use serde_json::{Value, json};
+
+const SETTINGS: &[(&str, &str)] = &[
+    ("backend_mode_enabled", "false"),
+    ("registration_enabled", "true"),
+    ("invitation_code_enabled", "true"),
+    ("email_verify_enabled", "false"),
+    ("turnstile_enabled", "false"),
+    ("tencent_captcha_enabled", "false"),
+    ("aliyun_captcha_enabled", "false"),
+    ("registration_email_blacklist", "[]"),
+    ("registration_email_suffix_whitelist", "[]"),
+    ("default_subscriptions", "[]"),
+    ("default_platform_quotas", "{}"),
+    ("default_balance", "2.25"),
+    ("auth_source_default_email_grant_on_signup", "false"),
+];
+
+struct Invitations {
+    f: Fixture,
+    before: Vec<tokio_postgres::Row>,
+    codes: Vec<String>,
+}
+
+impl Invitations {
+    async fn new() -> Self {
+        let f = Fixture::new().await;
+        let keys: Vec<_> = SETTINGS.iter().map(|(key, _)| *key).collect();
+        let before =
+            f.db.query(
+                "SELECT key,value,updated_at FROM public.settings WHERE key=ANY($1)",
+                &[&keys],
+            )
+            .await
+            .unwrap();
+        let mut codes = Vec::new();
+        for (kind, status, expired) in [
+            ("invitation", "unused", false),
+            ("balance", "unused", false),
+            ("invitation", "unused", true),
+            ("invitation", "expired", false),
+        ] {
+            let row = f.db.query_one(
+                "INSERT INTO public.redeem_codes(code,type,value,status,expires_at)
+                 VALUES (md5($1::text),$2,99,$3,CASE WHEN $4 THEN now()-interval '1 day' END) RETURNING code",
+                &[&format!("{}-{}", f.prefix, codes.len()), &kind, &status, &expired],
+            ).await.unwrap();
+            codes.push(row.get(0));
+        }
+        let fixture = Self { f, before, codes };
+        for &(key, value) in SETTINGS {
+            fixture.set(key, value).await;
+        }
+        fixture
+    }
+
+    async fn set(&self, key: &str, value: &str) {
+        assert!(SETTINGS.iter().any(|entry| entry.0 == key));
+        self.f
+            .db
+            .execute(
+                "INSERT INTO public.settings(key,value) VALUES($1,$2)
+             ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
+                &[&key, &value],
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn unclaimed(&self) -> bool {
+        self.f
+            .db
+            .query_one(
+                "SELECT status='unused' AND used_by IS NULL AND used_at IS NULL
+             FROM public.redeem_codes WHERE code=$1",
+                &[&self.codes[0]],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    }
+
+    async fn finish(mut self) {
+        let keys: Vec<_> = SETTINGS.iter().map(|(key, _)| *key).collect();
+        let tx = self.f.db.transaction().await.unwrap();
+        tx.execute(
+            "DELETE FROM public.redeem_codes WHERE code=ANY($1)",
+            &[&self.codes],
+        )
+        .await
+        .unwrap();
+        tx.execute("DELETE FROM public.settings WHERE key=ANY($1)", &[&keys])
+            .await
+            .unwrap();
+        for setting in self.before {
+            let key: &str = setting.get(0);
+            let value: &str = setting.get(1);
+            let updated_at: SystemTime = setting.get(2);
+            tx.execute(
+                "INSERT INTO public.settings(key,value,updated_at) VALUES($1,$2,$3)",
+                &[&key, &value, &updated_at],
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        self.f.cleanup().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn validation_is_read_only_and_uses_the_go_status_contract() {
+    let fixture = Invitations::new().await;
+    let router = application(panel_config()).unwrap();
+    let validate = |data| {
+        router_json_request(
+            router.clone(),
+            "POST",
+            "/api/v1/auth/validate-invitation-code",
+            "",
+            data,
+        )
+    };
+    fixture.set("backend_mode_enabled", "true").await;
+    let backend = validate(Value::Null).await;
+    fixture.set("backend_mode_enabled", "false").await;
+    fixture.set("invitation_code_enabled", "false").await;
+    let disabled = validate(Value::Null).await;
+    fixture.set("invitation_code_enabled", "true").await;
+    let empty = validate(json!({"code":""})).await;
+    let missing = validate(json!({"code":format!(" {}",fixture.codes[0])})).await;
+    let wrong_type = validate(json!({"code":fixture.codes[1]})).await;
+    let expired_status = validate(json!({"code":fixture.codes[3]})).await;
+    // Go validation checks status only; the registration service also checks expires_at.
+    let expired_date = validate(json!({"code":fixture.codes[2]})).await;
+    let mut successes = Vec::new();
+    for _ in 0..4 {
+        successes.push(validate(json!({"code":fixture.codes[0]})).await);
+    }
+    let throttled = validate(json!({"code":fixture.codes[0]})).await;
+    let untouched = fixture.unclaimed().await;
+    fixture.finish().await;
+    assert_eq!(disabled.0, StatusCode::OK);
+    assert_eq!(backend.0, StatusCode::FORBIDDEN);
+    assert_eq!(empty.0, StatusCode::BAD_REQUEST);
+    for (response, reason) in [
+        (disabled, "INVITATION_CODE_DISABLED"),
+        (missing, "INVITATION_CODE_NOT_FOUND"),
+        (wrong_type, "INVITATION_CODE_INVALID"),
+        (expired_status, "INVITATION_CODE_USED"),
+    ] {
+        assert_eq!(response.0, StatusCode::OK);
+        assert_eq!(
+            response.1["data"],
+            json!({"valid":false,"error_code":reason})
+        );
+    }
+    successes.push(expired_date);
+    for result in successes {
+        assert_eq!(result.0, StatusCode::OK);
+        assert_eq!(
+            result.1,
+            json!({"code":0,"message":"success","data":{"valid":true}})
+        );
+    }
+    assert_eq!(throttled.0, StatusCode::TOO_MANY_REQUESTS);
+    assert!(untouched);
+}
+
+async fn register(router: &axum::Router, email: &str, code: &str) -> (StatusCode, Value) {
+    router_json_request(
+        router.clone(),
+        "POST",
+        "/api/v1/auth/register",
+        "",
+        json!({
+            "email":email,"password":"synthetic-invitation-password","invitation_code":code
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn stale_preflight_rolls_back_the_insert_and_disabled_invites_are_ignored() {
+    use sub2api_store::registration::{InvitationStatus, PasswordRegistration, RegistrationError};
+
+    let mut fixture = Invitations::new().await;
+    let code = &fixture.codes[0];
+    let emails =
+        ["ordinary", "stale"].map(|name| format!("{}-{name}@example.invalid", fixture.f.prefix));
+    fixture.set("invitation_code_enabled", "false").await;
+    let router = application(panel_config()).unwrap();
+    let ordinary = register(&router, &emails[0], code).await;
+    fixture.set("invitation_code_enabled", "true").await;
+    let store = super::LocalStore::new_local(super::pg(), super::StoreLimits::default()).unwrap();
+    // Force the write path to see a formerly valid invitation without relying on
+    // the relative completion times of two password hashes.
+    let status = store.invitation_status(code).await.unwrap();
+    fixture
+        .f
+        .db
+        .execute(
+            "UPDATE public.redeem_codes SET expires_at=now()-interval '1 second' WHERE code=$1",
+            &[code],
+        )
+        .await
+        .unwrap();
+    let rejected = if let InvitationStatus::Available(invitation) = status {
+        matches!(
+            store
+                .create_password_account(PasswordRegistration {
+                    invitation: Some(invitation),
+                    email: &emails[1],
+                    password_hash: &"x".repeat(60),
+                    balance: "0",
+                    concurrency: 1,
+                    rpm_limit: 0,
+                    settings: &[("invitation_code_enabled", Some("true"))],
+                })
+                .await,
+            Err(RegistrationError::InvalidInvitation)
+        )
+    } else {
+        false
+    };
+    let rows = fixture
+        .f
+        .db
+        .query(
+            "SELECT id,email FROM public.users WHERE email=ANY($1)",
+            &[&&emails[..]],
+        )
+        .await
+        .unwrap();
+    fixture
+        .f
+        .users
+        .extend(rows.iter().map(|row| row.get::<_, i64>(0)));
+    let untouched = fixture.unclaimed().await;
+    fixture.finish().await;
+    assert_eq!(ordinary.0, StatusCode::OK);
+    assert!(rejected);
+    assert!(untouched);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<_, &str>(1), emails[0]);
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn one_invitation_can_create_only_one_user_across_instances() {
+    let mut fixture = Invitations::new().await;
+    let (_, existing, _) = fixture.f.user("user").await;
+    let first = application(panel_config()).unwrap();
+    let second = application(panel_config()).unwrap();
+    let emails = ["first", "second", "rejected"]
+        .map(|name| format!("{}-{name}@example.invalid", fixture.f.prefix));
+    let code = &fixture.codes[0];
+    fixture.set("email_verify_enabled", "true").await;
+    let expired = register(&first, &emails[2], &fixture.codes[2]).await;
+    let wrong_type = register(&first, &emails[2], &fixture.codes[1]).await;
+    let needs_email = register(&first, &emails[2], code).await;
+    fixture.set("email_verify_enabled", "false").await;
+    let duplicate = register(&first, &existing, code).await;
+    let (a, b) = tokio::join!(
+        register(&first, &emails[0], code),
+        register(&second, &emails[1], code)
+    );
+    let (winner, loser) = if a.0 == StatusCode::OK {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let replay = register(&second, &emails[2], code).await;
+    let used = router_json_request(
+        second,
+        "POST",
+        "/api/v1/auth/validate-invitation-code",
+        "",
+        json!({"code":code}),
+    )
+    .await;
+    let rows = fixture
+        .f
+        .db
+        .query(
+            "SELECT id,email FROM public.users WHERE email=ANY($1)",
+            &[&&emails[..]],
+        )
+        .await
+        .unwrap();
+    fixture
+        .f
+        .users
+        .extend(rows.iter().map(|row| row.get::<_, i64>(0)));
+    let claim = fixture
+        .f
+        .db
+        .query_one(
+            "SELECT status,used_by,used_at IS NOT NULL FROM public.redeem_codes WHERE code=$1",
+            &[code],
+        )
+        .await
+        .unwrap();
+    fixture.finish().await;
+    assert_eq!(winner.0, StatusCode::OK);
+    assert_eq!(needs_email.1["reason"], "EMAIL_VERIFY_REQUIRED");
+    assert_eq!(duplicate.1["reason"], "EMAIL_EXISTS");
+    for result in [expired, wrong_type, loser, replay] {
+        assert_eq!(result.0, StatusCode::BAD_REQUEST);
+        assert_eq!(result.1["reason"], "INVITATION_CODE_INVALID");
+        assert!(result.1.get("data").is_none());
+    }
+    assert_eq!(rows.len(), 1);
+    assert_eq!(winner.1["data"]["user"]["email"], rows[0].get::<_, &str>(1));
+    assert_eq!(winner.1["data"]["user"]["balance"], 2.25);
+    assert_eq!(claim.get::<_, &str>(0), "used");
+    assert_eq!(claim.get::<_, Option<i64>>(1), Some(rows[0].get(0)));
+    assert!(claim.get::<_, bool>(2));
+    assert_eq!(
+        used.1["data"],
+        json!({"valid":false,"error_code":"INVITATION_CODE_USED"})
+    );
+}
