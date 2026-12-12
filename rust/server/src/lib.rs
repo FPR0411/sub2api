@@ -78,6 +78,10 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
         .route("/api/v1/user", put(panel::update_profile))
         .route("/api/v1/user/password", put(panel::change_password))
         .route(
+            "/api/v1/user/auth-identities/bind/start",
+            post(panel::start_identity_binding),
+        )
+        .route(
             "/api/v1/user/account-bindings/email",
             // Axum prefers this static path over {provider}, even for DELETE.
             post(panel::bind_email).delete(panel::unbind_identity),

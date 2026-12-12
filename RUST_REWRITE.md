@@ -230,9 +230,13 @@ A delivered mailbox code is consumed before rechecking address policy and passwo
 
 When binding is enabled, a changed peer or normalized User-Agent on a bound JWT rejects the request before backend mode and rate limiting. Only that local refresh family is revoked, including successors of the original login. A best-effort PostgreSQL audit uses the matched route, never a raw URI. A blocked audit cannot permit access or undo revocation. Direct socket peers only; shared revocation and trusted proxy processing are not covered.
 
-### Next slice — P3.22g third-party binding initiation
+### Closed slice — P3.22g third-party binding URL preparation
 
-Compare the authenticated `POST /api/v1/user/auth-identities/bind/start` request and response with the Go URL builder and Vue caller. Cover provider normalization, callback destination validation and escaping. Keep preparation separate from the browser cookie, provider redirect, callback and persistence steps. Do not claim an OAuth flow works before those steps are tested together.
+`POST /api/v1/user/auth-identities/bind/start` returns a local browser GET URL for four providers. The profile uses the same builder. It does not set a cookie, start a provider request, create pending state or bind an identity. The route returns a URL even when an identity already exists. The current Vue client builds its own URL and uses the separate cookie endpoint below.
+
+### Next slice — P3.22h OAuth binding cookie lifecycle
+
+Check `POST /api/v1/auth/oauth/bind-token`, the no-content response, cookie scope, expiry, secure transport semantics, and clearing on logout against Go and Vue. Require current JWT authentication before issuing anything and keep credentials out of URLs, responses other than the protected cookie, audit and logs. Check mixed proxy and direct traffic explicitly. Provider GET, one-time consumption, callback and identity writes are separate acceptance steps.
 
 ## Delivery gates
 

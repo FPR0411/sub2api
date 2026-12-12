@@ -49,21 +49,33 @@ pub(super) async fn revoke_grants(tx: &Transaction<'_>, id: i64) -> Result<(), P
 
 /// Only signed actor fields and bounded request metadata. Never a token,
 /// query string, body, actual path parameter or forwarded address.
-pub struct SessionMismatch<'a> {
+pub struct SessionAudit<'a> {
     pub user_id: i64,
     pub email: &'a str,
     pub role: &'a str,
-    pub method: &'a str,
-    pub path: &'a str,
+    pub event: SessionEvent<'a>,
     pub peer: &'a str,
     pub user_agent: &'a str,
 }
 
+pub enum SessionEvent<'a> {
+    Mismatch { method: &'a str, path: &'a str },
+    IdentityBindingStart { status: u16 },
+}
+
 impl LocalStore {
-    pub async fn record_session_mismatch(
-        &self,
-        event: SessionMismatch<'_>,
-    ) -> Result<(), ProfileError> {
+    pub async fn record_session_audit(&self, event: SessionAudit<'_>) -> Result<(), ProfileError> {
+        let (action, method, path, status) = match event.event {
+            SessionEvent::Mismatch { method, path } => {
+                ("auth.session_binding.mismatch", method, path, 401)
+            }
+            SessionEvent::IdentityBindingStart { status } => (
+                "user.auth_identities.bind.start.create",
+                "POST",
+                "/api/v1/user/auth-identities/bind/start",
+                i32::from(status),
+            ),
+        };
         self.identity_write(async |tx| {
             // A blocked audit table must not stall the authentication path.
             tx.batch_execute("SET LOCAL lock_timeout='150ms'")
@@ -72,15 +84,17 @@ impl LocalStore {
             tx.execute(
                 "INSERT INTO public.audit_logs(actor_user_id,actor_email,actor_role,auth_method,
                      action,method,path,client_ip,user_agent,status_code)
-                 VALUES($1,$2,$3,'jwt','auth.session_binding.mismatch',$4,$5,$6,$7,401)",
+                 VALUES($1,$2,$3,'jwt',$4,$5,$6,$7,$8,$9)",
                 &[
                     &event.user_id,
                     &event.email,
                     &event.role,
-                    &event.method,
-                    &event.path,
+                    &action,
+                    &method,
+                    &path,
                     &event.peer,
                     &event.user_agent,
+                    &status,
                 ],
             )
             .await

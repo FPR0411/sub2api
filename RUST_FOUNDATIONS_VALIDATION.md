@@ -536,3 +536,25 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 140 passed outside the opt-in suites
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Third-party binding URL preparation — P3.22g
+
+Baseline under `backend/internal`: `server/routes/user.go:20-26,46`, `handler/user_handler.go:235-238,250-274`, `handler/user_handler_test.go:776-818`, `service/user_service.go:39-40,56,407-425,855-912`, `server/middleware/audit_log.go:164-178,332-359`. The Vue client (`frontend/src/api/user.ts:141-177`) builds its own URL, defaults to `/profile`, adds a WeChat mode when applicable and calls `prepareOAuthBindAccessTokenCookie` before navigation. This API defaults to `/settings/profile` instead; testing it is not proof of browser integration.
+
+Four initial router tests returned 404 in place of 401, 200, 400 and 200. The mounted POST authenticates before the bounded 16 KiB JSON body, requires a provider, and returns `provider`, `authorize_url`, `method: GET`, and `use_browser_redirect: true` under `data`. It accepts LinuxDo, OIDC, WeChat and DingTalk with case and whitespace normalization. An email or unsupported provider fails before redirect validation. Request, validation and size errors are distinct. No Location or Set-Cookie is emitted. PostgreSQL snapshots and a real refresh confirm that preparation does not rewrite the user, attach identities, create pending sessions, or revoke local sessions or MCP grants. Only authenticated handler outcomes are recorded as `user.auth_identities.bind.start.create`, without the body or query. Failure to write a contended audit does not change the response; the next request can record normally.
+
+A local Go comparison (`GOPROXY=off`, `GO111MODULE=off`, `go run target/p322g-check-addresses.go`) extracted the three pure functions at `user_service.go:855-912` and the default path from commit `aa5d53fe81509314f371d53e3b3aa6495ac88b00`, with local error sentinels. All four default URLs, nested query encoding (UTF-8, space, plus, percent, ampersand, fragment, tilde and asterisk), 2048-byte boundary, four invalid destinations and four invalid providers matched the Rust fixtures. The generated comparison file stays untracked. Unlike the Go preparer, Rust additionally rejects backslashes and embedded ASCII controls. The fixed local path contains only the selected provider and two query keys. No provider redirect, OAuth callback or browser acceptance is claimed. Baseline coverage increases from 48 to 49 of 743 method/path patterns.
+
+Local commands (`SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`):
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked email_binding::identity_start:: -- --ignored --test-threads=1  # RED: 4 missing-route failures
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 email_binding::identity_start:: email_binding::session_binding::  # 11 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 email_binding::identity_start:: email_binding::session_binding:: email_binding::unbind::  # 17 passed including audit contention
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 109 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 140 passed outside the opt-in suites
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

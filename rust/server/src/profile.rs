@@ -280,6 +280,41 @@ fn matching<'a>(provider: &str, records: &'a [Record<'a>]) -> Vec<&'a Record<'a>
         .filter(|r| trim(&r.raw.provider_type).to_lowercase() == provider)
         .collect()
 }
+pub(super) fn third_party_provider(raw: &str) -> Option<&'static str> {
+    let normalized = raw.trim().to_lowercase();
+    PROVIDERS[1..]
+        .iter()
+        .copied()
+        .find(|name| *name == normalized)
+}
+
+// Both the profile hint and the explicit preparation endpoint point to a
+// local GET, not directly to a third party. Never decode the inner path.
+pub(super) fn bind_start_path(provider: &str, redirect: &str) -> Option<String> {
+    let redirect = match redirect.trim() {
+        "" => "/settings/profile",
+        path => path,
+    };
+    // Backslashes and control characters can change the browser's view of
+    // the authority. Reject them even though the Go preparer only checks '/'.
+    if redirect.len() > 2048
+        || !redirect.starts_with('/')
+        || redirect.starts_with("//")
+        || redirect.contains('\\')
+        || redirect.chars().any(|ch| ch.is_ascii_control())
+    {
+        return None;
+    }
+    // Go url.QueryEscape differs from HTML form serialization on '*' and '~'.
+    let encoded = form_urlencoded::byte_serialize(redirect.as_bytes())
+        .collect::<String>()
+        .replace('*', "%2A")
+        .replace("%7E", "~");
+    Some(format!(
+        "/api/v1/auth/oauth/{provider}/bind/start?intent=bind_current_user&redirect={encoded}"
+    ))
+}
+
 fn summary(
     provider: &'static str,
     user: &Identity,
@@ -351,9 +386,7 @@ fn summary(
         }
     } else {
         s.can_bind = true;
-        s.bind_path = format!(
-            "/api/v1/auth/oauth/{provider}/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
-        );
+        s.bind_path = bind_start_path(provider, "").ok_or(ProfileProjectionError::InvalidData)?;
     }
     Ok(s)
 }

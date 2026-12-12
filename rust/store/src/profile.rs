@@ -2,7 +2,7 @@
 mod email_binding;
 mod first_bind;
 mod sessions;
-pub use sessions::SessionMismatch;
+pub use sessions::{SessionAudit, SessionEvent};
 mod unbind;
 pub use unbind::UnbindResult;
 

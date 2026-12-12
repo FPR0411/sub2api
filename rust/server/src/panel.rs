@@ -25,11 +25,13 @@ use sub2api_auth::{
 use sub2api_store::{
     LocalStore,
     identity::{Identity, IdentityError},
-    profile::{ProfileError, ProfileExtras, ProfilePatch},
+    profile::{ProfileError, ProfileExtras, ProfilePatch, SessionAudit, SessionEvent},
     settings::SettingsError,
 };
 
 mod admin_key;
+mod identity_start;
+pub(super) use identity_start::start_identity_binding;
 mod totp;
 pub(super) use admin_key::revoke_legacy_admin_key;
 pub(super) use totp::{
@@ -313,16 +315,18 @@ async fn authenticate(
                 eprintln!("failed to revoke mismatched session family");
             }
             let path = request.audit_path();
-            let event = sub2api_store::profile::SessionMismatch {
+            let event = SessionAudit {
                 user_id: user.id,
                 email: &claims.email,
                 role: &claims.role,
-                method: request.method.as_str(),
-                path: &path,
+                event: SessionEvent::Mismatch {
+                    method: request.method.as_str(),
+                    path: &path,
+                },
                 peer: &request.peer,
                 user_agent: &agent,
             };
-            if panel.store.record_session_mismatch(event).await.is_err() {
+            if panel.store.record_session_audit(event).await.is_err() {
                 eprintln!("failed to record session mismatch audit");
             }
             return Err(error(
