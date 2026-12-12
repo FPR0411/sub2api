@@ -1,4 +1,5 @@
 //! Transactional creation of password accounts in the existing Go schema.
+mod affiliate;
 mod domain;
 mod platform_quotas;
 mod promo;
@@ -32,6 +33,8 @@ pub enum RegistrationError {
     SettingsChanged,
     #[error("unsupported account input")]
     InvalidInput,
+    #[error("could not allocate affiliate code")]
+    AffiliateCodeUnavailable,
     #[error("registration outcome not confirmed")]
     OutcomeUnknown,
     #[error(transparent)]
@@ -62,6 +65,7 @@ pub struct DomainQuota(String);
 pub struct PasswordRegistration<'a> {
     pub invitation: Option<Invitation<'a>>,
     pub promo_code: Option<&'a str>,
+    pub affiliate_code: Option<&'a str>,
     pub domain_quota: Option<DomainQuota>,
     pub email: &'a str,
     pub password_hash: &'a str,
@@ -280,6 +284,7 @@ impl LocalStore {
         let _admitted = self.admission.try_acquire().map_err(|_| StoreError::Busy)?;
         let mut lease = self.registration_lease().await?;
         let settings = input.settings;
+        let affiliate_code = input.affiliate_code.and_then(affiliate::normalize);
         let promo_code = input
             .promo_code
             .map(str::trim)
@@ -317,6 +322,17 @@ impl LocalStore {
             platform_quotas::persist(client, id, settings, statement).await
         })
         .await;
+        let profile = self
+            .signup_stage(&mut slot, "affiliate profile", async |client| {
+                affiliate::initialize(client, id, statement).await
+            })
+            .await;
+        if let (Some(()), Some(code)) = (profile, affiliate_code) {
+            self.signup_stage(&mut slot, "inviter binding", async |client| {
+                affiliate::bind(client, id, &code, statement).await
+            })
+            .await;
+        }
         if let Some(code) = promo_code
             && let Some(Some(updated)) = self
                 .signup_stage(&mut slot, "promo credit", async |client| {

@@ -175,6 +175,7 @@ async fn check_locked_group(batch_timeout: bool) {
         .create_password_account(PasswordRegistration {
             invitation: None,
             promo_code: None,
+            affiliate_code: None,
             domain_quota: None,
             email: &email,
             password_hash: &"x".repeat(60),

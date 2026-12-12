@@ -5,7 +5,7 @@ use super::{Invitations, StatusCode, Value, application, json, panel_config, rou
 const PREVIEW: &str = "/api/v1/auth/validate-promo-code";
 const SWITCH: &str = "promo_code_enabled";
 
-async fn promo(f: &Invitations, tag: &str, amount: &str, max: i32, used: i32) -> String {
+pub(super) async fn promo(f: &Invitations, tag: &str, amount: &str, max: i32, used: i32) -> String {
     f.f.db
         .query_one(
             "INSERT INTO public.promo_codes(code,bonus_amount,max_uses,used_count)
@@ -17,7 +17,7 @@ async fn promo(f: &Invitations, tag: &str, amount: &str, max: i32, used: i32) ->
         .get(0)
 }
 
-async fn finish(mut f: Invitations, codes: &[&str], emails: &[String]) {
+pub(super) async fn finish(mut f: Invitations, codes: &[&str], emails: &[String]) {
     let users =
         f.f.db
             .query(

@@ -14,6 +14,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("registration_email_suffix_whitelist", "[]"),
     ("registration_email_domain_quota_enabled", "false"),
     ("promo_code_enabled", "true"),
+    ("affiliate_enabled", "false"),
     ("default_subscriptions", "[]"),
     ("default_platform_quotas", "{}"),
     ("default_balance", "2.25"),
@@ -22,6 +23,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("auth_source_default_email_platform_quotas", "{}"),
 ];
 
+#[path = "signup_affiliates.rs"]
+mod signup_affiliates;
 #[path = "signup_platform_quotas.rs"]
 mod signup_platform_quotas;
 #[path = "signup_promos.rs"]
@@ -227,6 +230,7 @@ async fn stale_preflight_rolls_back_the_insert_and_disabled_invites_are_ignored(
                 .create_password_account(PasswordRegistration {
                     invitation: Some(invitation),
                     promo_code: None,
+                    affiliate_code: None,
                     domain_quota: None,
                     email: &emails[1],
                     password_hash: &"x".repeat(60),

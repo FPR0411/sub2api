@@ -1100,7 +1100,7 @@ async fn register_password(panel: &Panel, request: Request) -> Result<Value, Res
         .await
         .map_err(|_| unavailable())?;
     let domain_quota = check_registration_address(panel, &signup, &input.email).await?;
-    let defaults = signup_defaults(&signup, &input)?;
+    let defaults = signup_defaults(&signup);
     let hash = panel
         .passwords
         .hash(input.password.as_bytes())
@@ -1122,6 +1122,7 @@ async fn register_password(panel: &Panel, request: Request) -> Result<Value, Res
         .create_password_account(PasswordRegistration {
             invitation,
             promo_code: input.promo_code.as_deref(),
+            affiliate_code: input.aff_code.as_deref(),
             domain_quota,
             email: &input.email,
             password_hash: hash.expose_hash(),
@@ -1150,18 +1151,8 @@ struct SignupDefaults {
     rpm_limit: i32,
 }
 
-fn signup_defaults(
-    settings: &SettingsValues,
-    input: &RegisterRequest,
-) -> Result<SignupDefaults, Response> {
+fn signup_defaults(settings: &SettingsValues) -> SignupDefaults {
     let provider_grant = settings.get("auth_source_default_email_grant_on_signup") == Some("true");
-    if input
-        .aff_code
-        .as_deref()
-        .is_some_and(|code| !code.trim().is_empty())
-    {
-        return Err(registration_unsupported());
-    }
     let number = |key| {
         settings
             .get(key)
@@ -1192,9 +1183,9 @@ fn signup_defaults(
         .and_then(|raw| raw.parse::<i32>().ok())
         .filter(|value| *value >= 0)
         .unwrap_or(0);
-    Ok(SignupDefaults {
+    SignupDefaults {
         balance,
         concurrency,
         rpm_limit,
-    })
+    }
 }

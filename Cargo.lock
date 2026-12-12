@@ -1619,6 +1619,7 @@ name = "sub2api-store"
 version = "0.1.0-alpha.1"
 dependencies = [
  "deadpool-postgres",
+ "getrandom 0.3.4",
  "psl",
  "serde_json",
  "sha2 0.10.9",

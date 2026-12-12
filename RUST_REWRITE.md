@@ -202,9 +202,13 @@ After account creation, Rust applies the selected subscription list before platf
 
 Public promo validation checks the switch before the request body. Password signup applies a promo after the account and invitation commit. PostgreSQL serializes competing claims on the last use. The tests verify the returned balance, cumulative recharge, usage history, expiry during a lock wait and rollback of a failed credit. Distributed rate limits and cache invalidation remain pending.
 
-### Next slice — P3.21i signup affiliate profiles and inviter binding
+### Closed slice — P3.21i signup affiliate profiles and inviter binding
 
-Initialize the user's affiliate profile even when referrals are disabled. Check code normalization, optional binding, the inviter count and isolation from promo credits. Keep payment rebates and withdrawals separate.
+After subscription and quota defaults, a password signup initializes its own affiliate profile even if referrals are off. The optional binding only fills a missing inviter. A counter error rolls back the binding, preserves the profile and allows the subsequent promo credit. No referral money moves at signup.
+
+### Next slice — P3.22a email first-bind defaults at login
+
+Check the identity owner and metadata at completed login. Do not reward legacy identity backfill. Match the Go provider grant record, additive defaults and rollback behavior, including concurrent logins. This is separate from OAuth sign-in and email changes.
 
 ## Delivery gates
 

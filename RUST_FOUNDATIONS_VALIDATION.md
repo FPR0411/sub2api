@@ -376,3 +376,25 @@ cargo fmt --all --check  # passed
 cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Signup affiliate profiles and inviter binding — P3.21i
+
+The Go reference is `auth_service.go:272-301`, `affiliate_service.go:293-336` and `affiliate_repo.go:79-115,928-956,1145-1154`. The tests use the existing PostgreSQL tables and synthetic users only. With no code, a disabled or absent switch, a malformed stored code or an unknown code, signup still creates an unbound profile with the Go 12-character alphabet and zero counters. The store uses OS randomness and at most 12 attempts. A concurrent writer inserted a custom profile with an existing inviter between account creation and affiliate initialization. Neither the code nor the relationship was overwritten.
+
+Two independent application instances used the same mixed-case custom referral code and raised the inviter count from five to seven without changing rebate balances or ledger rows. An integer overflow rolled back binding only. The new account retained its invitation, profile and later promo credit. A failed or uncertain profile transaction skips binding rather than attempting another profile creation. Payment rebates and withdrawals were not exercised. No new HTTP route or migration was needed.
+
+Local runs used `SUB2API_LOCAL_DB_TESTS=1` and `CARGO_BUILD_JOBS=2`.
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked signup_affiliates -- --ignored --test-threads=1  # 3 failed: missing profiles and 501
+cargo test -p sub2api-server --test panel_postgres --offline --locked existing_profile_and_first_inviter -- --ignored --test-threads=1  # 501
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 invitations::signup_affiliates  # after removing gate: 3 missing-row failures, 1 passed
+cargo check --offline -p sub2api-server  # passed; lockfile adds only an existing getrandom 0.3.4 dependency to the store
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 --nocapture invitations::signup_  # 17 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 70 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 138 passed, opt-in suites excluded
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```
