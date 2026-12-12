@@ -38,6 +38,7 @@ pub(super) struct Panel {
     pub(super) run_mode: String,
     pub(super) passwords: sub2api_auth::password::PasswordWorker,
     pub(super) auth_state: crate::refresh::AuthState,
+    pub(super) totp_login: Option<crate::totp_login::TotpLogin>,
     rate_limiter: PanelRateLimiter,
     profile_writes: Arc<tokio::sync::Semaphore>,
 }
@@ -57,6 +58,11 @@ impl Panel {
             passwords: sub2api_auth::password::PasswordWorker::new(Default::default())
                 .expect("default password limits are valid"),
             auth_state: crate::refresh::AuthState::default(),
+            totp_login: config
+                .totp_key()?
+                .map(|key| crate::totp_login::TotpLogin::new(&key))
+                .transpose()
+                .map_err(|_| crate::config::ConfigError("invalid TOTP encryption key"))?,
             rate_limiter: PanelRateLimiter::default(),
             profile_writes: Arc::new(tokio::sync::Semaphore::new(2)),
         })

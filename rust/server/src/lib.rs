@@ -13,6 +13,7 @@ mod panel;
 mod panel_rate_limit;
 mod public_settings;
 mod refresh;
+mod totp_login;
 
 use axum::{
     Json, Router,
@@ -132,6 +133,7 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
                 .delete(panel::delete_key),
         )
         .route("/api/v1/auth/login", post(auth_http::login))
+        .route("/api/v1/auth/login/2fa", post(auth_http::login_totp))
         .route("/api/v1/auth/refresh", post(auth_http::refresh))
         .route("/api/v1/auth/logout", post(auth_http::logout))
         .route("/api/v1/auth/register", post(auth_http::register))

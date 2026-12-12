@@ -1,9 +1,10 @@
 //! Real database/password login with explicitly process-local refresh sessions.
-//! This transport is experimental: no Redis, captcha verifier, MFA or registration.
+//! This transport is experimental: auth state is process-local.
 use crate::{
     AppState,
     panel::Panel,
     refresh::{AuthState, SessionError},
+    totp_login::ChallengeError,
 };
 use axum::{
     Json,
@@ -177,14 +178,14 @@ fn gates(user: &Identity, settings: &BTreeMap<String, String>) -> Result<(), Res
             "Backend mode is active. Only admin login is allowed.",
         ));
     }
-    if user.totp_enabled && enabled(settings, "totp_enabled") {
-        return Err(failure(
-            StatusCode::NOT_IMPLEMENTED,
-            "MFA_UNSUPPORTED",
-            "two-factor authentication is unsupported in this build",
-        ));
-    }
     Ok(())
+}
+fn unavailable_totp() -> Response {
+    failure(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "TOTP_VERIFY_ERROR",
+        "failed to verify totp code",
+    )
 }
 fn token_pair(
     panel: &Panel,
@@ -193,10 +194,11 @@ fn token_pair(
     bound: &str,
     family: Option<&str>,
     now: u64,
+    totp_verified: bool,
 ) -> Result<Value, Response> {
     let (refresh, session) = panel
         .auth_state
-        .issue(user.id, version, bound, family, now)
+        .issue(user.id, version, bound, family, now, totp_verified)
         .map_err(|_| unavailable())?;
     let access = i64::try_from(now)
         .map_err(|_| unavailable())
@@ -322,17 +324,40 @@ pub(super) async fn login(State(state): State<Arc<AppState>>, request: Request) 
     if let Err(e) = gates(&user, &settings) {
         return e;
     }
-    let user_json = match user_dto(&user) {
+    let version = derived_token_version(&user.email, user.password_hash.expose_secret(), 0);
+    if user.totp_enabled && enabled(&settings, "totp_enabled") {
+        let Some(totp) = &panel.totp_login else {
+            return unavailable_totp();
+        };
+        let Ok(token) = totp.issue(user.id, version, now) else {
+            return unavailable_totp();
+        };
+        return success(
+            json!({"requires_2fa":true,"temp_token":token,"user_email_masked":masked_email(&user.email)}),
+        );
+    }
+    login_response(panel, &user, version, &bound, &settings, now, false)
+}
+
+fn login_response(
+    panel: &Panel,
+    user: &Identity,
+    version: i64,
+    binding: &str,
+    settings: &BTreeMap<String, String>,
+    now: u64,
+    totp_verified: bool,
+) -> Response {
+    let user_json = match user_dto(user) {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let version = derived_token_version(&user.email, user.password_hash.expose_secret(), 0);
-    let bound = if enabled(&settings, "session_binding_enabled") {
-        bound.as_str()
+    let bound = if enabled(settings, "session_binding_enabled") {
+        binding
     } else {
         ""
     };
-    match token_pair(panel, &user, version, bound, None, now) {
+    match token_pair(panel, user, version, bound, None, now, totp_verified) {
         Ok(mut pair) => {
             pair["user"] = user_json;
             success(pair)
@@ -340,6 +365,128 @@ pub(super) async fn login(State(state): State<Arc<AppState>>, request: Request) 
         Err(e) => e,
     }
 }
+fn masked_email(email: &str) -> String {
+    if email.len() < 3 {
+        return "***".into();
+    }
+    let show_byte = |b: u8| {
+        if b.is_ascii() {
+            char::from(b)
+        } else {
+            '\u{fffd}'
+        }
+    };
+    let first = show_byte(email.as_bytes()[0]);
+    let Some((local, domain)) = email.split_once('@').filter(|(local, _)| !local.is_empty()) else {
+        return format!("{first}***");
+    };
+    if local.len() <= 2 {
+        format!("{first}***@{domain}")
+    } else {
+        let last = show_byte(local.as_bytes()[local.len() - 1]);
+        format!("{first}***{last}@{domain}")
+    }
+}
+
+#[derive(Deserialize)]
+struct LoginTotpRequest {
+    temp_token: String,
+    totp_code: String,
+}
+
+fn challenge_error(error: ChallengeError) -> Response {
+    match error {
+        ChallengeError::Invalid => bad_request("Invalid or expired 2FA session"),
+        ChallengeError::WrongCode => failure(
+            StatusCode::BAD_REQUEST,
+            "TOTP_INVALID_CODE",
+            "invalid totp code",
+        ),
+        ChallengeError::TooManyAttempts => failure(
+            StatusCode::TOO_MANY_REQUESTS,
+            "TOTP_TOO_MANY_ATTEMPTS",
+            "too many verification attempts, please try again later",
+        ),
+        ChallengeError::Unavailable => unavailable_totp(),
+    }
+}
+
+pub(super) async fn login_totp(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let peer = peer(&request);
+    let bound = binding(&peer, request.headers());
+    let now = match clock() {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let Some(panel) = state.panel.as_ref() else {
+        return unavailable();
+    };
+    if let Err(response) = rate(&panel.auth_state, "auth-login-2fa", &peer, 20, now) {
+        return response;
+    }
+    let req: LoginTotpRequest = match body(request).await {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+    if req.temp_token.is_empty() || req.totp_code.chars().count() != 6 {
+        return bad_request(
+            "Invalid request: temp_token and a six-character totp_code are required",
+        );
+    }
+    let Some(totp) = &panel.totp_login else {
+        return challenge_error(ChallengeError::Invalid);
+    };
+    let challenge = match totp.lookup(&req.temp_token, now) {
+        Ok(challenge) => challenge,
+        Err(error) => return challenge_error(error),
+    };
+    let settings = match settings(panel).await {
+        Ok(settings) => settings,
+        Err(response) => return response,
+    };
+    let user = match panel.store.identity_by_id(challenge.user_id).await {
+        Ok(user) => user,
+        Err(IdentityError::Missing) => return challenge_error(ChallengeError::Invalid),
+        Err(_) => return unavailable_totp(),
+    };
+    if let Err(response) = gates(&user, &settings) {
+        return response;
+    }
+    let version = derived_token_version(&user.email, user.password_hash.expose_secret(), 0);
+    if version != challenge.version || !enabled(&settings, "totp_enabled") {
+        return challenge_error(ChallengeError::Invalid);
+    }
+    let Some(encrypted) = user
+        .totp_secret_encrypted
+        .as_ref()
+        .filter(|_| user.totp_enabled)
+    else {
+        return failure(
+            StatusCode::BAD_REQUEST,
+            "TOTP_NOT_SETUP",
+            "totp is not set up for this account",
+        );
+    };
+    let now = match clock() {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let valid = match totp.verify(encrypted.expose_secret(), &req.totp_code, now) {
+        Ok(valid) => valid,
+        Err(_) => {
+            return failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "TOTP_VERIFY_ERROR",
+                "failed to verify totp code",
+            );
+        }
+    };
+    if let Err(error) = totp.finish(&req.temp_token, now, valid) {
+        return challenge_error(error);
+    }
+    login_response(panel, &user, version, &bound, &settings, now, true)
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct RefreshRequest {
@@ -408,6 +555,14 @@ pub(super) async fn refresh(State(state): State<Arc<AppState>>, request: Request
             "token has been revoked",
         );
     }
+    if user.totp_enabled && enabled(&settings, "totp_enabled") && !session.totp_verified {
+        let _ = panel.auth_state.revoke_family(&session.family);
+        return failure(
+            StatusCode::UNAUTHORIZED,
+            "TOKEN_REVOKED",
+            "two-factor authentication requires a new login",
+        );
+    }
     if enabled(&settings, "session_binding_enabled")
         && !session.binding.is_empty()
         && !bound.is_empty()
@@ -425,7 +580,15 @@ pub(super) async fn refresh(State(state): State<Arc<AppState>>, request: Request
     } else {
         ""
     };
-    match token_pair(panel, &user, version, bound, Some(&session.family), now) {
+    match token_pair(
+        panel,
+        &user,
+        version,
+        bound,
+        Some(&session.family),
+        now,
+        session.totp_verified,
+    ) {
         Ok(pair) => success(pair),
         Err(e) => e,
     }

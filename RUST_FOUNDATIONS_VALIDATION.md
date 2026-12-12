@@ -241,3 +241,9 @@ With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_post
 ## TOTP status and verification method — P3.14
 
 With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked totp_reads -- --ignored --test-threads=1` failed with HTTP 404 and passed after mounting the two authenticated routes. Exact response assertions cover the optional integer Unix timestamp, independent global and per-user flags, and the administrator password rule with email verification enabled. The serial panel suite passed **41/41**. Offline workspace tests, formatting, strict Clippy and the release build passed.
+
+## Password login with TOTP — P3.15
+
+With `SUB2API_LOCAL_DB_TESTS=1`, `cargo test -p sub2api-server --test panel_postgres --offline --locked totp_login_requires -- --ignored --test-threads=1` failed with HTTP 404 before the route was added. Afterward the fixture verified the Go challenge shape, synthetic Go AES-256-GCM ciphertext in PostgreSQL, one successful completion across two concurrent submissions, rejection on replay, and refresh after TOTP. Rust requires a new login when a session created without TOTP is refreshed after the account becomes subject to it.
+
+`cargo test -p sub2api-server --lib --offline --locked totp_login::tests` passed the RFC 6238 time-window fixture and deterministic challenge expiry, shared attempt limit and reset checks. A challenge lasts five minutes. Five incorrect codes across challenges for one user block further attempts for 15 minutes from the latest failure. This state is local to one process. The serial PostgreSQL panel suite passed **42/42**. Offline workspace tests, formatting, strict Clippy and the release build passed. Enrollment, OAuth binding and login-activity recording remain open.

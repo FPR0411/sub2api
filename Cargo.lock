@@ -1584,6 +1584,7 @@ dependencies = [
  "http-body-util",
  "image",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1595,6 +1596,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tower",
+ "zeroize",
 ]
 
 [[package]]

@@ -14,6 +14,7 @@ const MAX_RATE_KEYS: usize = 1024;
 pub(super) struct Session {
     pub user_id: i64,
     pub token_version: i64,
+    pub totp_verified: bool,
     pub family: String,
     pub binding: String,
     pub expires_at: u64,
@@ -73,6 +74,7 @@ impl AuthState {
         binding: &str,
         family: Option<&str>,
         now: u64,
+        totp_verified: bool,
     ) -> Result<(String, Session), SessionError> {
         if binding.len() > 64
             || family.is_some_and(|s| s.len() != 32 || !s.bytes().all(|c| c.is_ascii_hexdigit()))
@@ -87,6 +89,7 @@ impl AuthState {
         let session = Session {
             user_id,
             token_version,
+            totp_verified,
             binding: binding.to_owned(),
             family,
             expires_at: now
@@ -140,7 +143,7 @@ impl AuthState {
         Ok(())
     }
 }
-fn random_hex<const N: usize>() -> Result<String, SessionError> {
+pub(super) fn random_hex<const N: usize>() -> Result<String, SessionError> {
     let mut bytes = [0u8; N];
     getrandom::fill(&mut bytes).map_err(|_| SessionError::Unavailable)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
@@ -174,41 +177,47 @@ mod tests {
     #[test]
     fn refresh_ttl_revoke_family_and_resource_caps_fail_closed() {
         let state = AuthState::default();
-        let (token, first) = state.issue(7, 42, "", None, 100).unwrap();
+        let (token, first) = state.issue(7, 42, "", None, 100, false).unwrap();
         assert!(matches!(
             state.consume(&token, 100 + REFRESH_TTL_SECONDS),
             Err(SessionError::Expired)
         ));
-        let (token, _) = state.issue(7, 42, "", Some(&first.family), 200).unwrap();
+        let (token, _) = state
+            .issue(7, 42, "", Some(&first.family), 200, false)
+            .unwrap();
         state.revoke_family(&first.family).unwrap();
         assert!(matches!(
             state.consume(&token, 201),
             Err(SessionError::Invalid)
         ));
         for _ in 0..MAX_USER_SESSIONS {
-            state.issue(7, 42, "", None, 300).unwrap();
+            state.issue(7, 42, "", None, 300, false).unwrap();
         }
         assert!(matches!(
-            state.issue(7, 42, "", None, 300),
+            state.issue(7, 42, "", None, 300, false),
             Err(SessionError::Capacity)
         ));
         for id in 0..(MAX_SESSIONS - MAX_USER_SESSIONS) {
-            state.issue(id as i64 + 100, 42, "", None, 300).unwrap();
+            state
+                .issue(id as i64 + 100, 42, "", None, 300, false)
+                .unwrap();
         }
         assert!(matches!(
-            state.issue(99999, 42, "", None, 300),
+            state.issue(99999, 42, "", None, 300, false),
             Err(SessionError::Capacity)
         ));
         assert!(
             state
-                .issue(99999, 42, "", None, 300 + REFRESH_TTL_SECONDS)
+                .issue(99999, 42, "", None, 300 + REFRESH_TTL_SECONDS, false)
                 .is_ok()
         );
     }
     #[test]
     fn concurrent_refresh_consumers_have_exactly_one_winner_and_debug_is_redacted() {
         let state = std::sync::Arc::new(AuthState::default());
-        let (token, session) = state.issue(7, 42, "private-binding", None, 100).unwrap();
+        let (token, session) = state
+            .issue(7, 42, "private-binding", None, 100, false)
+            .unwrap();
         let debug = format!("{session:?}");
         assert!(!debug.contains("private-binding"));
         assert!(!debug.contains(&session.family));
@@ -236,7 +245,7 @@ mod tests {
     #[test]
     fn issued_refresh_is_real_and_atomic_single_use() {
         let state = AuthState::default();
-        let issued = state.issue(7, 42, "binding", None, 100);
+        let issued = state.issue(7, 42, "binding", None, 100, false);
         assert!(
             issued.is_ok(),
             "real refresh session must be stored: {issued:?}"

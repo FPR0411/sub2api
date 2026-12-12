@@ -343,12 +343,31 @@ pub struct PanelConfig {
     pub jwt_secret: String,
     #[serde(default = "standard_run_mode")]
     pub run_mode: String,
+    #[serde(default)]
+    pub totp_encryption_key: Option<String>,
 }
 fn standard_run_mode() -> String {
     "standard".into()
 }
 impl PanelConfig {
+    pub(crate) fn totp_key(&self) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>, ConfigError> {
+        let Some(hex) = self.totp_encryption_key.as_deref() else {
+            return Ok(None);
+        };
+        let invalid = || ConfigError("TOTP encryption key must be 64 hexadecimal characters");
+        if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(invalid());
+        }
+        let mut key = zeroize::Zeroizing::new([0; 32]);
+        for (index, byte) in key.iter_mut().enumerate() {
+            *byte =
+                u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).map_err(|_| invalid())?;
+        }
+        Ok(Some(key))
+    }
+
     pub(crate) fn open_store(&self) -> Result<sub2api_store::LocalStore, ConfigError> {
+        self.totp_key()?;
         if self.database_url.is_empty()
             || self.database_url.len() > 16384
             || self.jwt_secret.len() < 32

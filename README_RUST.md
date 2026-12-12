@@ -30,7 +30,9 @@ cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignor
 
 `GET /api/v1/user/platform-quotas` 读取当前用户的平台配额。日、周窗口按服务器时区计算，月窗口滚动 720 小时。过期用量只在响应中归零，无配额时返回空数组。Rust 单次最多返回 1,000 条，超限返回错误。
 
-`GET /api/v1/user/totp/status` 返回个人启用状态、可选的启用时间和全局开关。`GET /api/v1/user/totp/verification-method` 返回当前设置对应的校验方式，管理员始终使用密码。已启用 TOTP 的账号仍须等登录挑战接入之后才能通过 Rust 密码登录。
+`GET /api/v1/user/totp/status` 返回个人启用状态、可选的启用时间和全局开关。`GET /api/v1/user/totp/verification-method` 返回当前设置对应的校验方式，管理员始终使用密码。
+
+本地实验配置的 `panel.totp_encryption_key` 接受 Go 配置中的同一把 由 64 个十六进制字符组成的加密密钥。全局和个人均启用 TOTP 时，密码登录返回五分钟有效的挑战，`POST /api/v1/auth/login/2fa` 校验通过后签发令牌。挑战与错误次数保存在当前进程中，重启会清空。注册验证器和 OAuth 绑定仍待移植。
 
 `GET /api/v1/keys/{id}` 只读取登录用户自己的未删除 API Key，保留原有配额、有效限速窗口和关联分组响应；凭据响应禁止缓存。对不存在、已删除和不属于当前用户的 ID 返回相同的 `404`，避免暴露归属。当前构建不提供共享实时并发计数（该字段为 0）。同一 PostgreSQL 测试套件验证了权限和响应。
 
