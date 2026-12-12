@@ -1,13 +1,19 @@
-use super::{Scope, authenticate, peer_ip, user_agent};
-use crate::AppState;
+use super::{Authenticated, Scope, authenticate, peer_ip, user_agent};
+use crate::{
+    AppState, auth_http,
+    totp_login::{ChallengeError, SETUP_TTL},
+};
 use axum::{
     Json,
     extract::{Request, State},
+    http::StatusCode,
     response::{IntoResponse, Response},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
+use sub2api_auth::{derived_token_version, password::PasswordError};
+use sub2api_store::profile::ProfileError;
 
 #[derive(Serialize)]
 struct Status {
@@ -65,14 +71,234 @@ pub(crate) async fn read_totp_verification_method(
         Ok(auth) => auth,
         Err(response) => return response,
     };
-    let email_verification = auth
-        .settings
-        .get("email_verify_enabled")
-        .is_some_and(|value| value == "true");
-    let method = if auth.user.role != "admin" && email_verification {
+    let method = if uses_email(&auth) {
         "email"
     } else {
         "password"
     };
     Json(json!({"code":0,"message":"success","data":{"method":method}})).into_response()
+}
+
+fn uses_email(auth: &Authenticated) -> bool {
+    auth.user.role != "admin"
+        && auth
+            .settings
+            .get("email_verify_enabled")
+            .is_some_and(|value| value == "true")
+}
+
+fn feature_on(auth: &Authenticated) -> bool {
+    auth.settings
+        .get("totp_enabled")
+        .is_some_and(|value| value == "true")
+}
+
+fn unavailable() -> Response {
+    auth_http::failure(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "TOTP_UNAVAILABLE",
+        "TOTP operation unavailable",
+    )
+}
+
+fn not_enabled() -> Response {
+    auth_http::failure(
+        StatusCode::BAD_REQUEST,
+        "TOTP_NOT_ENABLED",
+        "totp feature is not enabled",
+    )
+}
+
+fn already_enabled() -> Response {
+    auth_http::failure(
+        StatusCode::BAD_REQUEST,
+        "TOTP_ALREADY_ENABLED",
+        "totp is already enabled for this account",
+    )
+}
+
+fn expired_setup() -> Response {
+    auth_http::failure(
+        StatusCode::BAD_REQUEST,
+        "TOTP_SETUP_EXPIRED",
+        "totp setup session expired",
+    )
+}
+
+fn version(auth: &Authenticated) -> i64 {
+    derived_token_version(&auth.user.email, auth.user.password_hash.expose_secret(), 0)
+}
+
+fn authenticate_totp_request<'a>(
+    state: &'a AppState,
+    request: &Request,
+) -> impl Future<Output = Result<Authenticated, Response>> + Send + use<'a> {
+    let headers = request.headers().clone();
+    let peer = peer_ip(request);
+    let agent = user_agent(&headers);
+    async move { authenticate(state, &headers, &peer, &agent, Scope::Global).await }
+}
+
+#[derive(Deserialize)]
+struct SetupRequest {
+    password: Option<String>,
+    email_code: Option<String>,
+}
+
+pub(crate) async fn start_totp_setup(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    let auth = match authenticate_totp_request(&state, &request).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    if !feature_on(&auth) {
+        return not_enabled();
+    }
+    if auth.user.totp_enabled {
+        return already_enabled();
+    }
+    let input: SetupRequest = match auth_http::body(request).await {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+    if uses_email(&auth) {
+        return match input.email_code.as_deref() {
+            None | Some("") => auth_http::failure(
+                StatusCode::BAD_REQUEST,
+                "VERIFY_CODE_REQUIRED",
+                "email verification code is required",
+            ),
+            Some(_) => auth_http::failure(
+                StatusCode::NOT_IMPLEMENTED,
+                "EMAIL_VERIFICATION_UNSUPPORTED",
+                "email verification is unsupported in this build",
+            ),
+        };
+    }
+    let Some(password) = input
+        .password
+        .as_deref()
+        .filter(|password| !password.is_empty())
+    else {
+        return auth_http::failure(
+            StatusCode::BAD_REQUEST,
+            "PASSWORD_REQUIRED",
+            "password is required",
+        );
+    };
+    let panel = state.panel.as_ref().expect("authentication requires panel");
+    let Some(totp) = &panel.totp_login else {
+        return unavailable();
+    };
+    match panel
+        .passwords
+        .verify(password.as_bytes(), auth.user.password_hash.expose_secret())
+        .await
+    {
+        Ok(true) => (),
+        Ok(false) | Err(PasswordError::MalformedHash | PasswordError::InputTooLong) => {
+            return auth_http::failure(
+                StatusCode::BAD_REQUEST,
+                "PASSWORD_INCORRECT",
+                "current password is incorrect",
+            );
+        }
+        Err(_) => return unavailable(),
+    }
+    let now = match auth_http::clock() {
+        Ok(now) => now,
+        Err(response) => return response,
+    };
+    let Ok((secret, token)) = totp.issue_setup(auth.user.id, version(&auth), now) else {
+        return unavailable();
+    };
+    let mut url = reqwest::Url::parse("otpauth://totp/Sub2API:").expect("fixed TOTP URL");
+    url.path_segments_mut()
+        .expect("TOTP URL can hold path segments")
+        .clear()
+        .push(&format!("Sub2API:{}", auth.user.email));
+    url.query_pairs_mut()
+        .append_pair("algorithm", "SHA1")
+        .append_pair("digits", "6")
+        .append_pair("issuer", "Sub2API")
+        .append_pair("period", "30")
+        .append_pair("secret", &secret);
+    let mut response = Json(json!({"code":0,"message":"success","data":{"secret":&**secret,"qr_code_url":url.as_str(),"setup_token":token,"countdown":SETUP_TTL}})).into_response();
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+#[derive(Deserialize)]
+struct EnableRequest {
+    setup_token: String,
+    totp_code: String,
+}
+
+pub(crate) async fn enable_totp(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let auth = match authenticate_totp_request(&state, &request).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    if !feature_on(&auth) {
+        return not_enabled();
+    }
+    if auth.user.totp_enabled {
+        return already_enabled();
+    }
+    let input: EnableRequest = match auth_http::body(request).await {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+    if input.setup_token.is_empty() || input.totp_code.chars().count() != 6 {
+        return super::handler_error(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Invalid request: setup_token and a six-character totp_code are required",
+        );
+    }
+    let panel = state.panel.as_ref().expect("authentication requires panel");
+    let Some(totp) = &panel.totp_login else {
+        return unavailable();
+    };
+    let now = match auth_http::clock() {
+        Ok(now) => now,
+        Err(response) => return response,
+    };
+    let encrypted = match totp.finish_setup(
+        auth.user.id,
+        version(&auth),
+        &input.setup_token,
+        &input.totp_code,
+        now,
+    ) {
+        Ok(encrypted) => encrypted,
+        Err(ChallengeError::Invalid) => return expired_setup(),
+        Err(ChallengeError::WrongCode) => {
+            return auth_http::failure(
+                StatusCode::BAD_REQUEST,
+                "TOTP_INVALID_CODE",
+                "invalid totp code",
+            );
+        }
+        Err(ChallengeError::TooManyAttempts) => {
+            return auth_http::failure(
+                StatusCode::TOO_MANY_REQUESTS,
+                "TOTP_TOO_MANY_ATTEMPTS",
+                "too many verification attempts, please try again later",
+            );
+        }
+        Err(ChallengeError::Unavailable) => return unavailable(),
+    };
+    match panel.store.enable_totp(&auth.user, &encrypted).await {
+        Ok(()) => {
+            Json(json!({"code":0,"message":"success","data":{"success":true}})).into_response()
+        }
+        Err(ProfileError::CredentialsChanged) => expired_setup(),
+        Err(_) => unavailable(),
+    }
 }

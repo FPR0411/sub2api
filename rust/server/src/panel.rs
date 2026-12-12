@@ -30,7 +30,9 @@ use sub2api_store::{
 };
 
 mod totp;
-pub(super) use totp::{read_totp_status, read_totp_verification_method};
+pub(super) use totp::{
+    enable_totp, read_totp_status, read_totp_verification_method, start_totp_setup,
+};
 
 pub(super) struct Panel {
     pub(super) store: LocalStore,

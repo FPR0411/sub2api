@@ -1549,6 +1549,172 @@ async fn totp_login_requires_a_challenge_before_issuing_tokens() {
 
 #[tokio::test]
 #[ignore = "requires opted-in disposable PostgreSQL"]
+async fn totp_enrollment_persists_only_after_the_owner_confirms() {
+    let mut fixture = Fixture::new().await;
+    let (id, email, _) = fixture.user("admin").await;
+    let (other_id, other_email, other_version) = fixture.user("user").await;
+    let other = signed_token(other_id, &other_email, "user", other_version);
+    let worker = sub2api_auth::password::PasswordWorker::new(Default::default()).unwrap();
+    let password = "synthetic-totp-enrollment-password";
+    let hash = worker.hash(password.as_bytes()).await.unwrap();
+    fixture
+        .db
+        .execute(
+            "UPDATE public.users SET password_hash=$2 WHERE id=$1",
+            &[&id, &hash.expose_hash()],
+        )
+        .await
+        .unwrap();
+    let token = signed_token(
+        id,
+        &email,
+        "admin",
+        derived_token_version(&email, hash.expose_hash(), 0),
+    );
+    let key = "totp_enabled";
+    let before = fixture
+        .db
+        .query_opt(
+            "SELECT value,updated_at FROM public.settings WHERE key=$1",
+            &[&key],
+        )
+        .await
+        .unwrap();
+    fixture.db.execute("INSERT INTO public.settings(key,value) VALUES($1,'true') ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value", &[&key]).await.unwrap();
+    let mut config = panel_config();
+    config.panel.as_mut().unwrap().totp_encryption_key = Some("42".repeat(32));
+    let router = application(config).unwrap();
+    let post = |path, token, body| router_json_request(router.clone(), "POST", path, token, body);
+    let setup_path = "/api/v1/user/totp/setup";
+    let enable_path = "/api/v1/user/totp/enable";
+    let wrong = post(setup_path, &token, serde_json::json!({"password":"wrong"})).await;
+    let setup = post(setup_path, &token, serde_json::json!({"password":password})).await;
+    let data = &setup.1["data"];
+    let setup_token = data["setup_token"].as_str().unwrap_or_default();
+    let secret = data["secret"].as_str().unwrap_or_default();
+    let mut decoded = Vec::new();
+    let mut buffer = 0u16;
+    let mut bits = 0;
+    for character in secret.bytes() {
+        let value = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+            .iter()
+            .position(|letter| *letter == character)
+            .unwrap_or_default();
+        buffer = (buffer << 5) | value as u16;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            decoded.push((buffer >> bits) as u8);
+        }
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let key_mac = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &decoded);
+    let tag = ring::hmac::sign(&key_mac, &(now / 30).to_be_bytes());
+    let bytes = tag.as_ref();
+    let offset = usize::from(bytes[19] & 15);
+    let digest = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    let code = format!("{:06}", (digest & 0x7fff_ffff) % 1_000_000);
+    let confirmation = serde_json::json!({"setup_token":setup_token,"totp_code":code});
+    let foreign = post(enable_path, &other, confirmation.clone()).await;
+    let wrong_otp = post(
+        enable_path,
+        &token,
+        serde_json::json!({"setup_token":setup_token,"totp_code":"xxxxxx"}),
+    )
+    .await;
+    let read =
+        "SELECT totp_enabled,totp_enabled_at,totp_secret_encrypted FROM public.users WHERE id=$1";
+    let pending = fixture.db.query_one(read, &[&id]).await.unwrap();
+    let (one, two) = tokio::join!(
+        post(enable_path, &token, confirmation.clone()),
+        post(enable_path, &token, confirmation)
+    );
+    let stored = fixture.db.query_one(read, &[&id]).await.unwrap();
+    let other_stored = fixture.db.query_one(read, &[&other_id]).await.unwrap();
+    let login = post(
+        "/api/v1/auth/login",
+        "",
+        serde_json::json!({"email":email,"password":password}),
+    )
+    .await;
+    let complete = post(
+        "/api/v1/auth/login/2fa",
+        "",
+        serde_json::json!({"temp_token":login.1["data"]["temp_token"],"totp_code":code}),
+    )
+    .await;
+    let audit = fixture.db.query_one(
+        "SELECT count(*),COALESCE(bool_and(request_body='' AND credential_masked=''),false)
+         FROM public.audit_logs WHERE actor_user_id=$1 AND method='POST' AND action='user.totp.enable.create' AND status_code=200",
+        &[&id],
+    ).await.unwrap();
+    fixture
+        .db
+        .execute(
+            "DELETE FROM public.audit_logs WHERE actor_user_id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    if let Some(row) = before {
+        let value: &str = row.get(0);
+        let updated_at: SystemTime = row.get(1);
+        fixture
+            .db
+            .execute(
+                "UPDATE public.settings SET value=$2,updated_at=$3 WHERE key=$1",
+                &[&key, &value, &updated_at],
+            )
+            .await
+            .unwrap();
+    } else {
+        fixture
+            .db
+            .execute("DELETE FROM public.settings WHERE key=$1", &[&key])
+            .await
+            .unwrap();
+    }
+    fixture.cleanup().await;
+    assert_eq!(wrong.0, StatusCode::BAD_REQUEST);
+    assert_eq!(wrong.1["reason"], "PASSWORD_INCORRECT");
+    assert_eq!(setup.0, StatusCode::OK);
+    assert_eq!(data["countdown"], 300);
+    assert!(
+        data["qr_code_url"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("otpauth://totp/Sub2API:")
+    );
+    assert_eq!(secret.len(), 32);
+    assert_eq!(setup_token.len(), 64);
+    assert_eq!(foreign.0, StatusCode::BAD_REQUEST);
+    assert_eq!(foreign.1["reason"], "TOTP_SETUP_EXPIRED");
+    assert_eq!(wrong_otp.1["reason"], "TOTP_INVALID_CODE");
+    assert!(!pending.get::<_, bool>(0));
+    assert!(pending.get::<_, Option<String>>(2).is_none());
+    assert_eq!(
+        [one.0, two.0]
+            .into_iter()
+            .filter(|status| *status == StatusCode::OK)
+            .count(),
+        1
+    );
+    assert!(stored.get::<_, bool>(0));
+    assert!(stored.get::<_, Option<SystemTime>>(1).is_some());
+    let encrypted: Option<String> = stored.get(2);
+    assert!(encrypted.is_some_and(|ciphertext| !ciphertext.contains(secret)));
+    assert!(!other_stored.get::<_, bool>(0));
+    assert_eq!(audit.get::<_, i64>(0), 1);
+    assert!(audit.get::<_, bool>(1));
+    assert_eq!(login.1["data"]["requires_2fa"], true);
+    assert_eq!(complete.0, StatusCode::OK);
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
 async fn key_create_generates_an_owned_key_and_rejects_unsupported_controls() {
     let mut f = Fixture::new().await;
     let (id, email, version) = f.user("user").await;

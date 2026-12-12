@@ -1,4 +1,4 @@
-//! TOTP login state and the Go AES-GCM secret format.
+//! TOTP login, enrollment and the Go AES-GCM secret format.
 use crate::refresh::{SessionError, random_hex};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::{aead, hmac};
@@ -8,6 +8,8 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 const LOGIN_TTL: u64 = 300;
+pub(super) const SETUP_TTL: u64 = 300;
+const MAX_SETUPS: usize = 1_024;
 const ATTEMPT_TTL: u64 = 900;
 const MAX_ATTEMPTS: u8 = 5;
 const MAX_CHALLENGES: usize = 1_024;
@@ -35,6 +37,15 @@ pub(super) enum ChallengeError {
 struct LoginState {
     challenges: HashMap<TokenHash, Challenge>,
     attempts: HashMap<i64, (u8, u64)>,
+    setups: HashMap<i64, Setup>,
+}
+
+struct Setup {
+    token: TokenHash,
+    version: i64,
+    expires_at: u64,
+    encrypted: String,
+    failures: u8,
 }
 
 pub(super) struct TotpLogin {
@@ -108,6 +119,90 @@ impl TotpLogin {
         Err(ChallengeError::WrongCode)
     }
 
+    pub fn issue_setup(
+        &self,
+        user_id: i64,
+        version: i64,
+        now: u64,
+    ) -> Result<(Zeroizing<String>, String), SessionError> {
+        let token = random_hex::<32>()?;
+        let token_digest = token_hash(&token).ok_or(SessionError::Unavailable)?;
+        let mut random = Zeroizing::new([0u8; 20]);
+        getrandom::fill(random.as_mut()).map_err(|_| SessionError::Unavailable)?;
+        let secret = encode_base32(&random[..]);
+        let encrypted = self.seal(&secret).map_err(|_| SessionError::Unavailable)?;
+        let mut state = self.state.lock().map_err(|_| SessionError::Unavailable)?;
+        state.setups.retain(|_, setup| setup.expires_at > now);
+        if state.setups.len() >= MAX_SETUPS && !state.setups.contains_key(&user_id) {
+            return Err(SessionError::Capacity);
+        }
+        state.setups.insert(
+            user_id,
+            Setup {
+                token: token_digest,
+                version,
+                expires_at: now.saturating_add(SETUP_TTL),
+                encrypted,
+                failures: 0,
+            },
+        );
+        Ok((secret, token))
+    }
+
+    pub fn finish_setup(
+        &self,
+        user_id: i64,
+        version: i64,
+        token: &str,
+        code: &str,
+        now: u64,
+    ) -> Result<String, ChallengeError> {
+        let digest = token_hash(token).ok_or(ChallengeError::Invalid)?;
+        let mut state = self.state.lock().map_err(|_| ChallengeError::Unavailable)?;
+        let setup = state
+            .setups
+            .get_mut(&user_id)
+            .filter(|setup| {
+                setup.version == version
+                    && setup.expires_at > now
+                    && bool::from(setup.token.ct_eq(&digest))
+            })
+            .ok_or(ChallengeError::Invalid)?;
+        if setup.failures >= MAX_ATTEMPTS {
+            return Err(ChallengeError::TooManyAttempts);
+        }
+        let valid = self
+            .verify(&setup.encrypted, code, now)
+            .map_err(|_| ChallengeError::Unavailable)?;
+        if !valid {
+            setup.failures += 1;
+            return Err(ChallengeError::WrongCode);
+        }
+        Ok(state
+            .setups
+            .remove(&user_id)
+            .expect("setup still held under the lock")
+            .encrypted)
+    }
+
+    fn seal(&self, secret: &str) -> Result<String, ring::error::Unspecified> {
+        let mut nonce_bytes = [0u8; 12];
+        getrandom::fill(&mut nonce_bytes).map_err(|_| ring::error::Unspecified)?;
+        let nonce = aead::Nonce::assume_unique_for_key(nonce_bytes);
+        let mut bytes = Zeroizing::new(Vec::with_capacity(
+            nonce_bytes.len() + secret.len() + self.key.algorithm().tag_len(),
+        ));
+        bytes.extend_from_slice(&nonce_bytes);
+        bytes.extend_from_slice(secret.as_bytes());
+        let tag = self.key.seal_in_place_separate_tag(
+            nonce,
+            aead::Aad::empty(),
+            &mut bytes[nonce_bytes.len()..],
+        )?;
+        bytes.extend_from_slice(tag.as_ref());
+        Ok(STANDARD.encode(bytes.as_slice()))
+    }
+
     pub fn verify(
         &self,
         encrypted: &str,
@@ -174,6 +269,27 @@ fn token_hash(token: &str) -> Option<TokenHash> {
         .then(|| Sha256::digest(token.as_bytes()).into())
 }
 
+fn encode_base32(input: &[u8]) -> Zeroizing<String> {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut encoded = Zeroizing::new(String::with_capacity((input.len() * 8).div_ceil(5)));
+    let mut buffer = 0u16;
+    let mut bits = 0;
+    for &byte in input {
+        buffer = (buffer << 8) | u16::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            encoded.push(char::from(ALPHABET[usize::from((buffer >> bits) & 31)]));
+        }
+    }
+    if bits > 0 {
+        encoded.push(char::from(
+            ALPHABET[usize::from((buffer << (5 - bits)) & 31)],
+        ));
+    }
+    encoded
+}
+
 // Go's OTP library decodes case-insensitive RFC 4648 base32 and accepts omitted padding.
 fn decode_base32(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     let input = std::str::from_utf8(input)
@@ -205,6 +321,34 @@ fn decode_base32(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_tokens_expire_replace_and_check_owner_and_credential_version() {
+        let totp = TotpLogin::new(&[0x42; 32]).unwrap();
+        let (_, old) = totp.issue_setup(7, 13, 100).unwrap();
+        let (_, token) = totp.issue_setup(7, 13, 101).unwrap();
+        for (owner, version, candidate, now) in [
+            (7, 13, &old, 102),
+            (8, 13, &token, 102),
+            (7, 14, &token, 102),
+            (7, 13, &token, 401),
+        ] {
+            assert_eq!(
+                totp.finish_setup(owner, version, candidate, "xxxxxx", now),
+                Err(ChallengeError::Invalid)
+            );
+        }
+        for _ in 0..MAX_ATTEMPTS {
+            assert_eq!(
+                totp.finish_setup(7, 13, &token, "xxxxxx", 102),
+                Err(ChallengeError::WrongCode)
+            );
+        }
+        assert_eq!(
+            totp.finish_setup(7, 13, &token, "xxxxxx", 102),
+            Err(ChallengeError::TooManyAttempts)
+        );
+    }
 
     #[test]
     fn go_ciphertext_and_rfc_totp_window_are_compatible() {

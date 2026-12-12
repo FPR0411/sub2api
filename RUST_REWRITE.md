@@ -154,9 +154,13 @@ Password login issues a five-minute challenge, and `POST /api/v1/auth/login/2fa`
 
 Completed password and TOTP authentication record the Go login timestamps and backfill the canonical email identity. Pending challenges, wrong codes and token refreshes leave login activity alone. Backfill preserves existing identity ownership. Provider first-bind grants remain a separate flow.
 
-### Next slice — P3.17 TOTP enrollment
+### Closed slice — P3.17 TOTP enrollment
 
-Port password-verified setup and enable, with bounded setup state, Go-compatible encrypted persistence and audit. Email verification uses its own transport and will be covered with the email workflow.
+The password path creates a five-minute enrollment session bound to the user and credential version. Confirmation consumes a setup after a valid dynamic code and commits the Go-compatible encrypted secret, enabled timestamp and sanitized audit in one transaction. The email-code path depends on the email workflow.
+
+### Next slice — P3.18 TOTP disable
+
+Port password-verified disable and verify that it clears stored enrollment, updates the status read and resumes password-only login. Preserve the verification-method rule and audit the successful mutation.
 
 ## Delivery gates
 

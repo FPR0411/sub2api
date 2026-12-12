@@ -37,7 +37,7 @@ const SETTINGS: &[&str] = &[
     "backend_mode_enabled",
     "session_binding_enabled",
 ];
-fn failure(status: StatusCode, reason: &'static str, message: &'static str) -> Response {
+pub(super) fn failure(status: StatusCode, reason: &'static str, message: &'static str) -> Response {
     (
         status,
         Json(json!({"code":status.as_u16(),"reason":reason,"message":message})),
@@ -68,7 +68,7 @@ fn bad_request(message: &'static str) -> Response {
     )
         .into_response()
 }
-fn clock() -> Result<u64, Response> {
+pub(super) fn clock() -> Result<u64, Response> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

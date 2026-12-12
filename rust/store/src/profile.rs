@@ -152,7 +152,47 @@ impl LocalStore {
             let role = changed.as_ref().ok_or(ProfileError::CredentialsChanged)?
                 .try_get::<_,&str>(0).map_err(read_error)?;
             ensure_email_identity(&tx, user.id, &user.email).await?;
-            insert_user_audit(&tx, user.id, role, "user.password.update", "/api/v1/user/password").await?;
+            insert_user_audit(&tx, user.id, role, "user.password.update", "PUT", "/api/v1/user/password").await?;
+            tx.commit().await.map_err(|_| ProfileError::OutcomeUnknown)
+        }).await.map_err(|_| ProfileError::OutcomeUnknown)??;
+        lease.clean = true;
+        Ok(())
+    }
+
+    pub async fn enable_totp(&self, user: &Identity, encrypted: &str) -> Result<(), ProfileError> {
+        if encrypted.is_empty() || encrypted.len() > 512 {
+            return Err(ProfileError::DataLimit);
+        }
+        let _admitted = self
+            .admission
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StoreError::Busy)?;
+        let object = tokio::time::timeout(self.limits.acquire_timeout, self.pool.get())
+            .await
+            .map_err(|_| StoreError::AcquireTimeout)?
+            .map_err(|_| StoreError::Unavailable)?;
+        let mut lease = QuarantinedClient {
+            object: Some(object),
+            clean: false,
+        };
+        let client = lease.object.as_mut().expect("owned until drop");
+        tokio::time::timeout(self.limits.operation_timeout, async {
+            let tx = client.transaction().await.map_err(read_error)?;
+            tx.batch_execute(&format!(
+                "SET LOCAL search_path = pg_catalog, public; SET LOCAL statement_timeout = {};",
+                self.limits.statement_timeout.as_millis(),
+            )).await.map_err(read_error)?;
+            let changed = tx.query_opt(
+                "UPDATE public.users SET totp_enabled=true,totp_secret_encrypted=$4,
+                   totp_enabled_at=statement_timestamp(),updated_at=statement_timestamp()
+                 WHERE id=$1 AND email=$2 AND password_hash=$3 AND deleted_at IS NULL AND status='active'
+                   AND NOT totp_enabled AND EXISTS (SELECT 1 FROM public.settings WHERE key='totp_enabled' AND value='true')
+                 RETURNING role",
+                &[&user.id,&user.email,&user.password_hash.expose_secret(),&encrypted],
+            ).await.map_err(read_error)?;
+            let role: &str = changed.as_ref().ok_or(ProfileError::CredentialsChanged)?.try_get(0).map_err(read_error)?;
+            insert_user_audit(&tx, user.id, role, "user.totp.enable.create", "POST", "/api/v1/user/totp/enable").await?;
             tx.commit().await.map_err(|_| ProfileError::OutcomeUnknown)
         }).await.map_err(|_| ProfileError::OutcomeUnknown)??;
         lease.clean = true;
@@ -303,7 +343,15 @@ async fn update_transaction(
     }
     ensure_email_identity(&tx, user_id, &user.email).await?;
     let extras = read_profile_extras(&tx, user_id).await?;
-    insert_user_audit(&tx, user_id, &user.role, "user.update", "/api/v1/user").await?;
+    insert_user_audit(
+        &tx,
+        user_id,
+        &user.role,
+        "user.update",
+        "PUT",
+        "/api/v1/user",
+    )
+    .await?;
     tx.commit().await.map_err(|error| {
         if error.code().is_some_and(|code| code.code() == "40001") {
             read_error(error)
@@ -370,12 +418,13 @@ async fn insert_user_audit(
     user_id: i64,
     role: &str,
     action: &str,
+    method: &str,
     path: &str,
 ) -> Result<(), ProfileError> {
     tx.execute(
         "INSERT INTO public.audit_logs(actor_user_id,actor_role,auth_method,action,method,path,status_code)
-         VALUES($1,$2,'jwt',$3,'PUT',$4,200)",
-        &[&user_id,&role,&action,&path],
+         VALUES($1,$2,'jwt',$3,$4,$5,200)",
+        &[&user_id,&role,&action,&method,&path],
     ).await.map_err(read_error)?;
     Ok(())
 }
