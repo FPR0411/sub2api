@@ -1,4 +1,6 @@
 //! Internal bounded avatar/auth-identity records, never public serialization.
+mod first_bind;
+
 use crate::{
     LocalStore, QuarantinedClient, StoreError, database_error,
     identity::{Identity, IdentityError, normalize_email, read_identity_row},
@@ -243,25 +245,52 @@ impl LocalStore {
             clean: false,
         };
         let client = lease.object.as_mut().expect("owned until drop");
-        tokio::time::timeout(self.limits.operation_timeout, async {
+        let subject = email_identity_subject(&user.email);
+        let source = tokio::time::timeout(self.limits.operation_timeout, async {
             let tx = client.transaction().await.map_err(read_error)?;
-            tx.batch_execute(&format!(
-                "SET LOCAL search_path = pg_catalog, public; SET LOCAL statement_timeout = {};",
-                self.limits.statement_timeout.as_millis(),
-            )).await.map_err(read_error)?;
-            let updated = tx.execute(
+            crate::registration::configure_transaction(&tx, self.limits.statement_timeout).await?;
+            // Capture only an already-owned identity, before any login backfill.
+            let updated = tx.query_opt(
                 "UPDATE public.users SET
                    last_login_at=GREATEST(last_login_at,statement_timestamp()),
                    last_active_at=GREATEST(last_active_at,statement_timestamp()),
                    updated_at=GREATEST(updated_at,statement_timestamp())
-                 WHERE id=$1 AND email=$2 AND password_hash=$3 AND deleted_at IS NULL AND status='active'",
-                &[&user.id, &user.email, &user.password_hash.expose_secret()],
+                 WHERE id=$1 AND email=$2 AND password_hash=$3 AND deleted_at IS NULL AND status='active'
+                 RETURNING (SELECT CASE WHEN octet_length(i.metadata->>'source') <= $5 THEN i.metadata->>'source' END
+                            FROM public.auth_identities i WHERE i.user_id=$1 AND i.provider_type='email'
+                              AND i.provider_key='email' AND i.provider_subject=$4)",
+                &[&user.id, &user.email, &user.password_hash.expose_secret(), &subject, &(MAX_PROFILE_METADATA_BYTES as i32)],
             ).await.map_err(read_error)?;
-            if updated == 1 && let Some(subject) = email_identity_subject(&user.email) {
-                insert_email_identity(&tx, user.id, &subject, "auth_service_login_backfill").await?;
+            let mut source: Option<String> = None;
+            if let (Some(row), Some(subject)) = (updated, subject.as_deref()) {
+                source = row.try_get(0).map_err(read_error)?;
+                if source.is_none() {
+                    insert_email_identity(&tx, user.id, subject, "auth_service_login_backfill").await?;
+                }
             }
-            tx.commit().await.map_err(|_| ProfileError::OutcomeUnknown)
+            tx.commit().await.map_err(|_| ProfileError::OutcomeUnknown)?;
+            Ok::<_, ProfileError>(source)
         }).await.map_err(|_| ProfileError::OutcomeUnknown)??;
+        if let (Some(subject), Some(source)) = (subject, source)
+            && source.trim() == "auth_service_dual_write"
+        {
+            let grant = first_bind::grant(
+                client,
+                user,
+                &subject,
+                &source,
+                &self.server_timezone,
+                self.limits.statement_timeout,
+            );
+            if !matches!(
+                tokio::time::timeout(self.limits.operation_timeout, grant).await,
+                Ok(Ok(()))
+            ) {
+                // Keep the activity commit; do not recycle an uncertain connection.
+                eprintln!("Unable to confirm email first-bind defaults");
+                return Ok(());
+            }
+        }
         lease.clean = true;
         Ok(())
     }

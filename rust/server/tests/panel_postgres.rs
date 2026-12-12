@@ -1372,6 +1372,25 @@ async fn totp_reads_use_stored_enrollment_and_admin_verification_rule() {
     }
 }
 
+fn synthetic_totp_code() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let key = ring::hmac::Key::new(
+        ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+        b"12345678901234567890",
+    );
+    let code_at = |step: u64| {
+        let tag = ring::hmac::sign(&key, &step.to_be_bytes());
+        let bytes = tag.as_ref();
+        let i = usize::from(bytes[19] & 15);
+        let digest = u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap());
+        format!("{:06}", (digest & 0x7fff_ffff) % 1_000_000)
+    };
+    code_at(now / 30)
+}
+
 #[tokio::test]
 #[ignore = "requires opted-in disposable PostgreSQL"]
 async fn totp_login_requires_a_challenge_before_issuing_tokens() {
@@ -1440,22 +1459,7 @@ async fn totp_login_requires_a_challenge_before_issuing_tokens() {
         serde_json::json!({"temp_token":"synthetic-unknown-token","totp_code":"123456"}),
     )
     .await;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let key = ring::hmac::Key::new(
-        ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
-        b"12345678901234567890",
-    );
-    let code_at = |step: u64| {
-        let tag = ring::hmac::sign(&key, &step.to_be_bytes());
-        let bytes = tag.as_ref();
-        let i = usize::from(bytes[19] & 15);
-        let digest = u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap());
-        format!("{:06}", (digest & 0x7fff_ffff) % 1_000_000)
-    };
-    let code = code_at(now / 30);
+    let code = synthetic_totp_code();
     let good = |token: &str| serde_json::json!({"temp_token":token,"totp_code":code});
     let token = challenge.1["data"]["temp_token"]
         .as_str()
@@ -2543,6 +2547,8 @@ async fn public_registration_verification_checks_delivery_and_consumes_the_code_
     assert_eq!(rows[0].get::<_, &str>(1), email);
 }
 
+#[path = "panel_postgres/first_bind.rs"]
+mod first_bind;
 #[path = "panel_postgres/invitations.rs"]
 mod invitations;
 

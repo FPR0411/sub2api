@@ -6,6 +6,7 @@ mod promo;
 mod subscriptions;
 
 pub use promo::PromoStatus;
+pub(crate) use subscriptions::assign_first_bind;
 
 use crate::{
     LocalStore, QuarantinedClient, StoreError, database_error,
@@ -379,7 +380,7 @@ impl LocalStore {
     }
 }
 
-async fn configure_transaction(
+pub(crate) async fn configure_transaction(
     tx: &deadpool_postgres::Transaction<'_>,
     statement_timeout: Duration,
 ) -> Result<(), StoreError> {

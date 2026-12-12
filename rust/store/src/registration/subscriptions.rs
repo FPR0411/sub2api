@@ -1,4 +1,4 @@
-//! Password signup grants use the settings verified by the account insert.
+//! Shared subscription terms. Signup is best-effort per term; first bind is atomic.
 use super::{RegistrationError, configure_transaction, database_error, signup_setting};
 use serde_json::Value;
 use std::time::Duration;
@@ -38,8 +38,8 @@ fn parse(raw: &str) -> Option<Vec<Term>> {
     Some(terms)
 }
 
-fn selected(settings: &[(&str, Option<&str>)]) -> Vec<Term> {
-    if signup_setting(settings, "auth_source_default_email_grant_on_signup") == "true"
+fn selected(settings: &[(&str, Option<&str>)], use_email_terms: bool) -> Vec<Term> {
+    if use_email_terms
         && let Some(terms) = parse(signup_setting(
             settings,
             "auth_source_default_email_subscriptions",
@@ -60,14 +60,23 @@ pub(super) async fn assign(
 ) -> Result<(), RegistrationError> {
     // The caller bounds both settings bytes and total elapsed time. Never retry
     // an uncertain commit: a repeated group extends the previous subscription.
-    for term in selected(settings) {
+    let email = signup_setting(settings, "auth_source_default_email_grant_on_signup") == "true";
+    for term in selected(settings, email) {
         let tx = client.transaction().await.map_err(database_error)?;
         configure_transaction(&tx, statement_timeout).await?;
         tx.query_one("SELECT set_config('TimeZone',$1,true)", &[&timezone])
             .await
             .map_err(database_error)?;
         match tx
-            .execute(ASSIGN, &[&user_id, &term.group_id, &term.days])
+            .execute(
+                ASSIGN,
+                &[
+                    &user_id,
+                    &term.group_id,
+                    &term.days,
+                    &"auto assigned by signup defaults",
+                ],
+            )
             .await
         {
             Ok(count) => {
@@ -87,6 +96,41 @@ pub(super) async fn assign(
     Ok(())
 }
 
+/// Unlike signup, one missing group invalidates the whole first-bind grant.
+/// The caller must roll back on false as well as on database errors.
+pub(crate) async fn assign_first_bind(
+    tx: &deadpool_postgres::Transaction<'_>,
+    user_id: i64,
+    settings: &[(&str, Option<&str>)],
+    timezone: &str,
+) -> Result<bool, crate::StoreError> {
+    let terms = selected(settings, true);
+    if terms.is_empty() {
+        return Ok(true);
+    }
+    tx.query_one("SELECT set_config('TimeZone',$1,true)", &[&timezone])
+        .await
+        .map_err(database_error)?;
+    for term in terms {
+        let n = tx
+            .execute(
+                ASSIGN,
+                &[
+                    &user_id,
+                    &term.group_id,
+                    &term.days,
+                    &"auto assigned by first bind defaults",
+                ],
+            )
+            .await
+            .map_err(database_error)?;
+        if n != 1 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 // The session-local time zone gives calendar-day arithmetic across DST.
 // A live renewal preserves usage. Restart expired terms with fresh windows.
 const ASSIGN: &str = r#"
@@ -94,7 +138,7 @@ INSERT INTO public.user_subscriptions AS current_sub
     (user_id, group_id, starts_at, expires_at, status, assigned_at, notes)
 SELECT $1, g.id, now(),
        LEAST(now() + make_interval(days => $3), timestamptz '2099-12-31 23:59:59+00'),
-       'active', now(), 'auto assigned by signup defaults'
+       'active', now(), $4::text
 FROM public.groups g
 WHERE g.id = $2 AND g.deleted_at IS NULL AND g.subscription_type = 'subscription'
 ON CONFLICT (user_id, group_id) WHERE deleted_at IS NULL DO UPDATE SET

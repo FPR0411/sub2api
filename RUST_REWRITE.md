@@ -206,9 +206,13 @@ Public promo validation checks the switch before the request body. Password sign
 
 After subscription and quota defaults, a password signup initializes its own affiliate profile even if referrals are off. The optional binding only fills a missing inviter. A counter error rolls back the binding, preserves the profile and allows the subsequent promo credit. No referral money moves at signup.
 
-### Next slice — P3.22a email first-bind defaults at login
+### Closed slice — P3.22a email first-bind defaults at login
 
-Check the identity owner and metadata at completed login. Do not reward legacy identity backfill. Match the Go provider grant record, additive defaults and rollback behavior, including concurrent logins. This is separate from OAuth sign-in and email changes.
+An existing email identity with source `auth_service_dual_write` can receive an unclaimed first-bind grant at completed login. Login backfill, another owner's identity and pending TOTP do not qualify. The unique claim, additive balance and concurrency, and every subscription commit together. A failed grant leaves login activity intact. This does not implement new identity binding.
+
+### Next slice — P3.22b authenticated email binding codes
+
+Check `POST /api/v1/user/account-bindings/email/send-code` against the Go handler and Vue form. Test authentication, address policy, same-owner aliases, another user's inbox, cooldown and loopback SMTP delivery. Keep the actual bind, change of credentials and revocation in the following transaction slice.
 
 ## Delivery gates
 

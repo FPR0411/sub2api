@@ -34,6 +34,8 @@ cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignor
 
 本地实验配置的 `panel.totp_encryption_key` 使用与 Go 相同的加密密钥，由 64 个十六进制字符组成。全局和个人均启用 TOTP 时，密码登录返回五分钟有效的挑战，`POST /api/v1/auth/login/2fa` 校验通过后签发令牌。挑战与错误次数保存在当前进程中，重启会清空。
 
+密码登录完成后（启用 TOTP 时须先通过动态码），Rust 会检查当前账号原有的邮箱身份。只有来源为 `auth_service_dual_write`、开启 `auth_source_default_email_grant_on_first_bind=true` 且尚未领取时，才会补发首次绑定奖励。登录时新补建的邮箱身份不参与。余额、并发数、订阅和领取记录一起提交，不增加累计充值。发放失败不阻断登录；修正设置后，下一次登录会重新检查。登录响应保留发放前的用户快照，刷新个人资料可查看新余额。这不包括新绑、换绑邮箱或第三方登录。
+
 `POST /api/v1/user/totp/setup` 校验身份后返回五分钟有效的设置会话和验证器链接。`POST /api/v1/user/totp/enable` 验证动态码后，在同一事务保存加密密钥、启用状态和成功审计。`POST /api/v1/user/totp/disable` 校验身份后清除加密密钥和启用时间，并记录成功审计，账号随后可用密码登录。
 
 启用邮箱验证时，普通账号通过 `POST /api/v1/user/totp/send-code` 向当前邮箱申请验证码，用于设置或停用 TOTP。验证码在当前进程中保存 15 分钟，60 秒内不能重复发送，第五次错误后需重新申请。管理员设置和停用 TOTP 时使用密码。实验版读取 PostgreSQL 的 `smtp_*` 设置，仅支持无认证、无 TLS 的数字回环地址，用于本地 SMTP 测试。

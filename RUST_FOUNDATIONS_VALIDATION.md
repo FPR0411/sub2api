@@ -398,3 +398,25 @@ cargo fmt --all --check  # passed
 cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Email first-bind recovery at completed login — P3.22a
+
+Reference: `auth_oauth_email_flow.go:492-500`, `auth_service.go:1042-1190`, `auth_oauth_first_bind.go:42-104`, `setting_parse.go:1223-1312`, and migration 110. Four HTTP cases initially reached successful authentication but found zero rather than one eligible `email`/`first_bind` claim. Two applications now add 1.23456789 to 12.5, raise concurrency from four to six, and grant two plus four calendar days once. A later login after a settings change cannot repeat it. Other provider and signup claims do not suppress the grant. The original login response uses its pre-grant user snapshot and total recharge is unaffected.
+
+A pending TOTP challenge, a wrong code, login backfill, other identity sources, another owner and an uppercase switch do not grant. The transaction rechecks active credentials and identity ownership. A missing second group rolls back even the first term and the claim. A subsequent login succeeds with corrected settings and global fallback values. This differs from per-term best-effort signup. Defaults use the baseline 0 and 5 when provider values are absent or malformed. Negative balance and nonpositive concurrency fall back to global settings. Original configuration-file overrides and distributed cache invalidation are not implemented. Rust treats non-finite amounts as zero and limits each setting and the identity source to 64 KiB.
+
+Activity commits independently before attempting the grant. A one-connection, one-permit fixture verified that a 65,537-byte setting and a SQL integer overflow leave activity intact and no partial grant. Unconfirmed connections are discarded, and a later successful attempt releases a reusable connection. No immediate retry is attempted. No new endpoint or schema change.
+
+Local runs used `SUB2API_LOCAL_DB_TESTS=1` and `CARGO_BUILD_JOBS=2`.
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked first_bind:: -- --ignored --test-threads=1  # RED: 4 missing-claim failures
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 --nocapture first_bind:: signup_subscriptions:: totp_login_requires  # 9 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked first_bind::oversize -- --ignored --test-threads=1 --nocapture  # 1 passed
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 75 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 138 passed, opt-in suites excluded
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

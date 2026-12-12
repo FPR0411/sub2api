@@ -462,7 +462,7 @@ FROM bounds b LEFT JOIN selected m
 LEFT JOIN public.settings s ON s.id=m.id
 ORDER BY s.key
 "#;
-async fn read_rows(
+pub(crate) async fn read_rows(
     tx: &tokio_postgres::Transaction<'_>,
     limits: SettingsLimits,
     keys: Option<&[&str]>,
