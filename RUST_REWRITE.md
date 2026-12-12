@@ -194,9 +194,13 @@ When a non-empty suffix allowlist and the quota switch are enabled, addresses ou
 
 Password signup snapshots configured limits for the 14 concrete platforms after account creation. Email grants override each non-null field independently, including zero. A malformed layer leaves the other layer intact. A failed batch leaves the account and invitation committed and may leave the user without platform limits. Tests read back the result through `GET /api/v1/user/platform-quotas`.
 
-### Next slice — P3.21g default subscriptions
+### Closed slice — P3.21g default subscriptions
 
-Match global and email-source list selection, validity caps and duplicate group renewals. Check persisted terms and group access through the new user's token. Keep promo and affiliate processing separate.
+After account creation, Rust applies the selected subscription list before platform quotas. The tests check calendar-day renewals across DST, the expiry cap, list replacement and fallback, group visibility, statement rollback and a batch deadline with one connection. A failed or interrupted batch can leave partial grants. Redis invalidation remains pending.
+
+### Next slice — P3.21h registration promo codes
+
+Match public promo validation and apply the bonus after successful signup. Check concurrent use of the final slot, the returned balance, usage history and rollback after a failed write. Track affiliate processing separately.
 
 ## Delivery gates
 

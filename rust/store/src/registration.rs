@@ -1,12 +1,21 @@
 //! Transactional creation of password accounts in the existing Go schema.
 mod domain;
 mod platform_quotas;
+mod subscriptions;
 
 use crate::{
     LocalStore, QuarantinedClient, StoreError, database_error,
     identity::{Identity, IdentityError, normalize_email, read_identity_row},
 };
 use std::time::Duration;
+
+fn signup_setting<'a>(settings: &[(&str, Option<&'a str>)], key: &str) -> &'a str {
+    settings
+        .iter()
+        .find(|(name, _)| *name == key)
+        .and_then(|(_, value)| *value)
+        .unwrap_or_default()
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum RegistrationError {
@@ -203,19 +212,25 @@ impl LocalStore {
         .await
     }
 
+    // Called with the registration admission permit already held. Replacement
+    // leases use the same permit, even with a one-connection pool.
+    async fn registration_lease(&self) -> Result<QuarantinedClient, StoreError> {
+        let object = tokio::time::timeout(self.limits.acquire_timeout, self.pool.get())
+            .await
+            .map_err(|_| StoreError::AcquireTimeout)?
+            .map_err(|_| StoreError::Unavailable)?;
+        Ok(QuarantinedClient {
+            object: Some(object),
+            clean: false,
+        })
+    }
+
     async fn registration_read<T>(
         &self,
         read: impl AsyncFnOnce(&deadpool_postgres::Transaction<'_>) -> Result<T, RegistrationError>,
     ) -> Result<T, RegistrationError> {
         let _admitted = self.admission.try_acquire().map_err(|_| StoreError::Busy)?;
-        let object = tokio::time::timeout(self.limits.acquire_timeout, self.pool.get())
-            .await
-            .map_err(|_| StoreError::AcquireTimeout)?
-            .map_err(|_| StoreError::Unavailable)?;
-        let mut lease = QuarantinedClient {
-            object: Some(object),
-            clean: false,
-        };
+        let mut lease = self.registration_lease().await?;
         let client = lease.object.as_mut().expect("owned until drop");
         let result = tokio::time::timeout(self.limits.operation_timeout, async {
             let tx = client
@@ -259,14 +274,7 @@ impl LocalStore {
             return Err(RegistrationError::InvalidInput);
         }
         let _admitted = self.admission.try_acquire().map_err(|_| StoreError::Busy)?;
-        let object = tokio::time::timeout(self.limits.acquire_timeout, self.pool.get())
-            .await
-            .map_err(|_| StoreError::AcquireTimeout)?
-            .map_err(|_| StoreError::Unavailable)?;
-        let mut lease = QuarantinedClient {
-            object: Some(object),
-            clean: false,
-        };
+        let mut lease = self.registration_lease().await?;
         let settings = input.settings;
         let client = lease.object.as_mut().expect("owned until drop");
         let result = tokio::time::timeout(
@@ -277,12 +285,33 @@ impl LocalStore {
         .map_err(|_| RegistrationError::OutcomeUnknown)?;
         match &result {
             Ok(user) => {
-                // Go writes the snapshot after commit. The account and invitation
-                // remain committed even if the second transaction fails.
+                // Grants follow the committed signup. Each stage has its own deadline.
+                let grants = tokio::time::timeout(
+                    self.limits.operation_timeout,
+                    subscriptions::assign(
+                        client,
+                        user.id,
+                        settings,
+                        self.server_timezone(),
+                        self.limits.statement_timeout,
+                    ),
+                )
+                .await;
+                if !matches!(grants, Ok(Ok(()))) {
+                    // Release the pool slot before acquiring a replacement. The old
+                    // transaction may still be running, so never return it to the pool.
+                    drop(lease);
+                    eprintln!("Unable to confirm all signup subscriptions");
+                    let Ok(replacement) = self.registration_lease().await else {
+                        eprintln!("Unable to acquire a connection for signup platform quotas");
+                        return result;
+                    };
+                    lease = replacement;
+                }
                 let snapshot = tokio::time::timeout(
                     self.limits.operation_timeout,
                     platform_quotas::persist(
-                        client,
+                        lease.object.as_mut().expect("owned until drop"),
                         user.id,
                         settings,
                         self.limits.statement_timeout,

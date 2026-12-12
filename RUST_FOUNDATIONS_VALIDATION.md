@@ -334,3 +334,24 @@ cargo fmt --all --check  # passed
 cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Default subscriptions at signup — P3.21g
+
+The first two HTTP cases returned 501 instead of 200. After removing the gate, all four cases still failed on missing subscriptions. The tests check the new user's group access and the stored terms. They cover an email list replacing global defaults, fallback after invalid input, missing or non-subscription groups, duplicate terms across a New York DST change, and the UTC expiry cap at `2099-12-31T23:59:59Z`.
+
+The account and invitation commit before any grant. Rust processes each entry in its own transaction, with the 64 KiB settings limit and a total operation deadline for the list. A held group row lock forced a 250 ms statement timeout. After a confirmed rollback the following term and quota were written. With an 800 ms list deadline the preceding term survived, the later renewal was skipped and the quota was written on a replacement connection. Both tests used one pool slot and one admission permit. A batch may be partial, and an uncertain commit is never retried. These checks cover signup only. Existing expired subscriptions, ambiguous DST wall times and distributed cache invalidation were not tested.
+
+Local runs used `SUB2API_LOCAL_DB_TESTS=1` and `CARGO_BUILD_JOBS=2`.
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked signup_subscriptions -- --ignored --test-threads=1  # 2 failed with 501
+cargo test -p sub2api-server --test panel_postgres --offline --locked locked_group_does_not_abort_later_terms_or_platform_quotas -- --ignored --test-threads=1  # 0 rows instead of 1
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 invitations::signup_subscriptions  # 4 failed before persistence
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 --nocapture invitations::signup_subscriptions  # 4 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 60 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 138 passed, opt-in suites excluded
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

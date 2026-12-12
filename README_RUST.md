@@ -46,7 +46,9 @@ cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignor
 
 配置了非空邮箱后缀白名单时，`registration_email_domain_quota_enabled=true` 允许白名单外的每个可注册主域保留一个未删除账号。例如 `a.example.co.uk` 与 `b.example.co.uk` 共用名额。发送验证码前先检查额度，创建账号时在 PostgreSQL 事务内加锁复查，超额会返回 `EMAIL_DOMAIN_REGISTRATION_LIMIT`，邀请码仍可用。
 
-新账号提交后，系统按 `default_platform_quotas` 写入平台额度。启用 `auth_source_default_email_grant_on_signup` 时，邮箱来源逐项覆盖日、周、月上限。缺失值和 `null` 沿用全局值，`0` 表示禁用。修改默认值不会追溯修改已有账号。和 Go 一样，整批额度写入失败会记录警告，账号仍可使用，可能没有平台限额。默认订阅和推广相关流程仍在迁移中。
+新账号提交后，系统按 `default_platform_quotas` 写入平台额度。启用 `auth_source_default_email_grant_on_signup` 时，邮箱来源逐项覆盖日、周、月上限。缺失值和 `null` 沿用全局值，`0` 表示禁用。修改默认值不会追溯修改已有账号。和 Go 一样，整批额度写入失败会记录警告，账号仍可使用，可能没有平台限额。
+
+账号创建后，系统先发放默认订阅，再写入平台额度。启用邮箱来源发放且 `auth_source_default_email_subscriptions` 有有效条目时，这份列表会替换 `default_subscriptions`。普通分组、已删除分组和不存在的分组会跳过。重复分组按服务器时区的日历日续期。单项失败不影响已提交的订阅，整批超时会停止剩余发放并继续尝试写入平台额度。优惠码和推广关系仍在迁移中。
 
 `GET /api/v1/keys/{id}` 只读取登录用户自己的未删除 API Key，保留原有配额、有效限速窗口和关联分组响应；凭据响应禁止缓存。对不存在、已删除和不属于当前用户的 ID 返回相同的 `404`，避免暴露归属。当前构建不提供共享实时并发计数（该字段为 0）。同一 PostgreSQL 测试套件验证了权限和响应。
 

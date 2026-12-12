@@ -23,6 +23,8 @@ const SETTINGS: &[(&str, &str)] = &[
 
 #[path = "signup_platform_quotas.rs"]
 mod signup_platform_quotas;
+#[path = "signup_subscriptions.rs"]
+mod signup_subscriptions;
 
 struct Invitations {
     f: Fixture,

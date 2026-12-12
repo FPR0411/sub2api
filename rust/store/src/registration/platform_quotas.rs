@@ -53,13 +53,7 @@ fn decode(raw: &str) -> Option<Layer> {
 }
 
 fn snapshot(settings: &[(&str, Option<&str>)]) -> Vec<Value> {
-    let get = |key: &str| {
-        settings
-            .iter()
-            .find(|(name, _)| *name == key)
-            .and_then(|(_, value)| *value)
-            .unwrap_or_default()
-    };
+    let get = |key: &str| super::signup_setting(settings, key);
     let read = |key| {
         let raw = get(key);
         if matches!(raw.trim(), "" | "{}" | "null") {

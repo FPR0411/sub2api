@@ -1104,19 +1104,11 @@ fn signup_defaults(
     input: &RegisterRequest,
 ) -> Result<SignupDefaults, Response> {
     let provider_grant = settings.get("auth_source_default_email_grant_on_signup") == Some("true");
-    // Platform limits are snapshotted after commit. Subscription grants are still pending.
-    if settings
-        .get("default_subscriptions")
-        .is_some_and(|value| !matches!(value.trim(), "" | "[]" | "null"))
-        || provider_grant
-            && settings
-                .get("auth_source_default_email_subscriptions")
-                .is_some_and(|value| !matches!(value.trim(), "" | "[]" | "{}" | "null"))
-        || settings.get("promo_code_enabled") == Some("true")
-            && input
-                .promo_code
-                .as_deref()
-                .is_some_and(|code| !code.is_empty())
+    if settings.get("promo_code_enabled") == Some("true")
+        && input
+            .promo_code
+            .as_deref()
+            .is_some_and(|code| !code.is_empty())
         || input
             .aff_code
             .as_deref()
