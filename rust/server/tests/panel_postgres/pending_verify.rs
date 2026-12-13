@@ -6,7 +6,10 @@ const INVALID: &str = "PENDING_AUTH_SESSION_INVALID";
 const UNSUPPORTED: &str = "PENDING_AUTH_COMPLETION_UNSUPPORTED";
 
 async fn send(app: &axum::Router, raw: &str, body: &str) -> Reply {
-    let request = Request::post(SEND)
+    submit(app, SEND, raw, body).await
+}
+async fn submit(app: &axum::Router, path: &str, raw: &str, body: &str) -> Reply {
+    let request = Request::post(path)
         .header("content-type", "application/json")
         .header("cookie", raw)
         .header("x-forwarded-proto", "https")
@@ -321,3 +324,6 @@ async fn changed_candidate_invalidates_the_submitted_choice() {
 
 #[path = "pending_mail.rs"]
 mod mail;
+
+#[path = "pending_create.rs"]
+mod account;

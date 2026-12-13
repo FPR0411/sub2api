@@ -175,6 +175,10 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
             post(auth_http::pending_verify::send),
         )
         .route(
+            "/api/v1/auth/oauth/pending/create-account",
+            post(auth_http::pending_verify::create_account),
+        )
+        .route(
             "/api/v1/auth/oauth/linuxdo/start",
             get(panel::linuxdo_start::login).post(panel::linuxdo_start::login),
         )

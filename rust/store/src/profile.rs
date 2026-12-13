@@ -744,3 +744,11 @@ fn go_trim_space(text: &str) -> &str {
         )
     })
 }
+
+/// Which Go endpoint requested an existing-account suggestion. Neither path
+/// establishes ownership; only send-code requires CAPTCHA before lookup.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PendingAccountAction {
+    SendCode,
+    CreateAccount,
+}

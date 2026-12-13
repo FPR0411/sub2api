@@ -1040,3 +1040,25 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 155 passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Pending OAuth create-account admission and account choice — P3.23i
+
+Parent `0b17be2df4c08bf354d2a8e2493c4bfe90706aba`. One new partial route, `POST /api/v1/auth/oauth/pending/create-account`. Compared Axum method/path sets against the parent, excluding `/readyz` and the static email DELETE specialization: 56 to 57 baseline patterns, no removal. No schema changes.
+
+* Go `aa5d53fe81509314f371d53e3b3aa6495ac88b00`: `backend/internal/server/routes/auth.go:133-138`, `handler/auth_oauth_pending_flow.go:68-79,369-384,1709-1768`, `handler/auth_handler.go:159-164`. `GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local go run target/p323i.go` passed 32 assertions on the extracted request struct, context check, backend gate and handler prefix. The local harness uses standard JSON and stubs for browser/session lookup, responses, users, choice, CAPTCHA and the boundary before registration. Not Gin validation or an end-to-end Go server. Reviewed `frontend/src/views/auth/LinuxDoCallbackView.vue:680-696`; no browser, external provider or real mail run.
+* Axum tests exercise a 10/minute direct-peer budget independent of send-code, a 16 KiB request bound, recognized field types, null strings and six Unicode characters. As with send-code, Rust rejects trailing JSON. Only the two pending cookies and the issuing mock's receipt identify an eligible session. Existing synthetic accounts take the raw choice branch before new-user gates; duplicates conflict. The stored choice is not a verified address, password, invitation, identity or grant. A new synthetic address stops at backend mode, CAPTCHA or 501. No code is consumed.
+* Added a deterministic lock-wait regression: enabling CAPTCHA while send-code waits on an existing address must preserve the live session rather than clear cookies. The SQL guard still applies to send-code. Cross-endpoint contention yields one target and one invalid-context reply.
+* `SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`, disposable PostgreSQL 16.16 `127.0.0.1:55432/sub2api_rust_panel_test`: before and after 306 migrations, 15 prior synthetic users, zero pending sessions, decisions and matching LinuxDo identities. Eight new tests. Suites overlap.
+
+```text
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 pending_verify::account::  # RED: 7 failures, missing route; GREEN: 7 passed
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 captcha_change_cannot  # RED: 404 instead of 503; GREEN: 1 passed
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --include-ignored --test-threads=1 pending_verify::  # 28 passed
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 linuxdo_exchange::userinfo::tests email_binding:: first_bind refresh:: email_verification:: password_registration  # 241 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 286 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 155 passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

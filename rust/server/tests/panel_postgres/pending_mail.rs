@@ -310,3 +310,22 @@ async fn inactive_or_stale_candidate_is_not_an_available_mailbox() {
     denied(&stale, 404, "PENDING_AUTH_SESSION_NOT_FOUND");
     assert!(untouched);
 }
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn captcha_change_cannot_clear_a_live_choice_or_weaken_send_code() {
+    let mock = Mock::new().await;
+    let (b, jar, token, raw) = ready(&mock).await;
+    let email = b.email.clone();
+    let before = version(&b, &token).await;
+    b.f.db.batch_execute("BEGIN").await.unwrap();
+    b.set("turnstile_enabled", "true").await;
+    let (reply, waited) = while_waiting(&b, &token, &raw, &email).await;
+    let unchanged = before == version(&b, &token).await && quiet(&b).await;
+    b.set("turnstile_enabled", "false").await;
+    let retry = send(&b.app, &raw, &input(&email)).await;
+    clean(b, &jar).await;
+    assert!(waited && unchanged);
+    preserved(&reply, 503, "TURNSTILE_NOT_CONFIGURED");
+    raw_status(&retry, &email);
+}

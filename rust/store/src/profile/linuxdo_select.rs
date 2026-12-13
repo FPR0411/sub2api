@@ -3,7 +3,7 @@ use super::{
     Authority, LinuxDoFixtureReceipt, PendingExchange, ProfileError, inspect, read_error,
     submitted_choice,
 };
-use crate::LocalStore;
+use crate::{LocalStore, profile::PendingAccountAction};
 use serde_json::Value;
 
 impl LocalStore {
@@ -17,6 +17,7 @@ impl LocalStore {
         token: &str,
         browser: &str,
         email: &str,
+        action: PendingAccountAction,
         safe: impl FnOnce(&str, &str, &str) -> bool,
     ) -> Result<Option<(LinuxDoFixtureReceipt, Value)>, ProfileError> {
         let Authority::Choice(mut stamp) = receipt.authority else {
@@ -112,6 +113,7 @@ impl LocalStore {
                         &json,
                         &stamp.verify,
                         &stamp.force,
+                        &(action == PendingAccountAction::SendCode),
                     ],
                 )
                 .await

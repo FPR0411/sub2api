@@ -17,19 +17,23 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use std::{net::SocketAddr, sync::Arc};
-use sub2api_store::profile::{PendingExchange, ProfileError};
+use sub2api_store::profile::{PendingAccountAction as Action, PendingExchange, ProfileError};
+use zeroize::Zeroizing;
 
 // Validate every known field, including ignored legacy tokens. Like Go,
 // strings accept null without changing their previous value. No proof from
 // the body can replace either HttpOnly cookie.
-struct Recipient;
+struct Recipient(Action);
 impl<'de> serde::de::Visitor<'de> for Recipient {
     type Value = String;
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a pending verification request")
+        f.write_str("a pending account request")
     }
     fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<String, M::Error> {
         let mut email = String::new();
+        // Discard credential values here. A choice is never a password check.
+        let create = self.0 == Action::CreateAccount;
+        let mut password_len = 0;
         while let Some(key) = map.next_key::<String>()? {
             match key.to_ascii_lowercase().as_str() {
                 "email" => {
@@ -37,26 +41,44 @@ impl<'de> serde::de::Visitor<'de> for Recipient {
                         email = value
                     }
                 }
-                "turnstile_token"
-                | "tencent_captcha_ticket"
-                | "tencent_captcha_randstr"
-                | "pending_auth_token"
-                | "pending_oauth_token" => {
-                    map.next_value::<Option<String>>()?;
+                "password" if create => {
+                    if let Some(value) = map.next_value::<Option<String>>()? {
+                        password_len = Zeroizing::new(value).chars().count();
+                    }
+                }
+                "adopt_display_name" | "adopt_avatar" if create => {
+                    map.next_value::<Option<bool>>()?;
+                }
+                "verify_code" | "invitation_code" | "aff_code" if create => {
+                    drop(Zeroizing::new(map.next_value::<Option<String>>()?));
+                }
+                "pending_auth_token" | "pending_oauth_token" if !create => {
+                    drop(Zeroizing::new(map.next_value::<Option<String>>()?));
+                }
+                "turnstile_token" | "tencent_captcha_ticket" | "tencent_captcha_randstr" => {
+                    drop(Zeroizing::new(map.next_value::<Option<String>>()?));
                 }
                 _ => {
                     map.next_value::<serde::de::IgnoredAny>()?;
                 }
             }
         }
+        if create && password_len < 6 {
+            return Err(serde::de::Error::custom("password requires six characters"));
+        }
         Ok(email)
     }
 }
-fn recipient(bytes: &[u8]) -> Result<String, Response> {
+fn recipient(bytes: &[u8], action: Action) -> Result<String, Response> {
     let mut json = serde_json::Deserializer::from_slice(bytes);
-    let email = serde::Deserializer::deserialize_map(&mut json, Recipient)
+    let email = serde::Deserializer::deserialize_map(&mut json, Recipient(action))
         .and_then(|value| json.end().map(|_| value))
-        .map_err(|_| bad_request("Invalid request: malformed JSON body"))?;
+        .map_err(|_| {
+            bad_request(match action {
+                Action::SendCode => "Invalid request: malformed JSON body",
+                Action::CreateAccount => "Invalid request: invalid pending account fields",
+            })
+        })?;
     if !valid_email(&email) || !valid_address(&email) {
         return Err(bad_request("Invalid request: a valid email is required"));
     }
@@ -96,25 +118,42 @@ async fn capture_transport(
     Smtp::for_capture(&smtp, capture).map_err(email_error)
 }
 
+async fn new_account(panel: &Panel) -> Result<Response, Response> {
+    // Only a new mailbox reaches these gates. Do not consume a code or
+    // report success before the registration transaction is implemented.
+    let settings = registration_settings(panel)?
+        .get_many(&["backend_mode_enabled"])
+        .await
+        .map_err(|_| unavailable())?;
+    if settings.get("backend_mode_enabled") == Some("true") {
+        return Err(failure(
+            StatusCode::FORBIDDEN,
+            "BACKEND_MODE_ADMIN_ONLY",
+            "Backend mode is active. Only admin login is allowed.",
+        ));
+    }
+    check_captcha(panel).await?;
+    Err(unsupported())
+}
+
 async fn handle(
     panel: &Panel,
     mock: Option<&MockExchange>,
     capture: Option<SocketAddr>,
+    action: Action,
     request: Request,
 ) -> Result<Response, Response> {
-    rate(
-        &panel.auth_state,
-        "oauth-pending-send-verify-code",
-        &peer(&request),
-        5,
-        clock()?,
-    )?;
+    let (key, limit) = match action {
+        Action::SendCode => ("oauth-pending-send-verify-code", 5),
+        Action::CreateAccount => ("oauth-pending-create-account", 10),
+    };
+    rate(&panel.auth_state, key, &peer(&request), limit, clock()?)?;
     let secure = bind_cookie::secure(&request);
     let (parts, body) = request.into_parts();
-    let email = recipient(&bounded_body(body).await?)?;
-    // Go's backend-mode middleware allows pending continuations. Do not use
-    // the ordinary password registration gate or its SMTP path here.
-    check_captcha(panel).await?;
+    let email = recipient(&bounded_body(body).await?, action)?;
+    if action == Action::SendCode {
+        check_captcha(panel).await?;
+    }
     let deny = |status| {
         let mut reply = outcome(status);
         oauth_logout::clear_pending(&mut reply, secure);
@@ -139,13 +178,13 @@ async fn handle(
     }
     let mock = mock.ok_or_else(unsupported)?;
     let receipt = mock.receipt(&token).ok_or_else(unsupported)?;
-    if capture.is_some() {
+    if action == Action::SendCode && capture.is_some() {
         check_reserved_email(&email)?;
     }
     let resolve = async || {
         let result = panel
             .store
-            .select_linuxdo_fixture_account(receipt, &token, &browser, &email, |r, n, a| {
+            .select_linuxdo_fixture_account(receipt, &token, &browser, &email, action, |r, n, a| {
                 projection(r, n, a).is_some()
             })
             .await;
@@ -174,7 +213,14 @@ async fn handle(
                     .unwrap_or(PendingExchange::Unavailable);
                 Err(match current {
                     PendingExchange::InvalidRegistration => outcome(current),
-                    PendingExchange::RegistrationContext => deny(PendingExchange::NotFound),
+                    PendingExchange::RegistrationContext => {
+                        // The send-code UPDATE can be vetoed by a CAPTCHA
+                        // change while the browser session itself is valid.
+                        if action == Action::SendCode {
+                            check_captcha(panel).await?;
+                        }
+                        deny(PendingExchange::NotFound)
+                    }
                     PendingExchange::Unsupported => unsupported(),
                     other => deny(other),
                 })
@@ -182,11 +228,14 @@ async fn handle(
             Err(_) => Err(unavailable()),
         }
     };
-    // An existing account does not need SMTP or signup quota. Recheck the
-    // receipt and candidate after reading mail settings before any delivery.
+    // A suggestion needs neither new-user approval nor a working mail server.
     if let Some(choice) = resolve().await? {
         return Ok(choice);
     }
+    if action == Action::CreateAccount {
+        return new_account(panel).await;
+    }
+    // Recheck the receipt and candidate after reading mail settings.
     let smtp = capture_transport(panel, &email, capture.ok_or_else(unsupported)?).await?;
     if let Some(choice) = resolve().await? {
         return Ok(choice);
@@ -206,6 +255,17 @@ async fn handle(
 }
 
 pub(crate) async fn send(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    respond(&state, Action::SendCode, request).await
+}
+
+pub(crate) async fn create_account(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    respond(&state, Action::CreateAccount, request).await
+}
+
+async fn respond(state: &AppState, action: Action, request: Request) -> Response {
     let mock = state
         .linuxdo_mock
         .as_ref()
@@ -215,6 +275,7 @@ pub(crate) async fn send(State(state): State<Arc<AppState>>, request: Request) -
             panel,
             mock,
             state.config.linuxdo_connect.local_mail_capture,
+            action,
             request,
         )
         .await

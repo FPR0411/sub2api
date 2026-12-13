@@ -314,9 +314,13 @@ The pending fixture can return two read-only Vue steps for an unlinked subject. 
 
 The issuing fixture can now deliver a verification code for an unclaimed `@example.invalid` address to its explicitly pinned loopback listener. Existing accounts still return a raw choice. For a new address, SMTP acceptance returns the success envelope and a 60-second countdown. This does not reserve the address, grant ownership, consume the session or enable email in runtime JSON. The router is unchanged (56/743 patterns, 3 focused matches, 53 partial).
 
-### Next slice — P3.23i Pending account creation: admission and existing-account choice
+### Closed slice — P3.23i Pending account creation: admission and existing-account choice
 
-Read `backend/internal/server/routes/auth.go:133-138`, `backend/internal/handler/auth_oauth_pending_flow.go:1709-1794` and the Vue create-account caller. Test the distinct request schema, rate and cookie checks for `POST /api/v1/auth/oauth/pending/create-account`. Reuse the existing normalized lookup and nonterminal transition, not the send-code handler: Go checks existing accounts before the new-user backend-mode and CAPTCHA gates. Do not deliver mail or consume a code during preflight. Keep new-user completion unsupported until proof, invitation, identity, grants, rollback and token publication are covered together. Live providers and browser acceptance remain open.
+`POST /api/v1/auth/oauth/pending/create-account` validates bounded input, then checks the browser and session. It shares the locked existing-account transition with send-code. A choice is not authentication. Only new synthetic mailboxes reach the backend-mode and CAPTCHA checks; actual creation remains unsupported. If CAPTCHA is enabled during an existing-account send-code lock wait, the browser keeps its valid session. Coverage: 57/743 mounted, 3 focused matches, 54 partial, 686 unregistered.
+
+### Next slice — P3.23j Pending creation: registration policy and mailbox proof lifecycle
+
+Follow `backend/internal/service/auth_oauth_email_flow.go:87-151`, `auth_service.go:676-692` and the existing Rust code cache. LinuxDo creation checks registration availability before proof, unlike sending a code. Test missing, expired, failed-delivery and wrong codes; preserve the exact mailbox and finite attempt budget. Design single-use proof handling for concurrent requests and cancellation without returning a successful registration or spending a valid code on a 501. Keep normal completion disabled. Then integrate invitations, alias/domain checks, account and identity writes, grants and token publication with rollback and retry tests. Browser and provider acceptance remain separate gates.
 
 ## Delivery gates
 
