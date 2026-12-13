@@ -24,7 +24,7 @@ impl Source {
 
 // Go parses absent / malformed provider fields as 0 and 5. Only a negative
 // balance or nonpositive concurrency inherits the corresponding global value.
-fn amounts<'a>(
+pub(super) fn amounts<'a>(
     get: impl Fn(&str) -> &'a str,
     balance_key: &str,
     concurrency_key: &str,

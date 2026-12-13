@@ -168,3 +168,11 @@ async fn cancelled_caller_drops_uncommitted_user_and_invitation_claim() {
     assert!(restored(&outer, &email, id).await);
     outer.rollback().await.unwrap();
 }
+
+pub(crate) async fn synthetic_invitation(tx: &Transaction<'_>) -> (String, i64) {
+    let (_, code, id) = seed(tx).await;
+    (code, id)
+}
+pub(crate) fn invitation(code: &str, id: i64) -> Invitation<'_> {
+    Invitation { code, id }
+}

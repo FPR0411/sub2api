@@ -4,7 +4,7 @@ mod domain;
 mod platform_quotas;
 mod promo;
 #[cfg(test)]
-mod staging_tests;
+pub(crate) mod staging_tests;
 mod subscriptions;
 
 pub use promo::PromoStatus;
@@ -441,6 +441,7 @@ pub(crate) async fn lock_email_keys(
 /// Validate before admission. A caller composing a larger transaction must
 /// pass the same bounded input and domain capability as password signup.
 pub(crate) struct CheckedAccount<'a> {
+    source: &'static str,
     input: PasswordRegistration<'a>,
 }
 impl<'a> CheckedAccount<'a> {
@@ -464,7 +465,18 @@ impl<'a> CheckedAccount<'a> {
         {
             return Err(RegistrationError::InvalidInput);
         }
-        Ok(Self { input })
+        Ok(Self {
+            input,
+            source: "email",
+        })
+    }
+    // Keep the alternate constructor private to the store and out of release
+    // builds until the pending proof and commit protocol are connected.
+    #[cfg(test)]
+    pub(crate) fn linuxdo(input: PasswordRegistration<'a>) -> Result<Self, RegistrationError> {
+        let mut checked = Self::new(input)?;
+        checked.source = "linuxdo";
+        Ok(checked)
     }
 }
 
@@ -518,17 +530,21 @@ pub(crate) async fn stage_account(
         return Err(RegistrationError::ExistingEmail);
     }
     let (keys, values): (Vec<_>, Vec<_>) = input.settings.iter().copied().unzip();
+    // Pending OAuth records activity only after successful completion.
     let row = tx.query_opt(
         "INSERT INTO public.users (email,password_hash,role,status,balance,concurrency,rpm_limit,
                                   signup_source,last_login_at,last_active_at)
-         SELECT $1,$2,'user','active',$3::text::numeric,$4,$5,'email',statement_timestamp(),statement_timestamp()
+         SELECT $1,$2,'user','active',$3::text::numeric,$4,$5,$8::text,
+                CASE WHEN $8::text='email' THEN statement_timestamp() END,
+                CASE WHEN $8::text='email' THEN statement_timestamp() END
          WHERE NOT EXISTS (
              SELECT 1 FROM unnest($6::text[],$7::text[]) AS expected(key,value)
              LEFT JOIN public.settings actual ON actual.key=expected.key
              WHERE actual.value IS DISTINCT FROM expected.value
          )
          ON CONFLICT (email) WHERE deleted_at IS NULL DO NOTHING RETURNING id",
-        &[&input.email, &input.password_hash, &input.balance, &input.concurrency, &input.rpm_limit, &keys, &values],
+        &[&input.email, &input.password_hash, &input.balance, &input.concurrency,
+          &input.rpm_limit, &keys, &values, &checked.source],
     ).await.map_err(database_error)?;
     let Some(row) = row else {
         let exists = existing_inbox(tx, &normalized, &inbox, None).await?;

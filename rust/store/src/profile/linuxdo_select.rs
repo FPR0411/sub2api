@@ -20,6 +20,7 @@ struct CreationRequest<'a> {
 // The original pending row is locked for the lifetime of this transaction.
 // A successful preflight in a different transaction is never a substitute.
 struct LockedCreation<'t, 'db> {
+    request: &'t CreationRequest<'t>,
     tx: &'t Transaction<'db>,
     fields: Value,
     display_name: String,
@@ -62,7 +63,7 @@ impl<'a> CreationRequest<'a> {
         })
     }
     async fn lock<'t, 'db>(
-        &self,
+        &'t self,
         tx: &'t Transaction<'db>,
         safe: impl FnOnce(&str, &str, &str) -> bool,
     ) -> Result<LockedCreation<'t, 'db>, ProfileError> {
@@ -108,6 +109,7 @@ impl<'a> CreationRequest<'a> {
             return Err(ProfileError::Missing);
         }
         Ok(LockedCreation {
+            request: self,
             tx,
             fields,
             display_name,
@@ -133,14 +135,14 @@ impl LocalStore {
         let request = CreationRequest::new(receipt, token, browser, email)?;
         self.identity_write(async move |tx| {
             let LockedCreation {
+                request: original,
                 tx,
                 mut fields,
                 display_name,
                 avatar,
             } = request.lock(tx, safe).await?;
-            let CreationRequest {
-                mut stamp, email, ..
-            } = request;
+            let mut stamp = original.stamp;
+            let email = original.email;
             let rows = tx
                 .query(
                     "SELECT id,xmin::text::bigint, status='active' AND email=$1
@@ -207,3 +209,8 @@ impl LocalStore {
 #[cfg(test)]
 #[path = "linuxdo_creation_tests.rs"]
 mod creation_tests;
+
+// No release entry point until the proof, token and post-commit protocol exists.
+#[cfg(test)]
+#[path = "linuxdo_signup.rs"]
+mod signup;

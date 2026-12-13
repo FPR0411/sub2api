@@ -174,15 +174,7 @@ async fn bind(
     name: Option<&str>,
     avatar: Option<&str>,
 ) -> Result<(), ProfileError> {
-    // Overlay only fields explicitly selected from the locked provider claims.
-    let mut edits = serde_json::Map::new();
-    if let Some(value) = name {
-        edits.insert("display_name".into(), value.into());
-    }
-    if let Some(url) = avatar {
-        edits.insert("avatar_url".into(), url.into());
-    }
-    let edits = serde_json::Value::Object(edits).to_string();
+    let edits = metadata_edits(name, avatar);
     // The provider triple is unique. Resolve concurrent claims through that
     // index; never transfer a foreign identity (including a soft-deleted owner).
     let row = tx
@@ -203,6 +195,27 @@ async fn bind(
         .await
         .map_err(read_error)?
         .ok_or(ProfileError::IdentityConflict)?;
+    record(tx, session, target, name, avatar, &row).await
+}
+fn metadata_edits(name: Option<&str>, avatar: Option<&str>) -> String {
+    // Overlay only fields explicitly selected from the locked provider claims.
+    let mut edits = serde_json::Map::new();
+    if let Some(value) = name {
+        edits.insert("display_name".into(), value.into());
+    }
+    if let Some(url) = avatar {
+        edits.insert("avatar_url".into(), url.into());
+    }
+    serde_json::Value::Object(edits).to_string()
+}
+async fn record(
+    tx: &Transaction<'_>,
+    session: i64,
+    target: i64,
+    name: Option<&str>,
+    avatar: Option<&str>,
+    row: &tokio_postgres::Row,
+) -> Result<(), ProfileError> {
     let identity: i64 = row.try_get(0).map_err(read_error)?;
     // The selected fields can put even a fresh identity over the cap.
     if !row.try_get::<_, bool>(1).map_err(read_error)? {
@@ -242,4 +255,40 @@ async fn bind(
         return Err(ProfileError::IdentityConflict);
     }
     Ok(())
+}
+
+impl Selected<'_> {
+    // Signup has no target on the pending row. Only the freshly staged ID
+    // is eligible. No upsert or transfer, even for soft-deleted owners.
+    #[cfg(test)]
+    pub(super) async fn insert_signup_identity(
+        &self,
+        tx: &Transaction<'_>,
+        receipt: LinuxDoFixtureReceipt,
+        user: i64,
+    ) -> Result<(), ProfileError> {
+        let name = self.name.as_deref();
+        let edits = metadata_edits(name, self.avatar);
+        let row = tx
+            .query_opt(
+                "INSERT INTO public.auth_identities AS i
+                (user_id,provider_type,provider_key,provider_subject,metadata)
+             SELECT u.id,s.provider_type,s.provider_key,s.provider_subject,
+                    s.upstream_identity_claims || $3::text::jsonb
+             FROM public.pending_auth_sessions s JOIN public.users u ON u.id=$2
+             WHERE s.id=$1 AND s.xmin::text::bigint=$4 AND s.target_user_id IS NULL
+               AND s.intent='login' AND s.provider_type='linuxdo' AND s.provider_key='linuxdo'
+               AND s.provider_subject=s.upstream_identity_claims->>'subject'
+               AND s.consumed_at IS NULL AND s.expires_at>=statement_timestamp()
+               AND s.completion_code_expires_at IS NULL AND u.signup_source='linuxdo'
+               AND octet_length(s.upstream_identity_claims::text)<=65536
+             ON CONFLICT (provider_type,provider_key,provider_subject) DO NOTHING
+             RETURNING i.id,octet_length(i.metadata::text)<=65536",
+                &[&receipt.session, &user, &edits, &receipt.session_version],
+            )
+            .await
+            .map_err(read_error)?
+            .ok_or(ProfileError::IdentityConflict)?;
+        record(tx, receipt.session, user, name, self.avatar, &row).await
+    }
 }

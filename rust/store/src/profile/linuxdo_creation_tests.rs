@@ -37,6 +37,9 @@ struct Session {
 }
 impl Session {
     async fn issue(tx: &Transaction<'_>) -> Self {
+        Self::with_avatar(tx, "").await
+    }
+    async fn with_avatar(tx: &Transaction<'_>, avatar: &str) -> Self {
         crate::registration::configure_transaction(tx, Duration::from_secs(5))
             .await
             .unwrap();
@@ -56,7 +59,7 @@ impl Session {
         let token = format!("{n:048x}");
         let browser = format!("{n:043x}");
         let claims = json!({"subject":format!("guard-{n}"),"email":format!("linuxdo-guard-{n}@linuxdo-connect.invalid"),
-            "username":"guard", "suggested_display_name":"Local", "suggested_avatar_url":""});
+            "username":"guard", "suggested_display_name":"Local", "suggested_avatar_url":avatar});
         let receipt = PreparedSession::new(PendingLinuxDoFixture {
             intent: LinuxDoFixtureIntent::Login,
             token: &token,
@@ -186,3 +189,6 @@ async fn storage_guard_requires_one_nonempty_synthetic_mailbox_even_without_http
     tx.rollback().await.unwrap();
     assert!(rejected, "store accepted malformed fixture mailbox");
 }
+
+#[path = "linuxdo_signup_tests.rs"]
+mod signup_tests;

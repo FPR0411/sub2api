@@ -1147,3 +1147,25 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 158 passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## LinuxDo signup staging, not a release endpoint — P3.23l.3
+
+Parent `3cec7ade4e9e7a84735f85d97ae3de9e17420cf7`. Seven new rollback-only PostgreSQL tests. The signup composition, alternate source constructor and insert-only identity path are under `cfg(test)`; release builds include the shared registration and adoption refactor, not a way to complete signup. No Go, Vue, schema, route, SMTP or live provider change.
+
+* RED against `stage_account`: both grants incorrectly recorded `email`, a conflicting provider claim was ignored, and an existing adoption decision was not rejected. GREEN: a locked original receipt supplies the mailbox and provider claims, the inserted user supplies the only binding target, the provider triple is insert-only, and selecting a name or avatar only copies the checked suggestion. Tested LinuxDo balance/concurrency (7.75/8), disabled-provider global fallback (1.25/3) despite a separate email grant, and no extra first-bind grant. A same-transaction claim injected after the guard simulates a competing owner; this is not a two-client race measurement. The late-decision case observes the user, spent invitation and identity before savepoint rollback and checks restoration afterwards.
+* The next RED exposed accepting admin-only mode after the guard and omitting a required invitation. The fix checks eight switch changes, including three CAPTCHA providers, and snapshots the expected values for the conditional insert and post-claim check. The final RED caught premature activity timestamps on the avatar-only path. That case also checks provider -1/0 fallback and no invitation when disabled. Pending signup leaves login/activity null. Email registration retains its previous timestamps. This stage does not commit, consume a proof, publish credentials, implement all signup effects or prove end-to-end completion.
+* Go reference `aa5d53fe81509314f371d53e3b3aa6495ac88b00`: `auth_oauth_email_flow.go:148-183`, `user_repo.go:153-155`, `auth_oauth_pending_flow.go:1165-1273,1835` (override new user, force bind, no first-bind defaults). `GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local go run target/p323l3.go` passed 45 checks on extracted `ResolveAuthSourceGrantSettings`, `authSourceSignupSettings` and `mergeProviderDefaultGrantSettings` with stub setting readers. The Go harness includes subscription selection and read errors, not Rust parity for those cases.
+* PostgreSQL 16.16, `127.0.0.1:55432`, `sub2api_rust_panel_test`, 306 migrations, `SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`. Final check: no staged users, matching fixture identities, pending sessions, adoption decisions or redeem codes. Count of pre-existing panel users remained 15. Suites overlap.
+
+```text
+cargo test -p sub2api-store --offline --locked --lib -- --ignored --test-threads=1 signup_tests::  # RED 4 failed, GREEN 4 passed; expanded RED 4 passed / 2 failed, GREEN 6 passed
+cargo test -p sub2api-store --offline --locked --lib -- --ignored --test-threads=1 signup_tests::avatar_only  # RED 1 failed on timestamps
+cargo test -p sub2api-store --offline --locked --lib -- --ignored --test-threads=1 creation_tests:: registration::staging_tests::  # GREEN 13 passed
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 linuxdo_exchange::userinfo::tests email_binding:: invitations:: first_bind refresh:: email_verification:: password_registration  # 284 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 304 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 158 passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

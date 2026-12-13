@@ -334,11 +334,15 @@ The pinned LinuxDo fixture validates invitations only after proof. A duplicate i
 
 `PreparedSession` separates the validated fixture input from issuance on a caller-owned transaction. `CreationRequest::lock` validates the original unlinked receipt, browser, row version, policy stamp, ownership and projection under the session lock. The pending endpoint repeats this check after successful invitation and address preflight, then rechecks backend mode, CAPTCHA and registration before 501. The issuer, locked receipt, staged email account and once-only session consumption ran together in a rollback-only store test. This is not an HTTP account creation or provider binding. Coverage remains 57/743 (3 focused matches, 54 partial, 686 unregistered).
 
-### Next slice — P3.23l.3 LinuxDo-specific signup source and identity write
+### Closed slice — P3.23l.3 LinuxDo signup staging in rollback-only tests
 
-Implement the provider-specific store step under the same locked transaction, with rollback tests before exposing success. Use `rust/store/src/profile/linuxdo_select.rs`, `linuxdo_creation_tests.rs`, `linuxdo_confirm.rs` and `registration::stage_account`. The existing bind helper requires a target; signup starts without one. Never accept a target, provider, grant or profile from untrusted fields. Check the original exact provider subject and deadlines again after waits. Reject conflicts without transferring identity, spending an invitation or leaving a user. Do not run a first-bind grant as a second signup grant.
+`profile/linuxdo_signup.rs` composes locked receipt, provider balance and concurrency, invitation claim, insert-only provider identity and independent name/avatar adoption. The ID comes from the staged mailbox user, never the browser. Signup does not award first-bind credit or mark a successful login. The new constructor, composition and identity insert are **test-build only** until the proof and commit protocol is ready. Ordinary registration still uses the email source. The pending HTTP path still stops at 501 after successful preflight. No change to the 57/743 mounted patterns (3 focused matches, 54 partial, 686 unregistered).
 
-Compare `backend/internal/service/auth_oauth_email_flow.go:148-183,274-351` and `backend/internal/handler/auth_oauth_pending_flow.go:1796-1893`. Remaining gates: source defaults and adoption, signup effects, session consumption, bounded password hashing, reserved refresh and proof finalization, response after confirmed commit, then pending bind-login. Do not replay uncertain writes.
+### Next slice — P3.23l.4 Complete the guarded store transaction
+
+Drive a single outer transaction from `CreationRequest::lock` through `stage_signup`, reversible credential preparation and final `pending_logout::consume_locked`. Reject duplicate consumption, stale policy after identity waits, lost or expired proof, cancellation, failed preparation and late conflicts with full rollback. Recheck the address-policy snapshot and domain capability; the current stage checks core switches and grant amounts only. Keep the new path unreachable from HTTP until verified. Never retry uncertain writes. Review the test gates in `registration.rs`, `linuxdo_select.rs` and `linuxdo_confirm.rs` together before lifting them.
+
+Compare `backend/internal/service/auth_oauth_email_flow.go:148-183,274-351` and `backend/internal/handler/auth_oauth_pending_flow.go:1796-1893`. Still pending: LinuxDo subscriptions and platform quotas rather than email overrides, affiliate/promo and successful login activity, bounded password hashing, proof/refresh publication after confirmed commit, response and pending bind-login. No production provider or SMTP calls.
 
 ## Delivery gates
 
