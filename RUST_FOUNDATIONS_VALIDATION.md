@@ -1016,3 +1016,27 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 154 passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Pending OAuth verification: new synthetic mailbox delivery — P3.23h
+
+Parent `e6725ac6ea65f25418c5ee7cb2014a3971f057ee`. Existing partial `POST /api/v1/auth/oauth/pending/send-verify-code`, no router or schema change.
+
+* Go `aa5d53fe81509314f371d53e3b3aa6495ac88b00`: `backend/internal/service/auth_oauth_email_flow.go:31-58`, `auth_service.go:1234-1272,1428-1434`, `registration_email_policy.go:49-75`, `email_service.go:328-355`; `backend/internal/handler/auth_oauth_pending_flow.go:593-617`. `GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local go run target/p323h.go` passed 52 assertions on extracted service logic with mock settings, users, mail transport and a two-label domain substitute for public suffix resolution. Not Go HTTP, Redis or real SMTP. No browser or external provider run.
+* The additional `#[serde(skip)] local_mail_capture` defaults to None. Tests pin their own `127.0.0.1` listener (port >=1024) and require the disposable pending fixture. SMTP settings cannot change the destination; no authentication or TLS, sender `sender@example.invalid`. Only an unclaimed synthetic address on a live untargeted creation receipt can reach delivery. Reserved domains, blacklist and suffix/domain limits apply independently of the ordinary password registration switch. A newly existing account can still take the raw choice branch without a working mail server.
+* After policy reads, recheck the session and candidate, then CAPTCHA. SMTP never holds the transaction. As with Go, sending does not reserve the mailbox; future creation must check ownership and quota again. Reuse the bounded process-local mailbox cache and two send slots, 3-second timeout, 60-second cooldown and 15-minute code lifetime. Failure after issuance retains cooldown but not a usable code. Only SMTP acceptance returns success. No pending write, consumption, grant or token on delivery.
+* Local PostgreSQL 16.16 `127.0.0.1:55432/sub2api_rust_panel_test`, `SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`. Before and after: 306 migrations, 15 prior synthetic users, zero pending sessions, decisions and matching LinuxDo identities. Counts overlap; ten new tests include one ordinary config check and nine opted-in tests.
+
+```text
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 pending_verify::mail::
+# RED: four unexpected 501s; GREEN: 4 passed with the listener explicitly pinned.
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --include-ignored --test-threads=1 pending_verify::mail::
+# Expanded RED: 9 passed, 1 failed (wrong 503 reason when CAPTCHA enabled during a pending-row wait).
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --include-ignored --test-threads=1 pending_verify::  # GREEN: 20 passed including all 10 mail tests
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 linuxdo_exchange::userinfo::tests email_binding:: first_bind refresh:: email_verification:: password_registration  # 233 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 278 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 155 passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

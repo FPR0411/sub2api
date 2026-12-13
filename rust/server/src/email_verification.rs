@@ -285,6 +285,20 @@ impl Smtp {
         })
     }
 
+    pub(super) fn for_capture(
+        values: &sub2api_store::settings::SettingsValues,
+        capture: SocketAddr,
+    ) -> Result<Self, EmailError> {
+        let smtp = Self::from_settings(values)?;
+        if smtp.endpoint != capture
+            || smtp.from != "sender@example.invalid"
+            || values.get("smtp_use_tls") != Some("false")
+        {
+            return Err(EmailError::Unconfigured);
+        }
+        Ok(smtp)
+    }
+
     async fn deliver(&self, to: &str, code: &[u8; 6]) -> Result<(), EmailError> {
         let stream = TcpStream::connect(self.endpoint)
             .await

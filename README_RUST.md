@@ -62,7 +62,9 @@ Vue 实际调用的 `POST /api/v1/auth/oauth/bind-token` 已接入。通过鉴�
 
 隔离测试中，未绑定的 LinuxDo 账号如果匹配到唯一的合成测试邮箱，交换接口返回 `choose_account_action_required`；如果没有匹配且要求验证或补填邮箱，则返回 `create_account_required`。同一邮箱匹配多个账号时报冲突。这两个步骤只提示前端显示哪个页面，不证明账号归属。即使提交了昵称和头像选择，也不会注册、绑定、签发令牌或消费会话。
 
-`POST /api/v1/auth/oauth/pending/send-verify-code` 目前只支持隔离测试中的已有邮箱分支。每个直连 IP 在单进程内每分钟最多请求 5 次。用户在创建账号页提交的邮箱如果匹配唯一的活跃测试账号，接口直接返回 `auth_result: pending_session` 和账号选择状态，不发邮件，不代表邮箱已验证。新邮箱发码仍返回 `501`，不会假报发送成功。
+`POST /api/v1/auth/oauth/pending/send-verify-code` 在单进程内每个直连 IP 每分钟最多请求 5 次。在隔离测试中，邮箱匹配唯一活跃测试账号时，接口直接返回 `auth_result: pending_session` 和账号选择状态，不发邮件。
+
+只有测试代码显式指定本机 SMTP 收件器后，才能向新的 `@example.invalid` 测试邮箱发码。常规 JSON 配置不能开启此功能。接口会检查邮箱黑名单、域名白名单和配额，收件器接受邮件后才返回 `data.countdown: 60`。发码不代表邮箱已验证，也不会创建账号或消费会话。
 
 对于同一模拟实例为已绑定账号签发的 LinuxDo 登录会话，交换时会只读复查浏览器、有效期、账号状态、后端模式和绑定归属。账号状态必须严格为 `active`，后端模式仅允许 `admin`。登录回执与数据库记录不一致时拒绝继续，不会转入绑定流程。仅开启待授权会话测试时，复查通过仍返回 `501`。
 

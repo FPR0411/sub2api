@@ -932,11 +932,13 @@ pub(super) async fn send_verification_code(
         return unavailable();
     };
     match send_registration_code(panel, request).await {
-        Ok(()) => {
-            success(json!({"message":"Verification code sent successfully","countdown":COOLDOWN}))
-        }
+        Ok(()) => verification_sent(),
         Err(response) => response,
     }
+}
+
+fn verification_sent() -> Response {
+    success(json!({"message":"Verification code sent successfully","countdown":COOLDOWN}))
 }
 
 async fn send_registration_code(panel: &Panel, request: Request) -> Result<(), Response> {
@@ -1087,6 +1089,16 @@ async fn check_registration_address(
     {
         return Err(registration_error(RegistrationError::ExistingEmail));
     }
+    check_registration_quota(panel, settings, email).await
+}
+
+// Pending OAuth first looks up the exact normalized address to distinguish a
+// choice response. It shares policy, not password registration's alias gate.
+async fn check_registration_quota(
+    panel: &Panel,
+    settings: &SettingsValues,
+    email: &str,
+) -> Result<Option<DomainQuota>, Response> {
     let Some(whitelist) = unmet_suffix_allowlist(settings, email)? else {
         return Ok(None);
     };

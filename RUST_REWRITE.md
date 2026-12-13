@@ -310,9 +310,13 @@ The pending fixture can return two read-only Vue steps for an unlinked subject. 
 
 `POST /api/v1/auth/oauth/pending/send-verify-code` checks rate, JSON, CAPTCHA settings, browser and registration context. Only the issuing LinuxDo fixture can select an existing account. A locked transition preserves the original deadline and publishes a new choice-only receipt after commit. This returns Go's top-level pending status, not a countdown or proof. The following exchange uses the normal envelope and checks the selected account version. 56/743 patterns mounted (3 focused matches, 53 partial, 687 unregistered).
 
-### Next slice — P3.23h Pending verification: local delivery to a new synthetic mailbox
+### Closed slice — P3.23h Pending verification: local delivery to a new synthetic mailbox
 
-Compare `backend/internal/service/auth_oauth_email_flow.go:31-58` with the registration quota and verification code paths. Reuse the browser and intent gates, check reserved domains and quota, and use only isolated loopback capture. No ordinary registration switch or outbound provider. Test mock acceptance, cooldown, failures and races with a newly existing address; verify the normal success envelope with countdown, not a pending status. Do not hold DB locks over SMTP. Then address proof, registration, invitation, bind-login and direct signup separately. Browser behavior is still unverified.
+The issuing fixture can now deliver a verification code for an unclaimed `@example.invalid` address to its explicitly pinned loopback listener. Existing accounts still return a raw choice. For a new address, SMTP acceptance returns the success envelope and a 60-second countdown. This does not reserve the address, grant ownership, consume the session or enable email in runtime JSON. The router is unchanged (56/743 patterns, 3 focused matches, 53 partial).
+
+### Next slice — P3.23i Pending account creation: admission and existing-account choice
+
+Read `backend/internal/server/routes/auth.go:133-138`, `backend/internal/handler/auth_oauth_pending_flow.go:1709-1794` and the Vue create-account caller. Test the distinct request schema, rate and cookie checks for `POST /api/v1/auth/oauth/pending/create-account`. Reuse the existing normalized lookup and nonterminal transition, not the send-code handler: Go checks existing accounts before the new-user backend-mode and CAPTCHA gates. Do not deliver mail or consume a code during preflight. Keep new-user completion unsupported until proof, invitation, identity, grants, rollback and token publication are covered together. Live providers and browser acceptance remain open.
 
 ## Delivery gates
 

@@ -38,6 +38,10 @@ pub struct LinuxDoConnect {
     /// Separate opt-in for completing synthetic logins in integration tests only.
     #[serde(skip)]
     pub local_login_fixture: bool,
+    /// An in-process test may pin the ephemeral listener it owns. No runtime
+    /// JSON or database setting can opt a pending session into email delivery.
+    #[serde(skip)]
+    pub local_mail_capture: Option<SocketAddr>,
 }
 const LINUXDO_AUTHORIZE: &str = "https://connect.linux.do/oauth2/authorize";
 impl Default for LinuxDoConnect {
@@ -50,6 +54,7 @@ impl Default for LinuxDoConnect {
             local_userinfo_mock: false,
             local_pending_fixture: false,
             local_login_fixture: false,
+            local_mail_capture: None,
         }
     }
 }
@@ -216,6 +221,15 @@ impl RuntimeConfig {
         if self.linuxdo_connect.local_login_fixture && !self.linuxdo_connect.local_pending_fixture {
             return Err(ConfigError(
                 "LinuxDo login fixture requires the pending fixture",
+            ));
+        }
+        if let Some(capture) = self.linuxdo_connect.local_mail_capture
+            && (!self.linuxdo_connect.local_pending_fixture
+                || capture.ip() != std::net::Ipv4Addr::LOCALHOST
+                || capture.port() < 1024)
+        {
+            return Err(ConfigError(
+                "LinuxDo mail capture requires a pending fixture and a loopback test port",
             ));
         }
         if self.linuxdo_connect.local_pending_fixture {

@@ -1,4 +1,4 @@
-//! Existing synthetic mailbox only: no SMTP, credential issuance or binding.
+//! Resolve a synthetic mailbox without SMTP, credential issuance or binding.
 use super::{
     Authority, LinuxDoFixtureReceipt, PendingExchange, ProfileError, inspect, read_error,
     submitted_choice,
@@ -7,6 +7,8 @@ use crate::LocalStore;
 use serde_json::Value;
 
 impl LocalStore {
+    /// Only a valid creation receipt and zero normalized matches return None.
+    /// Missing, inactive and unsupported records are never mail eligibility.
     /// Return the successor receipt only after a confirmed commit. An uncertain
     /// outcome leaves the old receipt pinned to its original row version.
     pub async fn select_linuxdo_fixture_account(
@@ -16,7 +18,7 @@ impl LocalStore {
         browser: &str,
         email: &str,
         safe: impl FnOnce(&str, &str, &str) -> bool,
-    ) -> Result<(LinuxDoFixtureReceipt, Value), ProfileError> {
+    ) -> Result<Option<(LinuxDoFixtureReceipt, Value)>, ProfileError> {
         let Authority::Choice(mut stamp) = receipt.authority else {
             return Err(ProfileError::Missing);
         };
@@ -80,7 +82,8 @@ impl LocalStore {
                 .await
                 .map_err(read_error)?;
             let candidate = match rows.as_slice() {
-                [] => return Err(ProfileError::Missing),
+                [] if receipt.live() => return Ok(None),
+                [] => return Err(ProfileError::CredentialsChanged),
                 [user] => user,
                 _ => return Err(ProfileError::AmbiguousEmail),
             };
@@ -124,7 +127,7 @@ impl LocalStore {
                 authority: Authority::Choice(stamp),
                 ..receipt
             };
-            Ok((next, fields))
+            Ok(Some((next, fields)))
         })
         .await
     }

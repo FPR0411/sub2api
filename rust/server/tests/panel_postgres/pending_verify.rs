@@ -318,3 +318,6 @@ async fn changed_candidate_invalidates_the_submitted_choice() {
     assert_eq!(before, after);
     denied(&exchange, 404, "PENDING_AUTH_SESSION_NOT_FOUND");
 }
+
+#[path = "pending_mail.rs"]
+mod mail;
