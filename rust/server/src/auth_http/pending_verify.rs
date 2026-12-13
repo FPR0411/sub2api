@@ -26,6 +26,7 @@ use zeroize::Zeroizing;
 struct Submission {
     email: String,
     code: Zeroizing<String>,
+    invitation: Zeroizing<String>,
 }
 struct Recipient(Action);
 impl<'de> serde::de::Visitor<'de> for Recipient {
@@ -36,6 +37,7 @@ impl<'de> serde::de::Visitor<'de> for Recipient {
     fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Submission, M::Error> {
         let mut email = String::new();
         let mut code = Zeroizing::new(String::new());
+        let mut invitation = Zeroizing::new(String::new());
         // A choice is never a password check.
         let create = self.0 == Action::CreateAccount;
         let mut password_len = 0;
@@ -59,7 +61,12 @@ impl<'de> serde::de::Visitor<'de> for Recipient {
                         code = Zeroizing::new(value);
                     }
                 }
-                "invitation_code" | "aff_code" if create => {
+                "invitation_code" if create => {
+                    if let Some(value) = map.next_value::<Option<String>>()? {
+                        invitation = Zeroizing::new(value);
+                    }
+                }
+                "aff_code" if create => {
                     drop(Zeroizing::new(map.next_value::<Option<String>>()?));
                 }
                 "pending_auth_token" | "pending_oauth_token" if !create => {
@@ -76,7 +83,11 @@ impl<'de> serde::de::Visitor<'de> for Recipient {
         if create && password_len < 6 {
             return Err(serde::de::Error::custom("password requires six characters"));
         }
-        Ok(Submission { email, code })
+        Ok(Submission {
+            email,
+            code,
+            invitation,
+        })
     }
 }
 fn recipient(bytes: &[u8], action: Action) -> Result<Submission, Response> {
@@ -158,7 +169,11 @@ async fn check_new_account(
     super::check_registration_open(&policy, email)
 }
 
-fn check_proof(panel: &Panel, email: &str, code: &str) -> Result<Response, Response> {
+fn reserve_proof<'a>(
+    panel: &'a Panel,
+    email: &str,
+    code: &str,
+) -> Result<crate::email_verification::MailboxProof<'a>, Response> {
     let code = code.trim();
     if code.is_empty() {
         return Err(failure(
@@ -167,12 +182,10 @@ fn check_proof(panel: &Panel, email: &str, code: &str) -> Result<Response, Respo
             "email verification is required",
         ));
     }
-    // No registration transaction yet. Never consume on this 501.
-    let _proof = panel
+    panel
         .email_verification
         .reserve_mailbox(email, code, clock()?)
-        .map_err(email_error)?;
-    Err(unsupported())
+        .map_err(email_error)
 }
 
 async fn handle(
@@ -189,7 +202,11 @@ async fn handle(
     rate(&panel.auth_state, key, &peer(&request), limit, clock()?)?;
     let secure = bind_cookie::secure(&request);
     let (parts, body) = request.into_parts();
-    let Submission { email, code } = recipient(&bounded_body(body).await?, action)?;
+    let Submission {
+        email,
+        code,
+        invitation,
+    } = recipient(&bounded_body(body).await?, action)?;
     if action == Action::SendCode {
         check_captcha(panel).await?;
     }
@@ -288,7 +305,35 @@ async fn handle(
         if !receipt.live() {
             return Err(deny(PendingExchange::NotFound));
         }
-        return check_proof(panel, &email, &code);
+        // In contrast to password registration, OAuth requires proof before
+        // even reporting whether an invitation is needed. On every exit the
+        // reservation is released; no signup transaction is implemented yet.
+        let _proof = reserve_proof(panel, &email, &code)?;
+        let repository = registration_settings(panel)?;
+        let settings = repository
+            .get_many(&["invitation_code_enabled"])
+            .await
+            .map_err(|_| unavailable())?;
+        let _invitation =
+            super::registration_invitation(panel, &settings, Some(invitation.trim())).await?;
+        if panel
+            .store
+            .registration_email_exists(&email)
+            .await
+            .map_err(super::registration_error)?
+        {
+            // Go retries an exact normalized lookup on ErrEmailExists. A
+            // plus alias alone is not a candidate and maps to ErrUserNotFound.
+            return resolve()
+                .await?
+                .ok_or_else(|| failure(StatusCode::NOT_FOUND, "USER_NOT_FOUND", "user not found"));
+        }
+        let policy = repository
+            .get_many(REGISTRATION_ADDRESS_SETTINGS)
+            .await
+            .map_err(|_| unavailable())?;
+        check_registration_quota(panel, &policy, &email).await?;
+        return Err(unsupported());
     }
     let smtp = capture_transport(panel, &email, capture.ok_or_else(unsupported)?).await?;
     // Settings reads could have raced another choice or CAPTCHA change.

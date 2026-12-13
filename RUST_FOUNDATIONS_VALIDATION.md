@@ -1084,3 +1084,22 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 158 passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Pending OAuth invitation and address eligibility — P3.23k
+
+Parent `0296f234b3dce4c66f6edcf4c0c0b7d115e293f5`. Only the LinuxDo pending fixture with pinned local mail capture can reach this preflight. No new route, schema or live provider. Go, Vue and LICENSE unchanged.
+
+* Compared baseline `aa5d53fe81509314f371d53e3b3aa6495ac88b00`, `backend/internal/service/auth_oauth_email_flow.go:61-82,129-145`, `redeem_code.go:32-48`, `registration_email_alias.go:35-142` and `backend/internal/handler/auth_oauth_pending_flow.go:760-779,1777-1794`. `GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local go run target/p323k.go` passed 47 checks using extracted Go registration prefix, invitation validation, expiry and alias logic. Settings, repository, verification and quota dependencies were stubbed. Not a full server or browser run.
+* Four initial HTTP failures (501 instead of 400, 404 or 200), then four passed. OAuth trims the code and checks after mailbox proof; password registration retains its own input and order. Tested required, blank, unknown, wrong-type, used, expired by status or deadline, available and disabled invitations. Rechecked blacklist, suffix and quota after delivery. Exact-owner lookup after duplicate inbox discovery matches Go's 404 `USER_NOT_FOUND` for alias alone. Operational database failures remain unavailable rather than being reported as an invalid invitation.
+* Two tests observed a blocked read via PostgreSQL lock metadata in the isolated DB. One committed an exact owner before resuming and got a choice; another cancelled the request while a competitor was denied, then successfully retried preflight to 501. No invitation consumption or new account. PostgreSQL 16.16, numeric loopback port 55432, `sub2api_rust_panel_test`, 306 migrations; before/after: 15 prior synthetic users, zero pending sessions, adoption decisions, matching LinuxDo identities and redeem codes. `SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`; suites overlap.
+
+```text
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 pending_verify::mail::proof::eligibility::  # RED 4 failed, GREEN 4 passed, expanded 5 passed
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 linuxdo_exchange::userinfo::tests email_binding:: invitations:: first_bind refresh:: email_verification:: password_registration  # 276 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 296 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 158 passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

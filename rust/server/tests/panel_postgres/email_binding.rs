@@ -28,6 +28,7 @@ const BLOCKED: &str = "registration_email_blacklist";
 const SETTINGS: &[(&str, &str)] = &[
     ("backend_mode_enabled", "false"),
     ("registration_enabled", "false"),
+    ("invitation_code_enabled", "false"),
     ("linuxdo_connect_enabled", "false"),
     ("linuxdo_connect_client_id", ""),
     ("linuxdo_connect_client_secret", ""),

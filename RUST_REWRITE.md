@@ -322,9 +322,15 @@ The issuing fixture can now deliver a verification code for an unclaimed `@examp
 
 With the LinuxDo mail fixture pinned, creation requires open registration and exact-mailbox proof even if only forced third-party email is enabled. Failed attempts are shared across consumers. A valid code can have only one holder. Cancellation and the current 501 release it without resetting its age or failures; normal mailbox consumers still spend it once. No account, pending-session proof or token is written. Router coverage remains 57/743 (3 focused matches, 54 partial, 686 unregistered).
 
-### Next slice — P3.23k Pending creation: invitation and address eligibility
+### Closed slice — P3.23k Pending creation: invitation and address eligibility
 
-Compare `backend/internal/service/auth_oauth_email_flow.go:61-82,129-151` with the existing Rust invitation lookup, alias duplicate and domain quota checks. Unlike password signup, validate invitations only after mailbox proof. Exercise missing, invalid, used and available synthetic invitations, disabled policy, alias collisions and an owner appearing during preflight. Keep the hold bounded and release it on cancellation or unsupported completion. Do not spend invitations, create users or publish credentials during preflight. Plan the subsequent atomic creation, identity, grants, adoption, session consumption and token publication tests separately.
+The pinned LinuxDo fixture validates invitations only after proof. A duplicate inbox triggers an exact normalized lookup, not an alias-based account suggestion. The tests cover policy changes since delivery, the owner changing during invitation lookup and cancellation while waiting. Neither a rejected request nor the final 501 spends either code. Coverage stays 57/743 (3 focused matches, 54 partial, 686 unregistered).
+
+### Next slice — P3.23l Pending creation: atomic store boundary
+
+Compare `backend/internal/service/auth_oauth_email_flow.go:148-183`, `FinalizeOAuthEmailAccount` and `backend/internal/handler/auth_oauth_pending_flow.go:1796-1893`. Start with disposable PostgreSQL transaction tests, not a successful HTTP response. Reuse registration locks and guards, but do not call the password signup entry point: it commits before the provider identity and browser session can be checked. Require exact mock issuer, browser, live unlinked receipt and source-specific signup policy. Prove rollback on stale ownership, invitation conflict, failed identity write and duplicate completion, without publishing tokens or losing proof. Keep ordinary registration and live OAuth unchanged.
+
+Subsequent gates: signup and adoption effects, transactional session consumption, bounded password hashing, reserved refresh and proof finalization, response after confirmed commit, then pending bind-login. Reconcile uncertain commit outcomes explicitly; never replay writes automatically.
 
 ## Delivery gates
 

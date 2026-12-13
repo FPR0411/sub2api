@@ -31,8 +31,8 @@ use sub2api_store::{
     identity::{Identity, IdentityError},
     profile::ProfileExtras,
     registration::{
-        DomainQuota, InvitationStatus, PasswordRegistration, PromoStatus, RegistrationError,
-        registration_inbox,
+        DomainQuota, Invitation, InvitationStatus, PasswordRegistration, PromoStatus,
+        RegistrationError, registration_inbox,
     },
     settings::{SettingsLimits, SettingsRepository, SettingsValues},
 };
@@ -903,6 +903,34 @@ async fn invitation_preflight(
     )
 }
 
+// Both registration flows check the same invitation status. Callers choose
+// when to verify the mailbox and whether to trim the submitted code.
+async fn registration_invitation<'a>(
+    panel: &Panel,
+    settings: &SettingsValues,
+    code: Option<&'a str>,
+) -> Result<Option<Invitation<'a>>, Response> {
+    if settings.get("invitation_code_enabled") != Some("true") {
+        return Ok(None);
+    }
+    let code = code.filter(|code| !code.is_empty()).ok_or_else(|| {
+        failure(
+            StatusCode::BAD_REQUEST,
+            "INVITATION_CODE_REQUIRED",
+            "invitation code is required",
+        )
+    })?;
+    let InvitationStatus::Available(invitation) = panel
+        .store
+        .invitation_status(code)
+        .await
+        .map_err(|_| unavailable())?
+    else {
+        return Err(invalid_invitation());
+    };
+    Ok(Some(invitation))
+}
+
 fn invalid_invitation() -> Response {
     failure(
         StatusCode::BAD_REQUEST,
@@ -1092,8 +1120,8 @@ async fn check_registration_address(
     check_registration_quota(panel, settings, email).await
 }
 
-// Pending OAuth first looks up the exact normalized address to distinguish a
-// choice response. It shares policy, not password registration's alias gate.
+// Pending OAuth send-code skips the alias gate. Creation handles conflicts
+// separately so only an exact address can trigger an account choice.
 async fn check_registration_quota(
     panel: &Panel,
     settings: &SettingsValues,
@@ -1200,30 +1228,8 @@ async fn register_password(panel: &Panel, request: Request) -> Result<Value, Res
         return Err(response);
     }
     check_registration_open(&settings, &input.email)?;
-    let invitation = if settings.get("invitation_code_enabled") == Some("true") {
-        let code = input
-            .invitation_code
-            .as_deref()
-            .filter(|code| !code.is_empty())
-            .ok_or_else(|| {
-                failure(
-                    StatusCode::BAD_REQUEST,
-                    "INVITATION_CODE_REQUIRED",
-                    "invitation code is required",
-                )
-            })?;
-        let InvitationStatus::Available(invitation) = panel
-            .store
-            .invitation_status(code)
-            .await
-            .map_err(|_| unavailable())?
-        else {
-            return Err(invalid_invitation());
-        };
-        Some(invitation)
-    } else {
-        None
-    };
+    let invitation =
+        registration_invitation(panel, &settings, input.invitation_code.as_deref()).await?;
     if needs_email {
         let code = input
             .verify_code

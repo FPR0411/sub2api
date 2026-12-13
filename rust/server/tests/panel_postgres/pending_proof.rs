@@ -14,7 +14,10 @@ async fn check(b: &Binding, raw: &str, email: &str, code: &str) -> Reply {
     submit(&b.app, CREATE, raw, &body).await
 }
 async fn deliver(b: &Binding, raw: &str) -> Zeroizing<String> {
-    let body = input(NEW);
+    deliver_to(b, raw, NEW).await
+}
+async fn deliver_to(b: &Binding, raw: &str, address: &str) -> Zeroizing<String> {
+    let body = input(address);
     let (sent, mail) = tokio::join!(
         send(&b.app, raw, &body),
         timeout(
@@ -23,7 +26,7 @@ async fn deliver(b: &Binding, raw: &str) -> Zeroizing<String> {
         )
     );
     let (email, code) = mail.expect("loopback capture");
-    delivered((sent, email == format!("<{NEW}>") && code.len() == 6));
+    delivered((sent, email == format!("<{address}>") && code.len() == 6));
     Zeroizing::new(code)
 }
 #[tokio::test]
@@ -159,3 +162,6 @@ async fn forced_signup_requires_proof_even_when_password_signup_does_not() {
     preserved(&valid, 501, UNSUPPORTED);
     assert!(unchanged);
 }
+
+#[path = "pending_eligibility.rs"]
+mod eligibility;
