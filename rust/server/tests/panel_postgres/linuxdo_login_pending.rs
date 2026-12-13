@@ -6,6 +6,9 @@ const LOGIN_FAILURE: &str = "session_error&error_message=failed+to+continue+oaut
 async fn login_start(mock: &Mock, fixture: bool) -> (Binding, Jar, String) {
     let mut cfg = config(mock);
     cfg.linuxdo_connect.local_pending_fixture = fixture;
+    configured_login(cfg).await
+}
+async fn configured_login(cfg: crate::RuntimeConfig) -> (Binding, Jar, String) {
     let mut b = configured().await;
     b.set(CLIENT, ID).await;
     b.set(SECRET_KEY, SECRET).await;
@@ -416,3 +419,6 @@ async fn login_matches_go_status_trim_and_case_without_changing_the_stored_value
 
 #[path = "linuxdo_login_check.rs"]
 mod eligibility;
+
+#[path = "linuxdo_login_complete.rs"]
+mod completion;

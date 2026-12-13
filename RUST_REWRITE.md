@@ -294,9 +294,13 @@ With the in-process fixture, an explicit login can now reach the loopback token 
 
 The issuing mock dispatches by its live receipt before considering profile choices. A single read-only snapshot checks pending state and both deadlines, the browser, the current user and backend-mode policy, and the original session, user and identity versions. Login completion uses exact `active` and `admin`, unlike callback status normalization. The check returns only a status. No adoption prompt, decisions, consumption or login token. A valid check still returns 501 with the pending cookies intact. The protected router has not changed: 55/743 mounted, three focused matches and 52 partial.
 
-### Next slice — P3.23d Existing-owner LinuxDo login completion (isolated fixture)
+### Closed slice — P3.23d Existing-owner LinuxDo default completion (isolated fixture)
 
-Compare `backend/internal/handler/auth_oauth_pending_flow.go:2016-2065` and the Vue `finalizeCompletion` path. Implement the default, no-profile-change completion for a verified existing owner on the disposable fixture only. Recheck authority, account policy and deadlines under lock. Coordinate one-time consumption with bounded local session capacity. Test cancellation, concurrent completion/logout, rollback and uncertain commit before exposing a success response. Preserve the original binding path and do not use preflight as proof. Ordinary runtime, live provider trust, registration, real captcha and distributed sessions remain separate gates.
+A second programmatic-only switch enables completion for an existing synthetic owner with no profile decision and no user TOTP. The receipt selects login, not binding. The write rechecks the session, owner, provider identity and settings under lock. A reserved refresh entry counts against the normal limits and cannot rotate. The metadata merge, false/false decision and consumption commit together without a LinuxDo first-bind grant. Only a confirmed commit can release a usable pair. Standalone preflight and ordinary JSON retain their prior behavior. No additional routes (55/743 mounted, 3 focused matches, 52 partial).
+
+### Next slice — P3.23e Existing-owner login choices (isolated fixture)
+
+Compare Go's explicit and partial adoption decisions with Vue's callback requests. Reuse the same locked completion for eligible decisions, keeping profile edits bounded, login distinct from a first binding and cancellation safe. Test the name and avatar combinations, including a missing or disallowed suggestion, against the default completion and the binding regression suite. Do not open a new path for TOTP or unlinked accounts. Then move on to the unlinked-account state machine. Real provider trust, registration, captcha, distributed sessions and browser acceptance remain separate gates.
 
 ## Delivery gates
 

@@ -48,15 +48,69 @@ pub(super) struct Rotation<'a> {
     state: &'a AuthState,
     hash: [u8; 32],
     pub session: Session,
+    released: bool,
 }
 impl Drop for Rotation<'_> {
     fn drop(&mut self) {
-        if let Ok(mut inner) = self.state.inner.lock() {
+        if !self.released
+            && let Ok(mut inner) = self.state.inner.lock()
+        {
             inner.sessions.remove(&self.hash);
         }
     }
 }
+/// A fresh, as-yet unpublished pair occupies one normal session slot. Reuse
+/// the existing single-winner claim so it cannot rotate during database I/O.
+pub(super) struct LoginHold<'a>(Rotation<'a>);
+impl LoginHold<'_> {
+    pub fn session(&self) -> &Session {
+        &self.0.session
+    }
+    pub fn publish(mut self, now: u64) -> Result<(), SessionError> {
+        let mut inner = self
+            .0
+            .state
+            .inner
+            .lock()
+            .map_err(|_| SessionError::Unavailable)?;
+        let held = inner
+            .sessions
+            .get_mut(&self.0.hash)
+            .ok_or(SessionError::Invalid)?;
+        if !held.rotating || held.expires_at <= now {
+            return Err(SessionError::Invalid);
+        }
+        held.rotating = false;
+        self.0.released = true;
+        Ok(())
+    }
+}
+enum Issue<'a> {
+    Ready(Option<&'a Rotation<'a>>),
+    Held,
+}
 impl AuthState {
+    // The token never exists as a consumable entry before publish. Only a new
+    // login can create this guard; there is no API to un-rotate a used token.
+    pub fn reserve_login(
+        &self,
+        user_id: i64,
+        version: i64,
+        binding: &str,
+        now: u64,
+    ) -> Result<(String, LoginHold<'_>), SessionError> {
+        let (token, session, hash) =
+            self.insert(user_id, version, binding, Issue::Held, now, false)?;
+        Ok((
+            token,
+            LoginHold(Rotation {
+                state: self,
+                hash,
+                session,
+                released: false,
+            }),
+        ))
+    }
     /// Sliding window keyed by original middleware namespace + socket peer IP.
     /// Never trust forwarded headers from arbitrary clients in this staged build.
     pub fn allow(&self, kind: &str, peer: &str, limit: usize, now: u64) -> bool {
@@ -92,6 +146,29 @@ impl AuthState {
         now: u64,
         totp_verified: bool,
     ) -> Result<(String, Session), SessionError> {
+        self.insert(
+            user_id,
+            token_version,
+            binding,
+            Issue::Ready(rotation),
+            now,
+            totp_verified,
+        )
+        .map(|(token, session, _)| (token, session))
+    }
+    fn insert(
+        &self,
+        user_id: i64,
+        token_version: i64,
+        binding: &str,
+        mode: Issue<'_>,
+        now: u64,
+        totp_verified: bool,
+    ) -> Result<(String, Session, [u8; 32]), SessionError> {
+        let (rotation, held) = match mode {
+            Issue::Ready(previous) => (previous, false),
+            Issue::Held => (None, true),
+        };
         if binding.len() > 64 {
             return Err(SessionError::Invalid);
         }
@@ -102,7 +179,7 @@ impl AuthState {
             None => random_hex::<16>()?,
         };
         let session = Session {
-            rotating: false,
+            rotating: held,
             user_id,
             token_version,
             totp_verified,
@@ -144,7 +221,7 @@ impl AuthState {
             return Err(SessionError::Capacity);
         }
         inner.sessions.insert(hash, session.clone());
-        Ok((token, session))
+        Ok((token, session, hash))
     }
     /// Single-winner claim. A dropped or rejected request still burns its token.
     pub fn consume(&self, token: &str, now: u64) -> Result<Rotation<'_>, SessionError> {
@@ -163,6 +240,7 @@ impl AuthState {
             state: self,
             hash,
             session: session.clone(),
+            released: false,
         })
     }
     pub fn revoke(&self, token: &str) -> Result<(), SessionError> {
@@ -350,5 +428,60 @@ mod tests {
             state.consume(&token, 101),
             Err(SessionError::Invalid)
         ));
+    }
+}
+
+#[cfg(test)]
+mod held_login {
+    use super::*;
+    fn reserve(state: &AuthState) -> (String, LoginHold<'_>) {
+        state.reserve_login(7, 13, "", 100).unwrap()
+    }
+    #[test]
+    fn held_pairs_count_toward_capacity_and_cancellation_frees_it() {
+        let state = AuthState::default();
+        let mut held: Vec<_> = (0..MAX_USER_SESSIONS).map(|_| reserve(&state)).collect();
+        assert!(matches!(
+            state.issue(7, 13, "", None, 101, false),
+            Err(SessionError::Capacity)
+        ));
+        let (token, guard) = held.pop().unwrap();
+        assert!(matches!(
+            state.consume(&token, 102),
+            Err(SessionError::Invalid)
+        ));
+        drop(guard);
+        assert!(matches!(
+            state.consume(&token, 102),
+            Err(SessionError::Invalid)
+        ));
+        let (token, guard) = reserve(&state);
+        guard.publish(103).unwrap();
+        assert!(state.consume(&token, 104).is_ok());
+        drop(held);
+        assert!(state.inner.lock().unwrap().sessions.is_empty());
+    }
+    #[test]
+    fn revoked_or_expired_reservations_cannot_publish() {
+        let state = AuthState::default();
+        let (t, guard) = reserve(&state);
+        state.revoke_user(7).unwrap();
+        assert!(guard.publish(101).is_err());
+        assert!(state.consume(&t, 102).is_err());
+        let (t, guard) = reserve(&state);
+        assert!(guard.publish(100 + REFRESH_TTL_SECONDS).is_err());
+        assert!(state.consume(&t, 102).is_err());
+    }
+    #[tokio::test]
+    async fn cancelling_the_acknowledgement_wait_removes_the_unpublished_pair() {
+        let state = AuthState::default();
+        let (token, guard) = reserve(&state);
+        let pending = async move {
+            std::future::pending::<()>().await;
+            guard.publish(101)
+        };
+        tokio::select! {biased;_=pending=>panic!("unexpected acknowledgement"),_=std::future::ready(())=>()};
+        assert!(state.consume(&token, 102).is_err());
+        assert!(state.inner.lock().unwrap().sessions.is_empty());
     }
 }

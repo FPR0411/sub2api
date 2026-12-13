@@ -1,5 +1,5 @@
 //! Only a local LinuxDo fixture may confirm a binding, with optional name and avatar adoption.
-//! Never issue a login or accept client-supplied identity or target fields.
+//! Login completion needs a separate test-only opt-in and an existing owner.
 use super::{AppState, Panel, bad_request, bounded_body, clock, failure, peer, rate, unavailable};
 use crate::panel::{bind_cookie, linuxdo_exchange::MockExchange, oauth_logout};
 use axum::{
@@ -56,6 +56,16 @@ fn decision(bytes: &[u8]) -> Result<Decision, Response> {
 }
 
 fn suggestion(redirect: &str, display_name: &str, avatar: &str) -> Option<Response> {
+    let mut payload = projection(redirect, display_name, avatar)?;
+    if payload.get("suggested_display_name").is_none()
+        && payload.get("suggested_avatar_url").is_none()
+    {
+        return None;
+    }
+    payload["adoption_required"] = true.into();
+    Some(super::success(payload))
+}
+fn projection(redirect: &str, display_name: &str, avatar: &str) -> Option<serde_json::Value> {
     if !crate::profile::local_return_path(redirect)
         || redirect.contains("://")
         || redirect.chars().any(char::is_control)
@@ -68,20 +78,17 @@ fn suggestion(redirect: &str, display_name: &str, avatar: &str) -> Option<Respon
     }
     let name = display_name.trim();
     let url = avatar.trim();
-    if (name.is_empty() && url.is_empty())
-        || name.chars().any(char::is_control)
-        || (!url.is_empty() && !linuxdo_avatar_allowed(url))
-    {
+    if name.chars().any(char::is_control) || (!url.is_empty() && !linuxdo_avatar_allowed(url)) {
         return None;
     }
-    let mut payload = serde_json::json!({"adoption_required":true,"redirect":redirect});
+    let mut payload = serde_json::json!({"redirect":redirect});
     if !name.is_empty() {
         payload["suggested_display_name"] = name.into();
     }
     if !url.is_empty() {
         payload["suggested_avatar_url"] = url.into();
     }
-    Some(super::success(payload))
+    Some(payload)
 }
 
 fn unsupported() -> Response {
@@ -187,15 +194,69 @@ async fn confirm(
     }
 }
 
+// Never publish a prepared pair on rollback, cancellation, or an ambiguous
+// commit. A concurrent winner instead triggers a fresh, read-only status check.
+async fn complete(
+    panel: &Panel,
+    mock: &MockExchange,
+    receipt: LinuxDoFixtureReceipt,
+    token: &str,
+    browser: &str,
+    fingerprint: &str,
+) -> Result<Option<Response>, PendingExchange> {
+    let prepared = panel
+        .store
+        .complete_linuxdo_fixture_login(
+            receipt,
+            token,
+            browser,
+            |user, bound, redirect, name, avatar| {
+                let profile = projection(redirect, name, avatar)?;
+                let version = super::derived_token_version(
+                    &user.email,
+                    user.password_hash.expose_secret(),
+                    0,
+                );
+                let now = clock().ok()?;
+                let binding = if bound { fingerprint } else { "" };
+                let (refresh, hold) = panel
+                    .auth_state
+                    .reserve_login(user.id, version, binding, now)
+                    .ok()?;
+                let mut pair =
+                    super::signed_pair(panel, user, &refresh, hold.session(), now).ok()?;
+                if let serde_json::Value::Object(fields) = profile {
+                    pair.as_object_mut()?.extend(fields);
+                }
+                Some((hold, pair))
+            },
+        )
+        .await
+        .map_err(|_| PendingExchange::Unavailable)?;
+    let Some(((hold, payload), user)) = prepared else {
+        return Ok(None);
+    };
+    mock.forget(token);
+    if panel.store.record_successful_login(&user).await.is_err() {
+        eprintln!("Unable to record successful login activity");
+    }
+    let now = clock().map_err(|_| PendingExchange::Unavailable)?;
+    hold.publish(now)
+        .map_err(|_| PendingExchange::Unavailable)?;
+    Ok(Some(super::success(payload)))
+}
+
 async fn preflight(
     panel: &Panel,
     fixture: Option<&MockExchange>,
+    complete_login: bool,
     request: Request,
 ) -> Result<Response, Response> {
+    let addr = peer(&request);
     rate(
         &panel.auth_state,
         "oauth-pending-exchange",
-        &peer(&request),
+        &addr,
         20,
         clock()?,
     )?;
@@ -216,11 +277,33 @@ async fn preflight(
     let issued = fixture.and_then(|mock| mock.receipt(&token).map(|r| (mock, r)));
     // Dispatch by the original receipt before handling any adoption choices.
     // A login must never fall back to binding after a persisted intent change.
-    let status = if let Some((_, receipt)) = issued.filter(|(_, r)| r.is_login()) {
-        panel
+    let status = if let Some((mock, receipt)) = issued.filter(|(_, r)| r.is_login()) {
+        let checked = panel
             .store
             .inspect_linuxdo_login(receipt, &token, &browser)
-            .await
+            .await;
+        if complete_login
+            && choice.display_name.is_none()
+            && choice.avatar.is_none()
+            && matches!(checked, Ok(PendingExchange::LoginEligible))
+        {
+            let fingerprint = super::binding(&addr, &parts.headers);
+            match complete(panel, mock, receipt, &token, &browser, &fingerprint).await {
+                Ok(Some(mut response)) => {
+                    oauth_logout::clear_pending(&mut response, secure);
+                    return Ok(response);
+                }
+                Ok(None) => {
+                    panel
+                        .store
+                        .inspect_linuxdo_login(receipt, &token, &browser)
+                        .await
+                }
+                Err(status) => return Ok(deny(status)),
+            }
+        } else {
+            checked
+        }
     } else {
         if let (Some(adopt_name), Some(adopt_avatar), Some((mock, receipt))) =
             (choice.display_name, choice.avatar, issued)
@@ -255,9 +338,14 @@ pub(crate) async fn exchange(State(state): State<Arc<AppState>>, request: Reques
         .as_ref()
         .filter(|_| state.config.linuxdo_connect.local_pending_fixture);
     let mut reply = match state.panel.as_ref() {
-        Some(panel) => preflight(panel, fixture, request)
-            .await
-            .unwrap_or_else(|e| e),
+        Some(panel) => preflight(
+            panel,
+            fixture,
+            state.config.linuxdo_connect.local_login_fixture,
+            request,
+        )
+        .await
+        .unwrap_or_else(|e| e),
         None => unavailable(),
     };
     reply

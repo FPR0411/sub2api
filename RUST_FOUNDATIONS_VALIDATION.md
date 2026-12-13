@@ -928,3 +928,27 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 150 passed outside opt-in suites
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Existing-owner LinuxDo default completion (disposable fixture) — P3.23d
+
+Parent `921f6934b5a64ce84f5aceaf4b821af3959b4176`. Same 55/743 mounted routes, including 52 partial. No schema changes, production credentials, browser session, deployment or live provider. The `local_login_fixture` switch is programmatic only and requires the previous pending fixture (opt-in environment, both mocks, exact disposable DSN). Existing preflight-only tests still run with that second switch off.
+
+* Baseline `aa5d53fe81509314f371d53e3b3aa6495ac88b00`: `backend/internal/handler/auth_oauth_pending_flow.go:1112-1122,1219-1264,1347-1390,1952-1979,2016-2065`, `backend/internal/service/auth_oauth_email_flow.go:492-500` and `frontend/src/views/auth/LinuxDoCallbackView.vue:572-591,784-821`. `GO111MODULE=off GOPROXY=off go run target/p323d.go`: 15 assertions on extracted Go helper bodies and default decision/response snippets using a binding spy and placeholder values, not a full Go server. A matching identity skips the prompt but keeps safe suggestion fields; login does not run LinuxDo first-bind defaults.
+* Rust checks the receipt in a read-only preflight and again under row locks. It requires an unchanged, active synthetic user and unchanged provider triple, identity and pending login. It checks both seeded policy settings under shared row locks; missing or oversized values fail closed. User TOTP, explicit profile decisions and unrecognized roles are not handled by this path. Ordinary runtime still does not issue pending logins. A malformed or changed session never supplies token fields.
+* During the transaction, the local refresh map reserves a non-rotatable slot against the normal 32/user and 4096/global caps. Signing stays private. Metadata, the linked false/false decision and one-time consumption commit together. Unlike separate upstream operations, failure here rolls all three back. Existing successful-login activity and email backfill run best effort after commit. Revocation, expiry, cancellation and failed writes cannot publish the held pair. Uncertain results are not retried. A lost acknowledgement can mean a consumed session and no response; this does not promise exactly-once delivery across PostgreSQL, HTTP and process memory.
+* Tests check authenticated `/auth/me` and refresh, one winner out of two requests, logout while waiting, policy and identity changes under contention, decision conflicts, cancellation blocked at decision insertion, no profile edits or LinuxDo grant, and disabled configuration. A separate single-connection test with a 350 ms operation limit exercises `OutcomeUnknown`, drops the prepared object exactly once and checks subsequent pool use. It forces an operation timeout, not a network loss after COMMIT. The in-memory guard test separately cancels a pending acknowledgement wait.
+* Serial local PostgreSQL 16.16 with `SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`. Before/after: `sub2api_rust_panel_test` on `127.0.0.1:55432`, 306 migrations, 15 prior synthetic users, zero pending sessions, decisions and matching LinuxDo fixture identities.
+
+```text
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 existing_login::completion::  # RED: 4 failures (501 instead of three 200s and one 503), one guard passed; GREEN: 5 passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 existing_login::completion:: held_login::  # 13 passed before refactor
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 existing_login::completion:: refresh::  # 19 passed after atomic reservation refactor
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --include-ignored --test-threads=1 existing_login::completion::  # 11 passed including timeout
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 linuxdo_exchange::userinfo::tests email_binding:: first_bind refresh::  # 190 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 240 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 154 passed outside opt-in suites
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

@@ -220,31 +220,35 @@ fn token_pair(
         .auth_state
         .issue(user.id, version, bound, rotation, now, totp_verified)
         .map_err(refresh_error)?;
-    let access = i64::try_from(now)
-        .map_err(|_| unavailable())
-        .and_then(|now| {
-            access_claims(
-                user.id,
-                &user.email,
-                &user.role,
-                version,
-                &session.family,
-                &session.binding,
-                now,
-                ACCESS_SECONDS,
-            )
-            .map_err(|_| unavailable())
-        })
-        .and_then(|claims| sign_hs256(&claims, &panel.secret).map_err(|_| unavailable()));
-    match access {
-        Ok(access) => Ok(
-            json!({"access_token":access,"refresh_token":refresh,"expires_in":ACCESS_SECONDS,"token_type":"Bearer"}),
-        ),
-        Err(error) => {
-            let _ = panel.auth_state.revoke(&refresh);
-            Err(error)
-        }
+    let pair = signed_pair(panel, user, &refresh, &session, now);
+    if pair.is_err() {
+        let _ = panel.auth_state.revoke(&refresh);
     }
+    pair
+}
+fn signed_pair(
+    panel: &Panel,
+    user: &Identity,
+    refresh: &str,
+    session: &crate::refresh::Session,
+    now: u64,
+) -> Result<Value, Response> {
+    let now = i64::try_from(now).map_err(|_| unavailable())?;
+    let claims = access_claims(
+        user.id,
+        &user.email,
+        &user.role,
+        session.token_version,
+        &session.family,
+        &session.binding,
+        now,
+        ACCESS_SECONDS,
+    )
+    .map_err(|_| unavailable())?;
+    let access = sign_hs256(&claims, &panel.secret).map_err(|_| unavailable())?;
+    Ok(
+        json!({"access_token":access,"refresh_token":refresh,"expires_in":ACCESS_SECONDS,"token_type":"Bearer"}),
+    )
 }
 fn user_dto(user: &Identity) -> Result<Value, Response> {
     let mut value =

@@ -35,6 +35,9 @@ pub struct LinuxDoConnect {
     /// In-process fixture switch only. A runtime JSON file cannot enable writes.
     #[serde(skip)]
     pub local_pending_fixture: bool,
+    /// Separate opt-in for completing synthetic logins in integration tests only.
+    #[serde(skip)]
+    pub local_login_fixture: bool,
 }
 const LINUXDO_AUTHORIZE: &str = "https://connect.linux.do/oauth2/authorize";
 impl Default for LinuxDoConnect {
@@ -46,6 +49,7 @@ impl Default for LinuxDoConnect {
             local_token_mock: None,
             local_userinfo_mock: false,
             local_pending_fixture: false,
+            local_login_fixture: false,
         }
     }
 }
@@ -209,6 +213,11 @@ impl RuntimeConfig {
         sub2api_store::validate_timezone_text(&self.timezone)
             .map_err(|_| ConfigError("invalid server timezone text"))?;
         self.linuxdo_connect.validate()?;
+        if self.linuxdo_connect.local_login_fixture && !self.linuxdo_connect.local_pending_fixture {
+            return Err(ConfigError(
+                "LinuxDo login fixture requires the pending fixture",
+            ));
+        }
         if self.linuxdo_connect.local_pending_fixture {
             const FIXTURE_DSN: &str =
                 "host=127.0.0.1 port=55432 user=postgres dbname=sub2api_rust_panel_test";

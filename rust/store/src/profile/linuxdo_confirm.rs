@@ -133,7 +133,7 @@ fn adopted_name(raw: &str) -> Option<String> {
     Some(value.chars().take(100).collect())
 }
 
-async fn bind(
+pub(super) async fn bind(
     tx: &Transaction<'_>,
     session: i64,
     target: i64,
