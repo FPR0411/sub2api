@@ -274,9 +274,13 @@ Before any decision is supplied, a matching, active LinuxDo binding session with
 
 Two explicit false values confirm a LinuxDo binding without changing the profile. Only a live receipt retained by the issuing mock can enable this on the disposable database. The transaction locks the original target and pending session, rejects foreign ownership and row changes, updates the decision link, applies the provider grant once and consumes the session. It cannot log in. The ten new regression cases include competing consumers, grant rollback, replay, rebind and the 64-receipt limit. Ordinary JSON and other app instances cannot enable the write. Still 53/743 patterns mounted.
 
-### Next slice — P3.22r isolated display name adoption
+### Closed slice — P3.22r isolated display name adoption
 
-Use the same mock-only receipt, locks, projection and transaction for explicit `adopt_display_name=true, adopt_avatar=false`. Compare Go `backend/internal/handler/auth_oauth_pending_flow.go:495-501,1194-1235` and Vue `LinuxDoCallbackView.vue:391-416,657-679`. Test Unicode trimming and truncation to 100 runes, stored username and identity metadata, preserving an existing avatar, foreign ownership and late grant rollback, replay and concurrent choices. No avatar retrieval, login, generic decision write or live provider binding. Handle avatar adoption and production provider trust in separate slices.
+The issuing mock now accepts `adopt_display_name=true, adopt_avatar=false` as well as two false values. The same transaction re-reads the bounded suggestion from the locked session, trims it, keeps the first 100 Unicode scalars and updates the username and identity display name. It preserves the original suggestion and avatar. Seven new tests cover profile readback, metadata limits, ownership, retry, concurrent decisions and rollback. No new route or production write path (53/743 mounted).
+
+### Next slice — P3.22s isolated avatar adoption
+
+Compare `backend/internal/handler/auth_oauth_pending_flow.go:1198-1233,1266-1269` with `backend/internal/service/user_service.go:560-579,601-630`. For an eligible mock with a safe avatar, test explicit avatar-only and combined choices. Reuse the profile upsert in the existing binding transaction, store the selected URL as `remote_url` without fetching it, keep the current HTTPS allowlist and verify profile readback, metadata limits, stale receipts and rollback. Do not treat missing or unsafe suggestions as authorization to clear an avatar. Real provider verification and login remain separate.
 
 ## Delivery gates
 

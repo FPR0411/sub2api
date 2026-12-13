@@ -1,4 +1,4 @@
-//! Decline both profile edits, not the identity. Only an unmodified fixture
+//! Bind with an optional display name edit. Only an unmodified fixture
 //! issued by this process may enter this transaction. No login or tokens.
 use super::{LinuxDoFixtureReceipt, LocalStore, ProfileError, lock_target, read_error};
 use crate::profile::{first_bind, pending_logout};
@@ -19,6 +19,7 @@ impl LocalStore {
         receipt: LinuxDoFixtureReceipt,
         token: &str,
         browser: &str,
+        adopt_name: bool,
     ) -> Result<bool, ProfileError> {
         if std::env::var("SUB2API_LOCAL_DB_TESTS").as_deref() != Ok("1")
             || !receipt.live()
@@ -41,7 +42,10 @@ impl LocalStore {
                 let session = receipt.session;
                 let row = tx
                     .query_opt(
-                        "SELECT 1 FROM public.pending_auth_sessions
+                        "SELECT CASE WHEN $6::boolean AND
+                                   octet_length(upstream_identity_claims->>'suggested_display_name') <= 512
+                                THEN upstream_identity_claims->>'suggested_display_name' END
+                           FROM public.pending_auth_sessions
                          WHERE id=$1 AND session_token=$2 AND browser_session_key=$3 AND target_user_id=$4
                            AND xmin::text::bigint=$5 AND intent='bind_current_user'
                            AND provider_key='linuxdo' AND provider_type='linuxdo'
@@ -56,14 +60,25 @@ impl LocalStore {
                             &browser,
                             &target,
                             &receipt.session_version,
+                            &adopt_name,
                         ],
                     )
                     .await
                     .map_err(read_error)?;
-                if row.is_none() {
+                let Some(row) = row else {
                     return Ok(false);
-                }
-                bind(tx, session, target).await?;
+                };
+                // Never accept a name from the request or the earlier HTTP snapshot.
+                let name = if adopt_name {
+                    let raw: Option<&str> = row.try_get(0).map_err(read_error)?;
+                    let Some(value) = raw.and_then(adopted_name) else {
+                        return Ok(false);
+                    };
+                    Some(value)
+                } else {
+                    None
+                };
+                bind(tx, session, target, name.as_deref()).await?;
                 first_bind::apply(
                     tx,
                     target,
@@ -85,27 +100,60 @@ impl LocalStore {
     }
 }
 
-async fn bind(tx: &Transaction<'_>, session: i64, target: i64) -> Result<(), ProfileError> {
+// Match Go TrimSpace then []rune[:100], not bytes or graphemes. Do not
+// normalize a control character away merely because it follows the cutoff.
+fn adopted_name(raw: &str) -> Option<String> {
+    let value = raw.trim();
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return None;
+    }
+    Some(value.chars().take(100).collect())
+}
+
+async fn bind(
+    tx: &Transaction<'_>,
+    session: i64,
+    target: i64,
+    name: Option<&str>,
+) -> Result<(), ProfileError> {
     // The provider triple is unique. Resolve concurrent claims through that
     // index; never transfer a foreign identity (including a soft-deleted owner).
     let row = tx
         .query_opt(
             "INSERT INTO public.auth_identities AS i
                 (user_id,provider_type,provider_key,provider_subject,metadata)
-             SELECT target_user_id,provider_type,provider_key,provider_subject,upstream_identity_claims
+             SELECT target_user_id,provider_type,provider_key,provider_subject,
+                    upstream_identity_claims || CASE WHEN $3::text IS NULL THEN '{}'::jsonb
+                      ELSE jsonb_build_object('display_name',$3::text) END
                FROM public.pending_auth_sessions WHERE id=$1 AND target_user_id=$2
                 AND octet_length(upstream_identity_claims::text)<=65536
              ON CONFLICT (provider_type,provider_key,provider_subject) DO UPDATE
                 SET metadata=i.metadata || excluded.metadata,updated_at=statement_timestamp()
               WHERE i.user_id=excluded.user_id AND jsonb_typeof(i.metadata)='object'
                 AND octet_length((i.metadata || excluded.metadata)::text)<=65536
-             RETURNING i.id",
-            &[&session, &target],
+             RETURNING i.id,octet_length(i.metadata::text)<=65536",
+            &[&session, &target, &name],
         )
         .await
         .map_err(read_error)?
         .ok_or(ProfileError::IdentityConflict)?;
     let identity: i64 = row.try_get(0).map_err(read_error)?;
+    // The new display_name can put even a fresh identity over the cap.
+    if !row.try_get::<_, bool>(1).map_err(read_error)? {
+        return Err(ProfileError::DataLimit);
+    }
+    if let Some(display_name) = name {
+        let changed = tx
+            .execute(
+                "UPDATE public.users SET username=$2,updated_at=statement_timestamp() WHERE id=$1",
+                &[&target, &display_name],
+            )
+            .await
+            .map_err(read_error)?;
+        if changed != 1 {
+            return Err(ProfileError::Missing);
+        }
+    }
     // Only supersede decisions belonging to this same synthetic target.
     tx.execute(
         "UPDATE public.identity_adoption_decisions d SET identity_id=NULL,updated_at=statement_timestamp()
@@ -117,10 +165,10 @@ async fn bind(tx: &Transaction<'_>, session: i64, target: i64) -> Result<(), Pro
         .execute(
             "INSERT INTO public.identity_adoption_decisions
                (pending_auth_session_id,identity_id,adopt_display_name,adopt_avatar)
-             SELECT $1::bigint,$2::bigint,false,false WHERE NOT EXISTS
+             SELECT $1::bigint,$2::bigint,$3::boolean,false WHERE NOT EXISTS
                (SELECT 1 FROM public.identity_adoption_decisions WHERE identity_id=$2)
              ON CONFLICT (pending_auth_session_id) DO NOTHING",
-            &[&session, &identity],
+            &[&session, &identity, &name.is_some()],
         )
         .await
         .map_err(read_error)?;

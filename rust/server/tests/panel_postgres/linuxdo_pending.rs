@@ -337,7 +337,7 @@ async fn issued_pair_reaches_the_exchange_boundary_without_consumption_or_adopti
     );
     let before = snapshot(&b).await;
     let mut replies = Vec::new();
-    for body in ["{}", r#"{"adopt_display_name":true,"adopt_avatar":false}"#] {
+    for body in ["{}", r#"{"adopt_display_name":true,"adopt_avatar":true}"#] {
         let req = Request::post("/api/v1/auth/oauth/pending/exchange")
             .header("content-type", "application/json")
             .header("cookie", &raw)

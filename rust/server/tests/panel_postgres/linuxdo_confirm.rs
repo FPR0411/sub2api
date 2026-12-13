@@ -206,7 +206,10 @@ async fn a_new_router_or_incomplete_decision_does_not_finish_an_issued_pair() {
     for input in [
         r#"{"adopt_avatar":false}"#,
         r#"{"adopt_display_name":false}"#,
-        r#"{"adopt_display_name":true,"adopt_avatar":false}"#,
+        r#"{"adopt_display_name":true}"#,
+        r#"{"adopt_display_name":true,"adopt_avatar":null}"#,
+        r#"{"adopt_display_name":false,"adopt_avatar":true}"#,
+        r#"{"adopt_display_name":true,"adopt_avatar":true}"#,
     ] {
         results.push(post(&b.app, &raw, input).await);
     }
@@ -342,3 +345,6 @@ async fn confirmation_lock_timeout_does_not_burn_the_pair() {
     assert_eq!(before, expected(0, 0));
     success(&retry);
 }
+
+#[path = "linuxdo_name.rs"]
+mod name;

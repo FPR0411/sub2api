@@ -817,3 +817,26 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 150 passed outside opt-in suites
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## LinuxDo fixture display name adoption — P3.22r
+
+No new route since `0a4e54d6aa5de1e127fe687957e8f4655caf720c`: still 53/743 mounted (three focused matches, 50 partial). This supersedes the name restriction in P3.22q only for an explicit display name choice with `adopt_avatar=false` on the original mock. Normal runtime JSON, login, another router, incomplete choices and avatar adoption remain outside this write path.
+
+* Go baseline `aa5d53fe81509314f371d53e3b3aa6495ac88b00`: `backend/internal/handler/auth_oauth_pending_flow.go:495-501,1194-1235,2034-2065` and Vue `frontend/src/views/auth/LinuxDoCallbackView.vue:391-424,657-679`. `GO111MODULE=off GOPROXY=off go run target/p322r.go` exercised the extracted string and name helpers and decision snippet with minimal record adapters. Nine inputs times accept, decline and nil yielded 27 checks, including combining marks, emoji, whitespace and non-string fields. Not an Ent or Go-server run.
+* The HTTP body supplies booleans, never a name. The existing fixture receipt, database identity, row version, owner and browser checks still apply. On acceptance the transaction selects at most 512 bytes of stored name and checks the full trimmed string before taking 100 Unicode scalar values (not bytes or grapheme clusters). It retains the untruncated suggestion in the response and claims. The normalized display name goes into both `users.username` and `auth_identities.metadata.display_name`. The avatar row, previous identity avatar URL and unrelated metadata are preserved. No avatar request or login. Runtime JSON cannot issue or complete mock sessions.
+* The mock start and callback exercise the actual router and PostgreSQL. A 98-CJK-character prefix followed by e, a combining accent, an emoji and a suffix cuts after the accent. A separate `GET /api/v1/auth/me` with the original login verifies both public names and the old avatar. Failure tests cover foreign ownership, a changed target, control characters, grant rollback, and a name that would grow merged metadata beyond 65536 bytes. The latter can be retried declining edits at exactly 65536 bytes. Racing opposing choices leave one decision and one grant. Earlier 501 checks for name acceptance now exercise unsupported avatar choices, and the new cases assert name acceptance and profile changes directly.
+* Local PostgreSQL 16.16 with 306 migrations, `SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`. After regression there were zero pending sessions, adoption decisions and matching synthetic LinuxDo identities, and 15 pre-existing fixture users. No migration, live provider, browser test or deployment.
+
+```text
+cargo test -p sub2api-server --test panel_postgres --locked --offline -- --ignored --test-threads=1 confirmation::name::  # RED: 5 failed with 501 vs 200, 401 or 500; unsafe/stale rejection passed
+cargo test -p sub2api-server --test panel_postgres --locked --offline -- --ignored --test-threads=1 issuance::confirmation:: issuance::issued_pair_reaches  # GREEN: 17 passed
+cargo test -p sub2api-server --test panel_postgres --locked --offline -- --ignored --test-threads=1 confirmation::name::truncate_after confirmation::name::name_overflow  # 2 passed, including HTTP readback and cap
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --test panel_postgres --locked --offline -- --ignored --test-threads=1 issuance::confirmation:: issuance::issued_pair_reaches  # 18 passed after refactoring
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 linuxdo_exchange::userinfo::tests email_binding:: first_bind  # 131 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 191 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 150 passed outside opt-in suites
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

@@ -42,6 +42,12 @@ pub(super) fn endpoint(
                     .strip_prefix("Bearer mock-profile-")
                     .unwrap_or_default()
                 {
+                    "unicode" => axum::Json(serde_json::json!({
+                        "sub":"A-1_x", "username":"provider_handle",
+                        "name": format!(" \u{3000}{}e\u{301}\u{1f680}tail\u{3000} ","\u{661f}".repeat(98)),
+                        "avatar_url":"https://linux.do/user_avatar/linux.do/fixture/90/123.png"
+                    })).into_response(),
+                    "control"=> axum::Json(serde_json::json!({"sub":"A-1_x","name":"invalid\nname"})).into_response(),
                     "nested" => {
                         r#"{"user":{"id":123,"name":"Local","email":"existing@example.invalid"}}"#
                             .into_response()

@@ -1,4 +1,4 @@
-//! Read-only except for an issued local LinuxDo fixture declining both edits.
+//! Only a local LinuxDo fixture may confirm a binding, with optional name adoption.
 //! Never issue a login or accept client-supplied identity or target fields.
 use super::{AppState, Panel, bad_request, bounded_body, clock, failure, peer, rate, unavailable};
 use crate::panel::{bind_cookie, linuxdo_exchange::MockExchange, oauth_logout};
@@ -156,6 +156,7 @@ async fn confirm(
     token: &str,
     browser: &str,
     mock: &MockExchange,
+    adopt_name: bool,
     secure: bool,
 ) -> Option<Response> {
     let receipt = mock.receipt(token)?;
@@ -174,7 +175,7 @@ async fn confirm(
     let mut reply = suggestion(&redirect, &display_name, &avatar)?;
     match panel
         .store
-        .confirm_linuxdo_fixture(receipt, token, browser)
+        .confirm_linuxdo_fixture(receipt, token, browser, adopt_name)
         .await
     {
         Ok(true) => {
@@ -212,10 +213,11 @@ async fn preflight(
         Some(token) => match oauth_logout::pending_browser(&parts.headers) {
             None => Ok(PendingExchange::BrowserMismatch),
             Some(browser) => {
-                if choice.display_name == Some(false)
+                if let Some(adopt_name) = choice.display_name
                     && choice.avatar == Some(false)
                     && let Some(mock) = fixture
-                    && let Some(result) = confirm(panel, &token, &browser, mock, secure).await
+                    && let Some(result) =
+                        confirm(panel, &token, &browser, mock, adopt_name, secure).await
                 {
                     return Ok(result);
                 }
