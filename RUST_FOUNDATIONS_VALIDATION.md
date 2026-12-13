@@ -1239,3 +1239,25 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 162 passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## P3.23m.3 — Referral, original pending promo and login activity
+
+Parent `4081dec3c56165a536c1d53318013f136edec11c`. Eight serial server-library cases using a generated inviter and two distinct promo rows, a seeded mailbox and the actual disposable signup transaction. No change to HTTP activation, database schema, Go or Vue. Suites overlap.
+
+* RED: four registrations completed without an affiliate profile, referral, credit or login backfill. Two more did not wait on the promo row. The stale pending-row case already passed with the previous version guard. First integration build required explicitly discarding the new private promo field in the public choice destructuring (E0027), not a behavioral failure. GREEN: seven cases, then eight with the no-original case and explicit checks for unchanged balance, total recharged and absent usages.
+* The server reads only the form referral. The locked, version-checked pending row yields at most 2048 bytes of promo text; no public projection or post-commit reload. With two concurrent submissions, exactly one publishes, counts one referral and credits 2.75 to the initial 1.25. Missing, disabled or exhausted promos never fall back to a form replacement. A failed inviter counter increment rolls back the link without preventing credit or login. During the forced promo lock wait a separate connection sees the committed signup and referral, not login activity; the refresh slot is still private. Disabling the locked code prevents credit but allows login. Cancellation leaves the earlier commits and discards the hold. Confirmed login records both activity fields and an email identity with `auth_service_login_backfill`, not a duplicate first-bind grant.
+* Go baseline `aa5d53fe81509314f371d53e3b3aa6495ac88b00`. Offline `GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local`: `go run target/p323m3.go` passed 63 checks on the extracted pending value readers, `bindOAuthAffiliate`, promo switch/application and `RecordSuccessfulLogin` with stub repositories. `go run target/p323l4.go` passed 30 transaction-tail checks. No Go server. Rust keeps the existing password path's requirement of confirmed profile initialization before attempting referral binding. Go can still call binding after initialization fails. Rust optional effects are separate bounded stages after signup commit, not a second attempt at registration.
+* `CARGO_BUILD_JOBS=2 SUB2API_LOCAL_DB_TESTS=1`, PostgreSQL 16.16, `127.0.0.1:55432`, `sub2api_rust_panel_test`, 306 migrations. Post-suite counts: 15 panel users, one pre-existing identity by count; zero affiliate profiles, promo codes/usages, pending sessions, decisions, invitation rows, subscriptions, platform quotas or six temporary settings.
+
+```text
+cargo test -p sub2api-server --lib --offline --locked -- --ignored --test-threads=1 signup::tests::rewards::  # RED 4 failed; GREEN 7 passed; expanded 8 passed
+cargo test -p sub2api-server --lib --offline --locked -- --ignored --test-threads=1 rewards::changed_pending rewards::locked_promo rewards::cancellation_during  # RED 2 failed, 1 passed
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-store --offline --locked --lib -- --ignored --test-threads=1 creation_tests:: registration::staging_tests::  # 30 passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 pending_verify::signup:: linuxdo_exchange::userinfo::tests email_binding:: invitations:: first_bind refresh:: email_verification:: password_registration  # 301 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 304 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 162 passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

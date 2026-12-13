@@ -50,6 +50,8 @@ pub struct LinuxDoFixtureSignup<'a> {
     pub browser: &'a str,
     pub email: &'a str,
     pub password_hash: &'a str,
+    /// Form referral only. The original authorization owns the promo code.
+    pub affiliate_code: Option<&'a str>,
     pub invitation: Option<crate::registration::Invitation<'a>>,
     pub quota: Option<crate::registration::DomainQuota>,
     pub address_policy: &'a crate::settings::SettingsValues,

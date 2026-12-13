@@ -1,5 +1,5 @@
 //! Server-side transaction adapter for a preflighted synthetic account. Keep it
-//! test-only until provider effects and HTTP error/cookie handling are wired.
+//! test-only until HTTP error/cookie handling and the opt-in are wired.
 use super::*;
 use crate::email_verification::MailboxProof;
 use serde_json::Value;
@@ -49,12 +49,13 @@ impl Verified<'_> {
             browser,
             email,
             password_hash: hash.expose_hash(),
+            affiliate_code: Some(creation.affiliate.as_str()),
             invitation,
             quota,
             address_policy: policy,
             choice: creation.choice,
         };
-        let ((hold, pair), _user) = panel
+        let ((hold, pair), user) = panel
             .store
             .complete_linuxdo_fixture_signup(
                 signup,
@@ -75,6 +76,11 @@ impl Verified<'_> {
                 ProfileError::Registration(e) => super::super::registration_error(e),
                 _ => unavailable(),
             })?;
+        // The store has returned its admission and connection. Match the
+        // existing mock login: optional activity precedes publication.
+        if panel.store.record_successful_login(&user).await.is_err() {
+            eprintln!("Unable to record successful login activity");
+        }
         hold.publish(clock()?).map_err(|_| unavailable())?;
         Ok(pair)
     }

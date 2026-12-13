@@ -91,6 +91,7 @@ impl Fixture {
             browser: &self.session.browser,
             email: &self.email,
             password_hash: &"x".repeat(60),
+            affiliate_code: None,
             invitation: Some(invitation(&self.invite.0, self.invite.1)),
             quota: None,
             address_policy: &self.snapshot,

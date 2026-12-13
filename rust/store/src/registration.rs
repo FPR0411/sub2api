@@ -325,12 +325,8 @@ impl LocalStore {
         let _admitted = self.admission.try_acquire().map_err(|_| StoreError::Busy)?;
         let mut lease = self.registration_lease().await?;
         let settings = checked.input.settings;
-        let affiliate_code = checked.input.affiliate_code.and_then(affiliate::normalize);
-        let promo_code = checked
-            .input
-            .promo_code
-            .map(str::trim)
-            .filter(|code| !code.is_empty());
+        let affiliate_code = checked.input.affiliate_code;
+        let promo_code = checked.input.promo_code;
         let client = lease.object.as_mut().expect("owned until drop");
         let result = tokio::time::timeout(
             self.limits.operation_timeout,
@@ -338,7 +334,7 @@ impl LocalStore {
         )
         .await
         .map_err(|_| RegistrationError::OutcomeUnknown)?;
-        let mut user = match result {
+        let user = match result {
             Ok(user) => user,
             Err(error) => {
                 lease.clean = matches!(
@@ -355,30 +351,43 @@ impl LocalStore {
         // admission permit covers all the optional stages, in Go signup order.
         let mut slot = Some(lease);
         let id = user.id;
-        let statement = self.limits.statement_timeout;
         self.apply_signup_defaults(&mut slot, id, settings, &EMAIL)
             .await;
+        Ok(self
+            .apply_signup_rewards(&mut slot, id, affiliate_code, promo_code)
+            .await
+            .unwrap_or(user))
+    }
+
+    /// Only after account commit. A referral is supplied by the registrant;
+    /// OAuth promo credit must instead come from the locked pending state.
+    /// An optional failure never retries the preceding stage or registration.
+    pub(crate) async fn apply_signup_rewards(
+        &self,
+        slot: &mut Option<QuarantinedClient>,
+        id: i64,
+        affiliate_code: Option<&str>,
+        promo_code: Option<&str>,
+    ) -> Option<Identity> {
+        let statement = self.limits.statement_timeout;
+        let affiliate_code = affiliate_code.and_then(affiliate::normalize);
         let profile = self
-            .signup_stage(&mut slot, "affiliate profile", async |client| {
+            .signup_stage(slot, "affiliate profile", async |client| {
                 affiliate::initialize(client, id, statement).await
             })
             .await;
         if let (Some(()), Some(code)) = (profile, affiliate_code) {
-            self.signup_stage(&mut slot, "inviter binding", async |client| {
+            self.signup_stage(slot, "inviter binding", async |client| {
                 affiliate::bind(client, id, &code, statement).await
             })
             .await;
         }
-        if let Some(code) = promo_code
-            && let Some(Some(updated)) = self
-                .signup_stage(&mut slot, "promo credit", async |client| {
-                    promo::apply(client, id, code, statement).await
-                })
-                .await
-        {
-            user = updated;
-        }
-        Ok(user)
+        let code = promo_code.map(str::trim).filter(|s| !s.is_empty())?;
+        self.signup_stage(slot, "promo credit", async |client| {
+            promo::apply(client, id, code, statement).await
+        })
+        .await
+        .flatten()
     }
 
     /// Only for a confirmed, newly committed user. Keep the caller's admission

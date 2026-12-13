@@ -23,6 +23,7 @@ struct LockedCreation<'t, 'db> {
     request: &'t CreationRequest<'t>,
     tx: &'t Transaction<'db>,
     fields: Value,
+    promo: Option<String>,
     display_name: String,
     avatar: String,
 }
@@ -79,17 +80,23 @@ impl<'a> CreationRequest<'a> {
             .map_err(read_error)?;
         // Always check the original intent, token, browser and version.
         // A waiting request must not replace the winner's target.
-        tx.query_opt(
-            "SELECT id FROM public.pending_auth_sessions WHERE id=$1 AND session_token=$2
+        // Capture the original bounded promo under the issuing row's xmin.
+        // Do not put it in the public choice projection or reload after COMMIT.
+        let row = tx
+            .query_opt(
+                "SELECT CASE WHEN jsonb_typeof(local_flow_state->'promo_code')='string'
+                      AND octet_length(local_flow_state->>'promo_code')<=2048
+                    THEN local_flow_state->>'promo_code' END
+             FROM public.pending_auth_sessions WHERE id=$1 AND session_token=$2
                AND browser_session_key=$3 AND xmin::text::bigint=$4 AND target_user_id IS NULL
                AND consumed_at IS NULL AND intent='login' AND resolved_email=''
                AND local_flow_state#>>'{completion_response,step}'='create_account_required'
              FOR UPDATE",
-            &[&receipt.session, &token, &browser, &receipt.session_version],
-        )
-        .await
-        .map_err(read_error)?
-        .ok_or(ProfileError::CredentialsChanged)?;
+                &[&receipt.session, &token, &browser, &receipt.session_version],
+            )
+            .await
+            .map_err(read_error)?
+            .ok_or(ProfileError::CredentialsChanged)?;
         let context = inspect(tx, receipt, stamp, token, browser)
             .await
             .map_err(|_| ProfileError::DataLimit)?;
@@ -111,6 +118,7 @@ impl<'a> CreationRequest<'a> {
         Ok(LockedCreation {
             request: self,
             tx,
+            promo: row.try_get(0).map_err(read_error)?,
             fields,
             display_name,
             avatar,
@@ -136,6 +144,7 @@ impl LocalStore {
         self.identity_write(async move |tx| {
             let LockedCreation {
                 request: original,
+                promo: _, // Never include reward data in a choice response.
                 tx,
                 mut fields,
                 display_name,

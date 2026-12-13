@@ -190,6 +190,7 @@ impl LocalStore {
             browser,
             email,
             password_hash,
+            affiliate_code,
             invitation,
             quota,
             address_policy,
@@ -199,9 +200,10 @@ impl LocalStore {
         if password_hash.len() != 60 || password_hash.contains('\0') {
             return Err(RegistrationError::InvalidInput.into());
         }
-        let ((held, user, staged), lease, _admitted) = self
+        let ((held, user, staged, promo), lease, _admitted) = self
             .identity_write_retained(async move |tx| {
-                let locked = request.lock(tx, safe).await?;
+                let mut locked = request.lock(tx, safe).await?;
+                let promo = locked.promo.take();
                 let staged = locked
                     .stage_signup(password_hash, invitation, quota, choice, address_policy)
                     .await?;
@@ -228,7 +230,7 @@ impl LocalStore {
                     // Returning Ok(None) here would commit the user and the claim.
                     return Err(ProfileError::CredentialsChanged);
                 }
-                Ok((held, user, staged))
+                Ok((held, user, staged, promo))
             })
             .await?;
         // Use the exact settings snapshot accepted by the final row check.
@@ -236,6 +238,11 @@ impl LocalStore {
         let settings: Vec<_> = KEYS.iter().map(|&key| (key, staged.get(key))).collect();
         let mut slot = Some(lease);
         self.apply_signup_defaults(&mut slot, user.id, &settings, &LINUXDO)
+            .await;
+        // Login must use the exact identity used to prepare the pair. A later
+        // promo read must not silently switch to changed credentials.
+        let _ = self
+            .apply_signup_rewards(&mut slot, user.id, affiliate_code, promo.as_deref())
             .await;
         Ok((held, user))
     }

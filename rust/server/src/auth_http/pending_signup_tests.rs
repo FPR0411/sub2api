@@ -18,6 +18,9 @@ struct Fixture {
 }
 impl Fixture {
     async fn open() -> Self {
+        Self::with_promo(None).await
+    }
+    async fn with_promo(promo: Option<&str>) -> Self {
         assert_eq!(std::env::var("SUB2API_LOCAL_DB_TESTS").as_deref(), Ok("1"));
         let (db, driver) = tokio_postgres::connect(DSN, tokio_postgres::NoTls)
             .await
@@ -61,7 +64,7 @@ impl Fixture {
                 browser: &browser,
                 claims: &claims,
                 redirect: "/usage",
-                promo: None,
+                promo,
             })
             .await
             .unwrap();
@@ -88,8 +91,17 @@ impl Fixture {
         }
     }
     async fn submit(&self, password: &str) -> Result<Value, Response> {
+        self.submit_with(password, "", "").await
+    }
+    async fn submit_with(
+        &self,
+        password: &str,
+        affiliate: &str,
+        replacement: &str,
+    ) -> Result<Value, Response> {
         let raw = Zeroizing::new(
             json!({"email":self.email.to_ascii_uppercase(),"password":password,
+            "aff_code":affiliate,"promo_code":replacement,
             "adopt_display_name":true,"adopt_avatar":false,"verify_code":self.code.as_str()})
             .to_string(),
         );
@@ -156,7 +168,7 @@ impl Fixture {
             )
             .await
             .unwrap(),
-            3
+            self.keys.len() as u64
         );
         tx.commit().await.unwrap();
     }
@@ -352,3 +364,6 @@ async fn cancelling_while_prepared_releases_both_reservations() {
 async fn proof_expiring_during_final_lock_wait_rolls_back_without_publication() {
     while_prepared(true).await;
 }
+
+#[path = "pending_reward_tests.rs"]
+mod rewards;
