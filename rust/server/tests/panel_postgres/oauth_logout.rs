@@ -3,13 +3,13 @@ use super::{Binding, LOGOUT, Reply, SET_COOKIE, StatusCode, Value, call, json};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::collections::BTreeSet;
 
-const SESSION: &str = "oauth_pending_session";
-const BROWSER: &str = "oauth_pending_browser_session";
+pub(super) const SESSION: &str = "oauth_pending_session";
+pub(super) const BROWSER: &str = "oauth_pending_browser_session";
 
-fn encoded(name: &str, value: &str) -> String {
+pub(super) fn encoded(name: &str, value: &str) -> String {
     format!("{name}={}", URL_SAFE_NO_PAD.encode(value))
 }
-fn pair(token: &str, key: &str) -> String {
+pub(super) fn pair(token: &str, key: &str) -> String {
     format!("{}; {}", encoded(SESSION, token), encoded(BROWSER, key))
 }
 async fn logout(b: &Binding, cookies: &[&str]) -> Reply {
@@ -64,12 +64,12 @@ fn cleared(reply: &Reply, secure: bool) {
     assert!(expected.is_empty());
 }
 
-struct Pending {
-    id: i64,
-    token: String,
+pub(super) struct Pending {
+    pub(super) id: i64,
+    pub(super) token: String,
 }
 impl Pending {
-    async fn new(b: &Binding, label: &str, key: &str) -> Self {
+    pub(super) async fn new(b: &Binding, label: &str, key: &str) -> Self {
         let token = format!("{}-logout-{label}", b.f.prefix);
         let id = b.f.db.query_one(
             "INSERT INTO public.pending_auth_sessions(session_token,intent,provider_type,provider_key,provider_subject,
@@ -82,7 +82,7 @@ impl Pending {
         ).await.unwrap().get(0);
         Self { id, token }
     }
-    async fn version(&self, b: &Binding) -> String {
+    pub(super) async fn version(&self, b: &Binding) -> String {
         b.f.db
             .query_one(
                 "SELECT xmin::text FROM public.pending_auth_sessions WHERE id=$1",
@@ -92,7 +92,7 @@ impl Pending {
             .unwrap()
             .get(0)
     }
-    async fn consumed(&self, b: &Binding) -> bool {
+    pub(super) async fn consumed(&self, b: &Binding) -> bool {
         b.f.db
             .query_one(
                 "SELECT consumed_at IS NOT NULL FROM public.pending_auth_sessions WHERE id=$1",
@@ -102,7 +102,7 @@ impl Pending {
             .unwrap()
             .get(0)
     }
-    async fn remove(&self, b: &Binding) {
+    pub(super) async fn remove(&self, b: &Binding) {
         b.f.db
             .execute(
                 "DELETE FROM public.pending_auth_sessions WHERE id=$1 AND session_token=$2",

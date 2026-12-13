@@ -1,4 +1,4 @@
-//! Parse only the two browser credentials needed by logout. Provider cookies
+//! Parse only the two browser credentials needed by logout and exchange. Provider cookies
 //! are expired by name and path; their values must never be reflected.
 use super::bind_cookie;
 use axum::{
@@ -103,6 +103,24 @@ fn decode(raw: &[u8]) -> Option<Zeroizing<String>> {
         return None;
     }
     Some(decoded)
+}
+
+pub(crate) fn clear_pending(response: &mut Response, secure: bool) {
+    for name in [SESSION, BROWSER] {
+        response.headers_mut().append(
+            SET_COOKIE,
+            bind_cookie::scoped(name, "", bind_cookie::OAUTH_PATH, secure),
+        );
+    }
+}
+
+pub(crate) fn pending_session(headers: &HeaderMap) -> Option<Zeroizing<String>> {
+    let (_, raw) = bind_cookie::pairs(headers).find(|(name, _)| *name == SESSION)?;
+    decode(raw)
+}
+pub(crate) fn pending_browser(headers: &HeaderMap) -> Option<Zeroizing<String>> {
+    let (_, raw) = bind_cookie::pairs(headers).find(|(name, _)| *name == BROWSER)?;
+    decode(raw)
 }
 
 pub(crate) struct Logout {

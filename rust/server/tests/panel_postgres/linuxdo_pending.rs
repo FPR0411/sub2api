@@ -320,3 +320,52 @@ async fn store_refuses_unknown_nested_or_missing_claims_even_if_called_directly(
     assert_eq!(results, [true, true, true]);
     assert!(saved.is_empty());
 }
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn issued_pair_reaches_the_exchange_boundary_without_consumption_or_adoption() {
+    let mock = Mock::new().await;
+    let (b, jar, q) = start(&mock).await;
+    let issued_reply = callback(&b, &q, &jar, true).await;
+    let token = cookies(&issued_reply, true)
+        .remove(SESSION)
+        .unwrap_or_default();
+    let raw = format!(
+        "{SESSION}={}; {BROWSER}={}",
+        B64.encode(&token),
+        B64.encode(&jar[BROWSER])
+    );
+    let before = snapshot(&b).await;
+    let mut replies = Vec::new();
+    for body in ["{}", r#"{"adopt_display_name":true,"adopt_avatar":false}"#] {
+        let req = Request::post("/api/v1/auth/oauth/pending/exchange")
+            .header("content-type", "application/json")
+            .header("cookie", &raw)
+            .body(Body::from(body))
+            .unwrap();
+        let (parts, body) = b.app.clone().oneshot(req).await.unwrap().into_parts();
+        replies.push(Reply {
+            status: parts.status,
+            headers: parts.headers,
+            body: body.collect().await.unwrap().to_bytes().to_vec(),
+        });
+    }
+    let after = snapshot(&b).await;
+    let pending = rows(&b).await;
+    let decisions:i64=b.f.db.query_one("SELECT count(*) FROM public.identity_adoption_decisions d JOIN public.pending_auth_sessions s ON s.id=d.pending_auth_session_id WHERE s.target_user_id=$1",&[&b.id]).await.unwrap().get(0);
+    finish(b).await;
+    assert!(!token.is_empty());
+    assert_eq!(before, after);
+    assert_eq!(decisions, 0);
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].get::<_, bool>(7));
+    for r in replies {
+        rejected(
+            &r,
+            501,
+            Some("PENDING_AUTH_COMPLETION_UNSUPPORTED"),
+            "pending OAuth completion is not yet supported",
+        );
+        assert!(!r.headers.contains_key(SET_COOKIE));
+    }
+}

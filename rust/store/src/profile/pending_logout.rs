@@ -4,7 +4,7 @@ use super::{LocalStore, ProfileError, read_error};
 
 // Go treats a blank stored key as a legacy session. Even for those rows,
 // logout requires two nonblank browser cookies before doing any database I/O.
-const GO_SPACE: &str = concat!(
+pub(super) const GO_SPACE: &str = concat!(
     " \t\n\r\u{b}\u{c}\u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}",
     "\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}",
     "\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}",

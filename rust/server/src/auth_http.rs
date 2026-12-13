@@ -1,6 +1,7 @@
 //! Real database/password login with explicitly process-local refresh sessions.
 //! This transport is experimental: auth state is process-local.
 pub(super) mod email_binding;
+pub(super) mod pending_exchange;
 
 use crate::{
     AppState,
@@ -102,20 +103,20 @@ fn rate(state: &AuthState, kind: &str, peer: &str, limit: usize, now: u64) -> Re
         .insert("retry-after", axum::http::HeaderValue::from_static("60"));
     Err(response)
 }
+async fn bounded_body(body: axum::body::Body) -> Result<axum::body::Bytes, Response> {
+    tokio::time::timeout(Duration::from_secs(2), to_bytes(body, BODY_LIMIT))
+        .await
+        .map_err(|_| bad_request("Invalid request: body timed out"))?
+        .map_err(|_| {
+            failure(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "REQUEST_TOO_LARGE",
+                "request body exceeds limit",
+            )
+        })
+}
 pub(super) async fn body<T: for<'de> Deserialize<'de>>(request: Request) -> Result<T, Response> {
-    let bytes = tokio::time::timeout(
-        Duration::from_secs(2),
-        to_bytes(request.into_body(), BODY_LIMIT),
-    )
-    .await
-    .map_err(|_| bad_request("Invalid request: body timed out"))?
-    .map_err(|_| {
-        failure(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "REQUEST_TOO_LARGE",
-            "request body exceeds limit",
-        )
-    })?;
+    let bytes = bounded_body(request.into_body()).await?;
     serde_json::from_slice(&bytes).map_err(|_| bad_request("Invalid request: malformed JSON body"))
 }
 #[derive(Default, Deserialize)]

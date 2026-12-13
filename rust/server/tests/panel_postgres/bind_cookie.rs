@@ -9,6 +9,8 @@ use tower::ServiceExt;
 
 #[path = "oauth_logout.rs"]
 mod oauth_logout;
+#[path = "pending_exchange.rs"]
+mod pending_exchange;
 
 const ISSUE: &str = "/api/v1/auth/oauth/bind-token";
 const LOGOUT: &str = "/api/v1/auth/logout";

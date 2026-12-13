@@ -167,6 +167,10 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
         .route("/api/v1/auth/refresh", post(auth_http::refresh))
         .route("/api/v1/auth/logout", post(auth_http::logout))
         .route(
+            "/api/v1/auth/oauth/pending/exchange",
+            post(auth_http::pending_exchange::exchange),
+        )
+        .route(
             "/api/v1/auth/oauth/linuxdo/bind/start",
             get(panel::linuxdo_start::bind),
         )

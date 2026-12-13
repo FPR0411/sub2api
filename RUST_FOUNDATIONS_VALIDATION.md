@@ -738,3 +738,31 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 150 passed outside opt-in suites
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Pending OAuth exchange preflight — P3.22o
+
+New `POST /api/v1/auth/oauth/pending/exchange` (53/743 mounted, not a parity percentage). Compared `rust/server/src/lib.rs` with `e8530364969d56b7f5522aac08fdea9a266a3e23` by extracting verbs from each `.route` including chained methods. The only added pattern was this POST. Excluded `/readyz` and the literal DELETE `/api/v1/user/account-bindings/email` already covered by the provider wildcard. The refreshed ledger groups 3 common, 15 auth, 33 user, 1 admin and 1 gateway pattern. The original source audit and its historical counts do not establish runtime parity.
+
+Baseline: `backend/internal/server/routes/auth.go:121-125`, `server/middleware/backend_mode_guard.go:32-91`, `handler/auth_oauth_pending_flow.go:56-59,127-169,273-285,462-475,1898-1951`, `service/auth_pending_identity_service.go:27-33,312-346,422-441`, `frontend/src/api/auth.ts:260-272,665-679`.
+
+* Process-local 20 requests per rolling 60 s per direct peer, before parsing or querying; rate exhaustion returns 429 without clearing cookies. No Redis or trusted forwarded-peer equivalence. Reused the auth body cap (16 KiB, 2 s). Missing, JSON whitespace, null, empty object, unrelated keys and nullable booleans are accepted. Every recognized occurrence is type-checked. Invalid input is a fixed 400 rather than reflecting parser details. A second JSON document is explicitly rejected; oversize gives 413. Neither clears cookies.
+* Requires both raw unpadded base64url cookies; first occurrence per name wins, 4096 raw bytes per value, no blank, NUL or invalid UTF-8. Authorization cannot replace them. Missing token precedes missing browser, which precedes lookup. In the shared bounded read-only transaction, PostgreSQL returns only a status: consumed before either expiry, then trimmed browser match, then object shape. Uses database statement time. A blank legacy stored key still requires a nonblank submitted key; stored keys over 4096 bytes are rejected. This does not authorize any later mutation. Invalid sessions clear exactly the two scoped cookies, with conditional Secure. No-store on responses. Valid completion objects stop at 501 with cookies intact, no returned credentials, adoption decision, account mutation or consumption.
+* Tests exercised malformed and repeated input, the two body limits, separate peers, cookie order and scope, backend mode, a concurrent row lock and subsequent logout, plus the actual synthetic LinuxDo start/callback pair through two exchanges. The initial test build needed two header API fixes, not counted as RED. The database returned to zero pending rows; the same 15 older fixture users remained. No live provider, browser, schema migration or deployment.
+* Offline `GO111MODULE=off GOPROXY=off go run target/p322o.go` extracted baseline decision binding, state validation, completion shape and cookie removal. Substituted a minimal record, sentinel errors, `json.Decoder.Decode` and `httptest` for Ent/Gin. Passed 10 input cases (including the single-decode trailing-document difference), 7 status checks, 2 deletion pairs and 3 payload shapes.
+
+Local commands (`SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`):
+
+```text
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 bind_cookie::pending_exchange::  # RED: five missing route failures (404)
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 issuance::issued_pair_reaches pending_exchange::stalled_body  # RED: both 404
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 pending_exchange:: issuance::issued_pair_reaches  # GREEN: 7 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 pending_exchange::optional_decision pending_exchange::preflight_does_not_wait  # RED: Value silently replaced invalid duplicate (404 vs 400); lock/logout passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 bind_cookie::pending_exchange:: issuance::issued_pair_reaches  # GREEN: 8 passed with map visitor
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo fmt --all --check  # passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 linuxdo_exchange::userinfo::tests email_binding::linuxdo_start:: email_binding::bind_cookie:: email_binding::identity_start::  # 74 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 168 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 150 passed outside opt-in suites
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

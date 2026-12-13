@@ -270,7 +270,7 @@ impl LocalStore {
         })
     }
 
-    async fn registration_read<T>(
+    pub(crate) async fn registration_read<T>(
         &self,
         read: impl AsyncFnOnce(&deadpool_postgres::Transaction<'_>) -> Result<T, RegistrationError>,
     ) -> Result<T, RegistrationError> {

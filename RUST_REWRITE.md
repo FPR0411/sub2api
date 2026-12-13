@@ -262,9 +262,13 @@ An explicit second opt-in permits a same-origin GET after token exchange. Both o
 
 Only the in-process Rust fixture can opt into this write. The store confirms the disposable database and active synthetic target inside the transaction, locks that target and checks for a prior session on the same browser key. Only a confirmed commit issues the Go-shaped cookie. The tests cover lock failure, collision rollback, concurrent requests, logout and replay of the retained pair. No permanent identity, login, entitlement or adoption decision is created. This is not end-to-end replay protection or a production OAuth callback.
 
-### Next slice — P3.22o pending exchange request and session validation
+### Closed slice — P3.22o pending exchange validation
 
-Compare `backend/internal/server/routes/auth.go:121-125`, `backend/internal/handler/auth_oauth_pending_flow.go:1898-1951` and `backend/internal/service/auth_pending_identity_service.go:312-345,422-441`. Add the bounded `POST /api/v1/auth/oauth/pending/exchange` request, rate limiting, adoption-input checks, both scoped cookies, status precedence, expiry and browser validation. Do not expose upstream tokens, mutate or consume sessions during validation. Fail explicitly for unimplemented completion states. Keep adoption, identity conflict handling and final binding in separate transactions/slices as required by the Go contract.
+The new POST route validates optional decisions, cookies and session state without loading credentials or writing to PostgreSQL. It distinguishes consumed, expired, mismatched and malformed sessions. The first valid completion object still produces an explicit 501 with no cookie changes. The isolated callback-to-exchange test confirms that even an explicit decision does not yet mutate the account. 53/743 baseline patterns mounted; three focused matches and 50 partial.
+
+### Next slice — P3.22p read-only LinuxDo profile suggestion
+
+Compare `backend/internal/handler/auth_oauth_pending_flow.go:333-373,1369-1390,1428-1445,1549-1575,1937-2022` and the LinuxDo callback view. For a matching current-user binding with suggestions and no decision, return only the bounded, allowlisted adoption prompt and a safe local redirect. Preserve browser cookies and session; never return provider credentials or take a target from user input. Treat ambiguous, terminal and login flows separately. Before any later mutation lock and revalidate the row, browser, target and identity ownership; a successful preflight is not authorization.
 
 ## Delivery gates
 
