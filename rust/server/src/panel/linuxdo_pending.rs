@@ -10,7 +10,7 @@ use axum::{
 };
 use base64::Engine;
 use std::fmt::Write;
-use sub2api_store::profile::PendingLinuxDoFixture;
+use sub2api_store::profile::{LinuxDoFixtureIntent, PendingLinuxDoFixture, ProfileError};
 use zeroize::Zeroizing;
 
 fn opaque_token() -> Option<Zeroizing<String>> {
@@ -26,7 +26,7 @@ fn opaque_token() -> Option<Zeroizing<String>> {
 pub(super) async fn issue(
     flow: &Flow<'_>,
     headers: &HeaderMap,
-    target: i64,
+    intent: LinuxDoFixtureIntent,
     browser: &str,
     claims: &impl serde::Serialize,
 ) -> Option<Response> {
@@ -43,9 +43,9 @@ pub(super) async fn issue(
         .unwrap_or("/dashboard");
     let promo = cookie(headers, "oauth_promo_code");
     let claims = serde_json::to_value(claims).ok()?;
-    let receipt = store
+    let receipt = match store
         .create_linuxdo_fixture_session(PendingLinuxDoFixture {
-            target,
+            intent,
             browser,
             token: &token,
             redirect,
@@ -53,7 +53,20 @@ pub(super) async fn issue(
             claims: &claims,
         })
         .await
-        .ok()?;
+    {
+        Ok(receipt) => receipt,
+        Err(ProfileError::Missing) if matches!(intent, LinuxDoFixtureIntent::Login) => {
+            return Some(super::login_unsupported());
+        }
+        Err(ProfileError::InactiveOwner) if matches!(intent, LinuxDoFixtureIntent::Login) => {
+            return Some(super::redirect(
+                "session_error",
+                "USER_NOT_ACTIVE",
+                "user is not active",
+            ));
+        }
+        Err(_) => return None,
+    };
     mock.remember(&token, receipt, slot)?;
     // Never send a usable cookie until COMMIT has been acknowledged.
     let mut response = StatusCode::FOUND.into_response();

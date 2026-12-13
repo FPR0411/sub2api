@@ -2,7 +2,7 @@
 //! issued by this process may enter this transaction. No login or tokens.
 use super::{
     LinuxDoFixtureChoice, LinuxDoFixtureReceipt, LocalStore, ProfileError, linuxdo_avatar_allowed,
-    lock_target, read_error,
+    lock_user, read_error,
 };
 use crate::profile::{StoredAvatar, first_bind, pending_logout, upsert_avatar};
 use deadpool_postgres::Transaction;
@@ -25,6 +25,7 @@ impl LocalStore {
         choice: LinuxDoFixtureChoice,
     ) -> Result<bool, ProfileError> {
         if std::env::var("SUB2API_LOCAL_DB_TESTS").as_deref() != Ok("1")
+            || receipt.login_identity.is_some()
             || !receipt.live()
             || token.len() != 48
             || browser.len() != 43
@@ -39,7 +40,7 @@ impl LocalStore {
                 // Same order as issuance. The user version also rejects changes to
                 // the login address, password, status or role since the callback.
                 let target = receipt.target;
-                if lock_target(tx, target).await? != Some(receipt.user_version) {
+                if lock_user(tx, Some(target), "").await?.map(|u|u.version) != Some(receipt.user_version) {
                     return Ok(false);
                 }
                 let session = receipt.session;

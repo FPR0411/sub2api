@@ -885,3 +885,25 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 150 passed outside opt-in suites
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Existing LinuxDo identity to pending login (isolated fixture) — P3.23b
+
+Parent `deb688498c9b98f0fc7f1f73053edcda1c60be8c`. No new route or migration. Coverage remains 55/743 mounted (three focused matches, 52 partial). This extends the P3.23a login callback only for the in-process test fixture. Normal JSON, including loopback exchange settings without the private fixture, still stops at `501 LINUXDO_LOGIN_UNSUPPORTED` before login exchange.
+
+* Compared `aa5d53fe81509314f371d53e3b3aa6495ac88b00` Go sources `backend/internal/handler/auth_linuxdo_oauth.go:208-323`, `auth_oauth_pending_flow.go:234-271,521-541,1088-1103` and `backend/internal/service/auth_service.go:28`. `GO111MODULE=off GOPROXY=off go run target/p323b.go` ran nine cases using extracted lookup and active-user helpers and the existing-owner callback branch. In-memory query and handler adapters checked the predicates, status, error and payload, not a running Go service or Ent integration.
+* Axum GET start and callback used the local synthetic token and profile server, optional PKCE enabled, and the designated PostgreSQL 16.16 database. Missing or unknown callback intent is not accepted as login. A stale target, invalid state, browser key or verifier cannot trigger the mock. Provider errors are fixed, with no raw details. The case-sensitive identity key is `(linuxdo, linuxdo, subject)`. Missing, deleted or out-of-fixture owners stop at 501, never at email matching or registration. Disabled owners return the Go `USER_NOT_ACTIVE` fragment. As in Go, only the login check trims and case-folds status; the dedicated binding path retains its exact active check.
+* Within a single transaction, lock the synthetic user first, then recheck the full identity and owner under lock. Test contention on either row (500 ms lock limit) and removal during a confirmed wait. A second callback from the same browser cannot issue for the same owner or the same LinuxDo subject after a transfer, even after logout. The login receipt pins user, identity and pending versions. It cannot authorize binding. The 15-minute pending row stores local `resolved_email`, distinct synthetic and compatibility addresses in claims, browser key, redirect and optional promo. Only an acknowledged commit gets the ten-minute scoped pending cookie. No change to identity, account, decisions or grants; no login tokens. Pending exchange still returns 501 for matching login, 401 for a browser mismatch or consumed session.
+* Opt-in `SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`, serial local suites. Before and after: `sub2api_rust_panel_test`, `127.0.0.1:55432`, 306 migrations, 15 prior synthetic users, no pending rows, adoption decisions or matching LinuxDo fixture identity. No real provider, frontend browser run, deployment or production parity claim.
+
+```text
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 issuance::existing_login::  # RED: 6 failures (501 instead of 302), 2 guard passes; GREEN: 8 passed
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 existing_login::a_login_receipt existing_login::a_removed_link existing_login::login_matches  # RED: 2 passed, mixed-case padded active status did not redirect to success
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 issuance::existing_login::  # GREEN: 11 passed
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 linuxdo_exchange::userinfo::tests email_binding:: first_bind  # 160 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 220 passed, including 83 LinuxDo start and callback tests
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 150 passed outside opt-in suites
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

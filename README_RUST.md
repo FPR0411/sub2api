@@ -44,7 +44,7 @@ cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignor
 
 Vue 实际调用的 `POST /api/v1/auth/oauth/bind-token` 已接入。通过鉴权后返回空的 204 响应，并设置仅限 `/api/v1/auth/oauth` 路径的 HttpOnly Cookie，有效期 10 分钟。
 
-`GET` 和 `POST /api/v1/auth/oauth/linuxdo/start` 已支持发起 LinuxDo 登录。GET 返回 302，POST 返回 Vue 所需的 `data.authorize_url`，后端不跟随跳转。POST 按直连 IP 在单进程内每分钟最多 20 次，请求体上限 16 KiB，读取超时 2 秒。仅开启 Turnstile 不影响该入口；启用腾讯或阿里云验证码时返回 `501 CAPTCHA_UNSUPPORTED`，多个验证码服务同时启用时返回 `503 CAPTCHA_PROVIDER_CONFLICT`。普通登录会清除旧绑定目标，通过校验的登录回调仍返回 `501 LINUXDO_LOGIN_UNSUPPORTED`，不创建账号或签发登录令牌。显式传入 `intent=bind` 或 `intent=bind_current_user` 时还需校验绑定 Cookie。
+`GET` 和 `POST /api/v1/auth/oauth/linuxdo/start` 已支持发起 LinuxDo 登录。GET 返回 302，POST 返回 Vue 所需的 `data.authorize_url`，后端不跟随跳转。POST 按直连 IP 在单进程内每分钟最多 20 次，请求体上限 16 KiB，读取超时 2 秒。仅开启 Turnstile 不影响该入口；启用腾讯或阿里云验证码时返回 `501 CAPTCHA_UNSUPPORTED`，多个验证码服务同时启用时返回 `503 CAPTCHA_PROVIDER_CONFLICT`。登录会清除旧绑定目标。普通 JSON 配置下，通过校验的登录回调仍返回 `501 LINUXDO_LOGIN_UNSUPPORTED`，不创建账号或签发登录令牌。显式传入 `intent=bind` 或 `intent=bind_current_user` 时还需校验绑定 Cookie。
 
 `GET /api/v1/auth/oauth/linuxdo/bind/start` 已支持发起 LinuxDo 绑定。它会重新校验 Cookie 对应的用户，清除交接 Cookie，并返回 302 授权地址。开关、客户端 ID、密钥和回调地址读取现有 PostgreSQL 设置。可在 Rust 的 `linuxdo_connect` 中配置 `use_pkce`（默认关闭）、`scopes`（默认 `user`），或用数字回环地址覆盖 `authorize_url` 做本地测试。后端不会跟随跳转。
 
@@ -52,9 +52,11 @@ Vue 实际调用的 `POST /api/v1/auth/oauth/bind-token` 已接入。通过鉴�
 
 仅在隔离测试中，可通过 `linuxdo_connect.local_token_mock` 指定 `client_secret_post`、`client_secret_basic` 或 `none`。模拟交换只接受约定的合成凭据和 `mock-` 前缀授权码，请求发到本机模拟授权端点同源的 `/oauth2/token`。不要修改现有部署的密钥来运行测试。只开启令牌模拟时，交换成功后返回 `501 LINUXDO_USERINFO_UNSUPPORTED`。
 
-同时设置 `linuxdo_connect.local_userinfo_mock: true` 后，后端会向同一本机模拟服务发送 `GET /api/user`。令牌交换和资料请求共用 2 秒超时，每个响应体上限 64 KiB。账号邮箱由 LinuxDo 用户标识生成，不使用服务商返回的邮箱匹配本地账号。资料校验成功后返回 `501 LINUXDO_PENDING_UNSUPPORTED`，不创建待授权会话或写入账号绑定。
+绑定流程同时设置 `linuxdo_connect.local_userinfo_mock: true` 后，后端会向同一本机模拟服务发送 `GET /api/user`。令牌交换和资料请求共用 2 秒超时，每个响应体上限 64 KiB。账号邮箱由 LinuxDo 用户标识生成，不使用服务商返回的邮箱匹配本地账号。资料校验成功后返回 `501 LINUXDO_PENDING_UNSUPPORTED`，不创建待授权会话或写入账号绑定。
 
 隔离测试已验证待授权会话写入：仅 Rust 测试程序可在进程内为指定测试库的合成用户开启，普通 JSON 配置不能开启。会话有效期 15 分钟，事务提交成功后才发送 10 分钟有效的 Cookie。这不代表已完成身份绑定或登录。
+
+隔离测试中，已绑定 LinuxDo 的合成账号可通过登录回调创建 `intent=login` 的待授权会话。后端按 `provider_type`、`provider_key` 和 `provider_subject` 精确匹配，锁定用户后再次核对归属。`resolved_email` 取自本地账号，不按第三方邮箱认定身份。该会话不能用于确认绑定，不会发放首次绑定权益或登录令牌。
 
 `POST /api/v1/auth/oauth/pending/exchange` 默认只校验会话，不写入数据库。每个直连 IP 在单进程内每分钟最多请求 20 次。会话不存在、已使用、已过期或浏览器不匹配时，仅清除两枚待授权 Cookie。符合条件的 LinuxDo 当前用户绑定会话在尚未做出选择时，可返回 `200` 和 Vue 所需的昵称或头像建议，不会修改账号。普通配置下，提交采纳或拒绝的选择、登录等尚未实现的流程仍返回 `501 PENDING_AUTH_COMPLETION_UNSUPPORTED`，保留会话和 Cookie。
 

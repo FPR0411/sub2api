@@ -18,7 +18,7 @@ async fn prepared(mock: &Mock) -> (Binding, String) {
     let raw = issue(&b, &jar, &q).await;
     (b, raw)
 }
-async fn post(app: &axum::Router, raw: &str, body: &str) -> Reply {
+pub(super) async fn post(app: &axum::Router, raw: &str, body: &str) -> Reply {
     let req = Request::post(API)
         .header("content-type", "application/json")
         .header("cookie", raw)

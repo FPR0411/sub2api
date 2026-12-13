@@ -19,7 +19,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ring::hmac;
 use std::{borrow::Cow, sync::Arc};
-use sub2api_store::LocalStore;
+use sub2api_store::{LocalStore, profile::LinuxDoFixtureIntent};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 #[path = "linuxdo_pending.rs"]
@@ -119,6 +119,13 @@ fn signed_id(signed: &str, secret: &str) -> Option<i64> {
     hmac::verify(&key, payload.as_bytes(), &B64.decode(mac).ok()?).ok()?;
     Some(id)
 }
+fn login_unsupported() -> Response {
+    failure(
+        StatusCode::NOT_IMPLEMENTED,
+        "LINUXDO_LOGIN_UNSUPPORTED",
+        "LinuxDo login is not yet supported",
+    )
+}
 async fn validate(headers: &HeaderMap, state: &str, flow: &Flow<'_>, code: &str) -> Response {
     if !cookie(headers, STATE)
         .is_some_and(|v| nonce(&v) && bool::from(v.as_bytes().ct_eq(state.as_bytes())))
@@ -143,23 +150,21 @@ async fn validate(headers: &HeaderMap, state: &str, flow: &Flow<'_>, code: &str)
         return redirect("missing_verifier", "missing pkce verifier", "");
     }
     let intent = cookie(headers, INTENT);
-    let binding = intent
-        .as_ref()
-        .is_some_and(|value| super::bind_intent(value));
-    if !binding && !bind_cookie::pairs(headers).any(|(name, _)| name == TARGET) {
-        return failure(
-            StatusCode::NOT_IMPLEMENTED,
-            "LINUXDO_LOGIN_UNSUPPORTED",
-            "LinuxDo login is not yet supported",
-        );
-    }
-    // Check the signed target before any exchange, never fall back to login
-    // when a binding cookie is present and the intent has changed.
-    let Some(target) = cookie(headers, TARGET)
-        .filter(|_| binding)
-        .and_then(|v| signed_id(&v, flow.secret))
-    else {
-        return redirect("invalid_state", "invalid oauth bind target", "");
+    let intent = if intent.as_ref().is_some_and(|v| super::bind_intent(v)) {
+        let Some(id) = cookie(headers, TARGET).and_then(|v| signed_id(&v, flow.secret)) else {
+            return redirect("invalid_state", "invalid oauth bind target", "");
+        };
+        LinuxDoFixtureIntent::Bind(id)
+    } else {
+        // A left-over target is never a login. Only the isolated fixture may
+        // exchange a code, and only with the login intent issued by /start.
+        if bind_cookie::pairs(headers).any(|(name, _)| name == TARGET) {
+            return redirect("invalid_state", "invalid oauth bind target", "");
+        }
+        if flow.fixture.is_none() || intent.as_ref().is_none_or(|v| v.as_str() != "login") {
+            return login_unsupported();
+        }
+        LinuxDoFixtureIntent::Login
     };
     let Some((mock, callback)) = flow.mock else {
         return failure(
@@ -173,11 +178,15 @@ async fn validate(headers: &HeaderMap, state: &str, flow: &Flow<'_>, code: &str)
         .await
     {
         Ok(Some(claims)) if flow.fixture.is_some() => {
-            let Some(response) = pending::issue(flow, headers, target, &browser, &claims).await
-            else {
-                return redirect("session_error", "failed to continue oauth bind", "");
-            };
-            response
+            pending::issue(flow, headers, intent, &browser, &claims)
+                .await
+                .unwrap_or_else(|| {
+                    let msg = match intent {
+                        LinuxDoFixtureIntent::Bind(_) => "failed to continue oauth bind",
+                        LinuxDoFixtureIntent::Login => "failed to continue oauth login",
+                    };
+                    redirect("session_error", msg, "")
+                })
         }
         Ok(Some(_)) => failure(
             StatusCode::NOT_IMPLEMENTED,

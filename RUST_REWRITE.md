@@ -286,9 +286,13 @@ The original mock accepts all four explicit name/avatar choices for eligible sug
 
 `/api/v1/auth/oauth/linuxdo/start` now issues an authorization redirect on GET and the Vue JSON envelope on POST. Both reuse the binding cookies, state, return path and optional PKCE logic but clear stale targets for login. Explicit binding intent requires the same verified handoff. Backend mode precedes the process-local POST budget. Turnstile alone does not gate this flow; Tencent and Aliyun are unsupported and fail closed. Ten new tests include a login start through the current callback boundary (501, no account or token). Now 55/743 baseline patterns mounted, three focused matches and 52 partial.
 
-### Next slice — P3.23b LinuxDo login callback for an existing identity
+### Closed slice — P3.23b LinuxDo login callback for an existing identity (isolated fixture)
 
-Follow `backend/internal/handler/auth_linuxdo_oauth.go:208-323` and `findOAuthIdentityUser`. Use the bounded loopback exchange and synthetic database guard to cover an existing active identity matched by the full provider triple. Keep binding and login intents separate. Check browser state, provider failures, missing or changed owner and collisions; never treat provider email as login authority. Test the resulting pending handoff separately from login token issuance. Leave real providers, new-account decisions, captcha services and distributed state explicitly open.
+With the in-process fixture, an explicit login can now reach the loopback token and userinfo endpoints. The store finds an existing active synthetic owner by the complete provider key, locks the user, then locks and rechecks the identity. A login handoff records the local address, preserves the separate upstream claims and returns the pending cookie only after commit. Its receipt cannot authorize a binding. Tests cover concurrent callbacks, unbinding while waiting, changed ownership, browser checks and logout. No signup, grant or token issuance. Ordinary JSON still returns 501 before login exchange. No router changes: 55/743 mounted, three focused matches and 52 partial.
+
+### Next slice — P3.23c Existing LinuxDo login: completion eligibility and denial paths
+
+Compare `backend/internal/handler/auth_oauth_pending_flow.go:1428-1445,1896-2066` and Vue handling. For a pending login issued by the same isolated fixture, recheck the user, identity, session and browser before any completion. Test backend mode and status changes, changed ownership, expiry, logout and competing requests. An existing link should not enter the binding/adoption prompt. Keep success with token issuance a separate transaction and resource review; do not treat a passed eligibility check as a logged-in user. No real provider, unlinked identity registration or distributed session changes in that slice.
 
 ## Delivery gates
 

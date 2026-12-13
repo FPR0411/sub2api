@@ -6,7 +6,8 @@ pub use pending_exchange::PendingExchange;
 mod pending_linuxdo;
 mod pending_logout;
 pub use pending_linuxdo::{
-    LinuxDoFixtureChoice, LinuxDoFixtureReceipt, PendingLinuxDoFixture, linuxdo_avatar_allowed,
+    LinuxDoFixtureChoice, LinuxDoFixtureIntent, LinuxDoFixtureReceipt, PendingLinuxDoFixture,
+    linuxdo_avatar_allowed,
 };
 mod sessions;
 pub use sessions::{SessionAudit, SessionEvent};
@@ -90,6 +91,8 @@ pub enum ProfileError {
     Timeout,
     #[error("profile owner no longer active")]
     Missing,
+    #[error("linked user is inactive")]
+    InactiveOwner,
     #[error("invalid sign-in provider")]
     InvalidProvider,
     #[error("cannot remove the last sign-in method")]

@@ -31,8 +31,16 @@ pub fn linuxdo_avatar_allowed(url: &str) -> bool {
     })
 }
 
+// Only a signed binding carries a target. Login resolves ownership from the
+// provider triple, never from a user ID in the request or an upstream email.
+#[derive(Clone, Copy)]
+pub enum LinuxDoFixtureIntent {
+    Bind(i64),
+    Login,
+}
+
 pub struct PendingLinuxDoFixture<'a> {
-    pub target: i64,
+    pub intent: LinuxDoFixtureIntent,
     pub browser: &'a str,
     pub token: &'a str,
     pub redirect: &'a str,
@@ -69,14 +77,16 @@ impl LocalStore {
         input: PendingLinuxDoFixture<'_>,
     ) -> Result<LinuxDoFixtureReceipt, ProfileError> {
         let PendingLinuxDoFixture {
-            target,
+            intent,
             browser,
             token,
             redirect,
             promo,
             claims,
         } = input;
-        if std::env::var("SUB2API_LOCAL_DB_TESTS").as_deref() != Ok("1") || target <= 0 {
+        if std::env::var("SUB2API_LOCAL_DB_TESTS").as_deref() != Ok("1")
+            || matches!(intent, LinuxDoFixtureIntent::Bind(id) if id <= 0)
+        {
             return Err(ProfileError::Missing);
         }
         if !valid_claims(claims) {
@@ -125,24 +135,39 @@ impl LocalStore {
             tx.batch_execute("SET LOCAL lock_timeout='500ms'")
                 .await
                 .map_err(read_error)?;
-            let user_version = lock_target(tx, target).await?.ok_or(ProfileError::Missing)?;
+            let (signed_target, intent) = match intent {
+                LinuxDoFixtureIntent::Bind(id) => (Some(id), "bind_current_user"),
+                LinuxDoFixtureIntent::Login => (None, "login"),
+            };
+            let owner = lock_user(tx, signed_target, subject).await?.ok_or(ProfileError::Missing)?;
+            let target = owner.id;
+            let login_identity = match signed_target {
+                Some(_) => None,
+                None => Some(lock_identity(tx, target, subject).await?),
+            };
+            // After an owner change the original browser must not be handed
+            // a second login for the same subject, even after consumption.
             let inserted = tx.query_opt(
                 "INSERT INTO public.pending_auth_sessions
                     (session_token,intent,provider_type,provider_key,provider_subject,target_user_id,
                      browser_session_key,redirect_to,resolved_email,upstream_identity_claims,local_flow_state,
                      created_at,updated_at,expires_at)
-                 SELECT $1,'bind_current_user','linuxdo','linuxdo',$2,$3,$4,$5,
-                        ($6::text::jsonb)->>'email',$6::text::jsonb,$7::text::jsonb,
-                        statement_timestamp(),statement_timestamp(),statement_timestamp()+interval '15 minutes'
+                 SELECT $1,$8::text,'linuxdo','linuxdo',$2,$3,$4,$5,
+                         CASE WHEN $8::text='login' THEN $9::text ELSE ($6::text::jsonb)->>'email' END,
+                         $6::text::jsonb,$7::text::jsonb,
+                         statement_timestamp(),statement_timestamp(),statement_timestamp()+interval '15 minutes'
                  WHERE NOT EXISTS (SELECT 1 FROM public.pending_auth_sessions
-                                   WHERE target_user_id=$3 AND browser_session_key=$4)
+                                   WHERE browser_session_key=$4 AND
+                                     (target_user_id=$3 OR ($8::text='login' AND provider_type='linuxdo'
+                                       AND provider_key='linuxdo' AND provider_subject=$2)))
                  RETURNING id, xmin::text::bigint",
-                &[&token, &subject, &target, &browser, &redirect, &claims, &flow],
+                &[&token, &subject, &target, &browser, &redirect, &claims, &flow, &intent, &owner.email],
             ).await.map_err(read_error)?;
             let row = inserted.ok_or(ProfileError::IdentityConflict)?;
             Ok(LinuxDoFixtureReceipt {
                 target,
-                user_version,
+                user_version: owner.version,
+                login_identity,
                 session: row.try_get(0).map_err(read_error)?,
                 session_version: row.try_get(1).map_err(read_error)?,
                 issued: std::time::Instant::now(),
@@ -157,28 +182,73 @@ impl LocalStore {
 pub struct LinuxDoFixtureReceipt {
     target: i64,
     user_version: i64,
+    // Some pins the existing identity (id, xmin) and cannot authorize binding.
+    login_identity: Option<(i64, i64)>,
     session: i64,
     session_version: i64,
     issued: std::time::Instant,
 }
 
-async fn lock_target(
+// Recheck the full key in a fresh statement after the user lock. Unbind and
+// binding confirmation take the user before the identity; keep that order.
+async fn lock_identity(
     tx: &deadpool_postgres::Transaction<'_>,
     target: i64,
-) -> Result<Option<i64>, ProfileError> {
-    // Check the actual connection inside the write transaction, not
-    // only the configured DSN. Never lock a non-fixture user.
-    let user = tx.query_opt(
-        "SELECT xmin::text::bigint FROM public.users WHERE id=$1 AND status='active' AND deleted_at IS NULL
-           AND email ~ '^rust-panel-[0-9]+-[0-9]+-[0-9]+@example[.]invalid$'
-           AND current_database()='sub2api_rust_panel_test' AND current_user='postgres'
-           AND host(inet_server_addr())='127.0.0.1' AND inet_server_port()=55432
-           AND NOT pg_is_in_recovery() AND (SELECT count(*) FROM public.schema_migrations)=306
-         FOR UPDATE",
-        &[&target],
+    subject: &str,
+) -> Result<(i64, i64), ProfileError> {
+    let row = tx
+        .query_opt(
+            "SELECT id,xmin::text::bigint FROM public.auth_identities
+             WHERE provider_type='linuxdo' AND provider_key='linuxdo'
+               AND provider_subject=$1 AND user_id=$2 FOR UPDATE",
+            &[&subject, &target],
+        )
+        .await
+        .map_err(read_error)?
+        .ok_or(ProfileError::IdentityConflict)?;
+    Ok((
+        row.try_get(0).map_err(read_error)?,
+        row.try_get(1).map_err(read_error)?,
+    ))
+}
+
+struct LockedUser {
+    id: i64,
+    version: i64,
+    email: String,
+}
+
+async fn lock_user(
+    tx: &deadpool_postgres::Transaction<'_>,
+    signed_target: Option<i64>,
+    subject: &str,
+) -> Result<Option<LockedUser>, ProfileError> {
+    // Check the actual connection inside the write transaction. COALESCE
+    // short-circuits for binding, where the subject need not be linked yet.
+    let row = tx.query_opt(
+        "SELECT id,xmin::text::bigint,email,status FROM public.users
+          WHERE id=COALESCE($1::bigint, (SELECT user_id FROM public.auth_identities
+                     WHERE provider_type='linuxdo' AND provider_key='linuxdo' AND provider_subject=$2))
+            AND deleted_at IS NULL AND ($1::bigint IS NULL OR status='active')
+            AND email ~ '^rust-panel-[0-9]+-[0-9]+-[0-9]+@example[.]invalid$'
+            AND current_database()='sub2api_rust_panel_test' AND current_user='postgres'
+            AND host(inet_server_addr())='127.0.0.1' AND inet_server_port()=55432
+            AND NOT pg_is_in_recovery() AND (SELECT count(*) FROM public.schema_migrations)=306
+          FOR UPDATE",
+        &[&signed_target, &subject],
     ).await.map_err(read_error)?;
-    user.map(|row| row.try_get(0).map_err(read_error))
-        .transpose()
+    let Some(row) = row else { return Ok(None) };
+    // Go findActiveUserByID trims and folds status (varchar(20)). Binding
+    // keeps its existing exact active predicate in the query above.
+    let status: &str = row.try_get(3).map_err(read_error)?;
+    if !status.trim().eq_ignore_ascii_case("active") {
+        return Err(ProfileError::InactiveOwner);
+    }
+    Ok(Some(LockedUser {
+        id: row.try_get(0).map_err(read_error)?,
+        version: row.try_get(1).map_err(read_error)?,
+        email: row.try_get(2).map_err(read_error)?,
+    }))
 }
 
 #[path = "linuxdo_confirm.rs"]

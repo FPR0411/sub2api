@@ -268,7 +268,7 @@ async fn session_token_collision_rolls_back_and_next_write_can_commit() {
     let mut results = Vec::new();
     for token in [&original, &next_token] {
         let input = PendingLinuxDoFixture {
-            target: b.id,
+            intent: sub2api_store::profile::LinuxDoFixtureIntent::Bind(b.id),
             browser: &jar[STATE],
             token,
             redirect: "/dashboard",
@@ -306,7 +306,7 @@ async fn store_refuses_unknown_nested_or_missing_claims_even_if_called_directly(
         let token = token_for(&b, &index.to_string());
         let browser = B64.encode([index as u8; 32]);
         let input = PendingLinuxDoFixture {
-            target: b.id,
+            intent: sub2api_store::profile::LinuxDoFixtureIntent::Bind(b.id),
             browser: &browser,
             token: &token,
             redirect: "/profile",
@@ -381,3 +381,5 @@ async fn issued_pair_reaches_the_exchange_boundary_without_consumption_or_adopti
 
 #[path = "linuxdo_confirm.rs"]
 mod confirmation;
+#[path = "linuxdo_login_pending.rs"]
+mod existing_login;
