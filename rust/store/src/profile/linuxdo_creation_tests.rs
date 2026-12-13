@@ -10,12 +10,15 @@ use serde_json::json;
 use std::time::Duration;
 
 const ADDRESS: &str = "rust-guard+exact@example.invalid";
-async fn writer() -> deadpool_postgres::Object {
+fn store() -> LocalStore {
     assert_eq!(std::env::var("SUB2API_LOCAL_DB_TESTS").as_deref(), Ok("1"));
     let pg = "host=127.0.0.1 port=55432 user=postgres dbname=sub2api_rust_panel_test"
         .parse()
         .unwrap();
-    let store = LocalStore::new_local(pg, crate::StoreLimits::default()).unwrap();
+    LocalStore::new_local(pg, crate::StoreLimits::default()).unwrap()
+}
+async fn writer() -> deadpool_postgres::Object {
+    let store = store();
     let client = store.pool.get().await.unwrap();
     let safe: bool = client
         .query_one(
@@ -51,6 +54,9 @@ impl Session {
         )
         .await
         .unwrap();
+        Self::issue_only(tx, avatar).await
+    }
+    async fn issue_only(tx: &Transaction<'_>, avatar: &str) -> Self {
         let n: i64 = tx
             .query_one("SELECT txid_current()::bigint", &[])
             .await
@@ -192,3 +198,6 @@ async fn storage_guard_requires_one_nonempty_synthetic_mailbox_even_without_http
 
 #[path = "linuxdo_signup_tests.rs"]
 mod signup_tests;
+
+#[path = "linuxdo_completion_tests.rs"]
+mod completion_tests;

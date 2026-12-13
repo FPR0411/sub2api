@@ -1,4 +1,3 @@
-use super::super::signup::SignupError;
 use super::*;
 use crate::profile::LinuxDoFixtureChoice;
 use crate::registration::staging_tests::{invitation, synthetic_invitation};
@@ -24,10 +23,17 @@ async fn stage(
     choice: LinuxDoFixtureChoice,
     code: &str,
     id: i64,
-) -> Result<i64, SignupError> {
+) -> Result<i64, ProfileError> {
     locked
-        .stage_signup(HASH, Some(invitation(code, id)), None, choice)
+        .stage_signup(
+            HASH,
+            Some(invitation(code, id)),
+            None,
+            choice,
+            &Default::default(),
+        )
         .await
+        .map(|v| v.user_id)
 }
 async fn check_signup(grant: bool, name: bool) {
     let mut client = writer().await;
@@ -136,10 +142,7 @@ async fn provider_claim_after_session_lock_never_transfers_the_identity() {
     tx.rollback().await.unwrap();
     assert!(unchanged && clean);
     assert!(
-        matches!(
-            result,
-            Err(SignupError::Profile(ProfileError::IdentityConflict))
-        ),
+        matches!(result, Err(ProfileError::IdentityConflict)),
         "foreign identity not rejected"
     );
 }
@@ -175,10 +178,7 @@ async fn late_decision_conflict_reverts_identity_user_and_claim() {
     let clean = restored(&tx, id, session.receipt.session).await;
     tx.rollback().await.unwrap();
     assert!(
-        matches!(
-            result,
-            Err(SignupError::Profile(ProfileError::IdentityConflict))
-        ),
+        matches!(result, Err(ProfileError::IdentityConflict)),
         "existing decision not rejected"
     );
     assert!(staged && clean);
@@ -193,13 +193,13 @@ async fn signup_cannot_skip_required_invitation() {
     let request = session.request();
     let locked = request.lock(&tx, safe).await.unwrap();
     let result = locked
-        .stage_signup(HASH, None, None, Default::default())
+        .stage_signup(HASH, None, None, Default::default(), &Default::default())
         .await;
     tx.rollback().await.unwrap();
     assert!(
         matches!(
             result,
-            Err(SignupError::Registration(
+            Err(ProfileError::Registration(
                 crate::registration::RegistrationError::InvalidInvitation
             ))
         ),
@@ -266,7 +266,11 @@ async fn avatar_only_signup_inherits_global_amounts_without_recording_a_login() 
         adopt_name: false,
         adopt_avatar: true,
     };
-    let user = locked.stage_signup(HASH, None, None, choice).await.unwrap();
+    let user = locked
+        .stage_signup(HASH, None, None, choice, &Default::default())
+        .await
+        .unwrap()
+        .user_id;
     let row = tx
         .query_one(
             "SELECT u.balance=1.25 AND u.concurrency=3 AND u.username='' AND a.url=$2

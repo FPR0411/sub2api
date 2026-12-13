@@ -41,6 +41,21 @@ pub enum LinuxDoFixtureIntent {
     Login,
 }
 
+/// Internal input to the disposable fixture only. The caller must preflight
+/// the same address, reserve its proof and hash the password before admission.
+/// The address snapshot covers the blacklist, suffix list and domain switch.
+pub struct LinuxDoFixtureSignup<'a> {
+    pub receipt: LinuxDoFixtureReceipt,
+    pub token: &'a str,
+    pub browser: &'a str,
+    pub email: &'a str,
+    pub password_hash: &'a str,
+    pub invitation: Option<crate::registration::Invitation<'a>>,
+    pub quota: Option<crate::registration::DomainQuota>,
+    pub address_policy: &'a crate::settings::SettingsValues,
+    pub choice: LinuxDoFixtureChoice,
+}
+
 pub struct PendingLinuxDoFixture<'a> {
     pub intent: LinuxDoFixtureIntent,
     pub browser: &'a str,

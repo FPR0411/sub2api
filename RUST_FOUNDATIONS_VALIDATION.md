@@ -1169,3 +1169,26 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 158 passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Atomic fixture store completion — P3.23l.4
+
+Parent `b17105c42adb98da3eb2f2927c52f62fe9193481`. Ten new opted-in store tests. No HTTP signup success, live provider, external email, schema or Go/Vue change. A placeholder hash and a Drop-counted private reservation stand in for the server's bcrypt, mailbox proof and refresh/token state. Callbacks are trusted internal code, not an authentication proof format.
+
+* RED: composing the previous staging step with `identity_write` left the session unused despite a visible account, invitation claim and adoption. A stale address snapshot and a rejected reservation could commit. The two additional lock tests did not observe a final policy wait. GREEN: the original row is locked, callback preparation is reversible, a fresh settings comparison follows ordered `FOR SHARE` locks, and session consumption and a final readiness check precede COMMIT. Two competing futures produced exactly one held result and one complete account; replay failed. A second connection observed no staged result during a real policy lock wait. Cancellation released the hold and retry succeeded; late registration closure rolled everything back. Absent setting keys are compared but not gap-locked under READ COMMITTED.
+* Further RED: an up-to-date snapshot could still describe a denied mailbox, and the caller could publish an owner outside the login fixture namespace. Extracted the existing HTTP blacklist and suffix rules into the store. Require a matching domain capability when the suffix policy needs an exception. The final tests explicitly enable the quota switch while withholding the capability. Confirm the staged user through `lock_user` before preparing credentials. The additional transaction-wrapper regression uses a transaction-local temporary table with a deferred unique violation to fail COMMIT itself: `OutcomeUnknown`, no returned hold, one attempt and no rows visible. This is not a network loss test and does not imply that every unknown outcome rolled back.
+* Go `aa5d53fe81509314f371d53e3b3aa6495ac88b00`, `backend/internal/handler/auth_oauth_pending_flow.go:1832-1893,1275-1313`. With `GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local`, `go run target/p323l4.go` passed 30 checks on the extracted transaction tail with stub operations (binding, finalization, consumption, pre-commit hook and commit errors, compensation and successful publication order). The promo stub was corrected to include the user ID before running. `go run target/p323l2.go` passed 20 session checks. Rust stages the user in the same transaction rather than compensating a separate write. No Go server test.
+* `SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`, PostgreSQL 16.16 at `127.0.0.1:55432`, `sub2api_rust_panel_test`, 306 migrations. Serial execution, fixture settings initially absent, only inserted IDs removed. No matching test users, identities, sessions, decisions, invitations or settings remained; the prior 15 panel users remained in count. Suites overlap.
+
+```text
+cargo test -p sub2api-store --offline --locked --lib -- --ignored --test-threads=1 completion_tests::  # RED 4 failed; GREEN 6 passed after lock cases
+cargo test -p sub2api-store --offline --locked --lib -- --ignored --test-threads=1 completion_tests::cancellation completion_tests::late_policy  # RED 2 failed
+cargo test -p sub2api-store --offline --locked --lib -- --ignored --test-threads=1 completion_tests::matching completion_tests::unmet completion_tests::fixture_cannot  # RED 3 failed
+cargo test -p sub2api-store --offline --locked --lib -- --ignored --test-threads=1 creation_tests:: registration::staging_tests::  # GREEN 22 passed; expanded and final 23 passed
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 linuxdo_exchange::userinfo::tests email_binding:: invitations:: first_bind refresh:: email_verification:: password_registration  # 284 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 304 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 158 passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

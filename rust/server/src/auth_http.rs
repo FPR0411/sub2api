@@ -32,7 +32,7 @@ use sub2api_store::{
     profile::ProfileExtras,
     registration::{
         DomainQuota, Invitation, InvitationStatus, PasswordRegistration, PromoStatus,
-        RegistrationError, registration_inbox,
+        RegistrationError,
     },
     settings::{SettingsLimits, SettingsRepository, SettingsValues},
 };
@@ -1147,51 +1147,17 @@ fn unmet_suffix_allowlist(
     settings: &SettingsValues,
     email: &str,
 ) -> Result<Option<Vec<String>>, Response> {
-    let string_list = |key| -> Result<Vec<String>, Response> {
-        let value = settings.get(key).unwrap_or_default().trim();
-        if value.is_empty() {
-            return Ok(Vec::new());
-        }
-        serde_json::from_str::<Option<Vec<String>>>(value)
-            .map(Option::unwrap_or_default)
-            .map_err(|_| unavailable())
-    };
-    let inbox = registration_inbox(email);
-    if string_list("registration_email_blacklist")?
-        .iter()
-        .any(|blocked| registration_inbox(blocked) == inbox)
-    {
-        return Err(failure(
-            StatusCode::BAD_REQUEST,
-            "EMAIL_BLOCKED",
-            "this email address is not allowed",
-        ));
-    }
-    let raw = string_list("registration_email_suffix_whitelist")?;
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    let whitelist = crate::public_settings::normalize_registration_suffixes(raw.into_iter());
-    if whitelist.is_empty() {
-        // Malformed non-empty policy must never silently open registration.
-        return Err(unavailable());
-    }
-    let domain = email
-        .rsplit_once('@')
-        .map(|(_, domain)| domain.trim_end_matches('.').to_ascii_lowercase())
-        .unwrap_or_default();
-    if whitelist.iter().any(|suffix| {
-        if let Some(base) = suffix.strip_prefix("*.") {
-            return domain == base
-                || domain
-                    .strip_suffix(base)
-                    .is_some_and(|prefix| prefix.ends_with('.'));
-        }
-        suffix.strip_prefix('@') == Some(domain.as_str())
-    }) {
-        return Ok(None);
-    }
-    Ok(Some(whitelist))
+    use sub2api_store::registration::AddressError;
+    sub2api_store::registration::unmet_suffix_allowlist(settings, email).map_err(
+        |error| match error {
+            AddressError::Blocked => failure(
+                StatusCode::BAD_REQUEST,
+                "EMAIL_BLOCKED",
+                "this email address is not allowed",
+            ),
+            AddressError::Malformed => unavailable(),
+        },
+    )
 }
 
 fn suffix_not_allowed(whitelist: &[String]) -> Response {

@@ -210,7 +210,5 @@ impl LocalStore {
 #[path = "linuxdo_creation_tests.rs"]
 mod creation_tests;
 
-// No release entry point until the proof, token and post-commit protocol exists.
-#[cfg(test)]
 #[path = "linuxdo_signup.rs"]
 mod signup;

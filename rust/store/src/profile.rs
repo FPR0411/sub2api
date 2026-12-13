@@ -6,8 +6,8 @@ pub use pending_exchange::PendingExchange;
 mod pending_linuxdo;
 mod pending_logout;
 pub use pending_linuxdo::{
-    LinuxDoFixtureChoice, LinuxDoFixtureIntent, LinuxDoFixtureReceipt, PendingLinuxDoFixture,
-    linuxdo_avatar_allowed,
+    LinuxDoFixtureChoice, LinuxDoFixtureIntent, LinuxDoFixtureReceipt, LinuxDoFixtureSignup,
+    PendingLinuxDoFixture, linuxdo_avatar_allowed,
 };
 mod sessions;
 pub use sessions::{SessionAudit, SessionEvent};
@@ -109,6 +109,8 @@ pub enum ProfileError {
     OutcomeUnknown,
     #[error(transparent)]
     Identity(#[from] IdentityError),
+    #[error(transparent)]
+    Registration(#[from] crate::registration::RegistrationError),
     #[error(transparent)]
     Store(#[from] StoreError),
 }

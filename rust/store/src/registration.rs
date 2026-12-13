@@ -1,4 +1,6 @@
 //! Transactional creation of password accounts in the existing Go schema.
+mod address;
+pub use address::{AddressError, normalize_registration_suffixes, unmet_suffix_allowlist};
 mod affiliate;
 mod domain;
 mod platform_quotas;
@@ -470,9 +472,7 @@ impl<'a> CheckedAccount<'a> {
             source: "email",
         })
     }
-    // Keep the alternate constructor private to the store and out of release
-    // builds until the pending proof and commit protocol are connected.
-    #[cfg(test)]
+    // Only the guarded fixture path may select this alternate source.
     pub(crate) fn linuxdo(input: PasswordRegistration<'a>) -> Result<Self, RegistrationError> {
         let mut checked = Self::new(input)?;
         checked.source = "linuxdo";
@@ -576,7 +576,7 @@ pub(crate) async fn stage_account(
 }
 
 // READ COMMITTED needs a fresh statement after the invitation lock wait.
-async fn check_staged_settings(
+pub(crate) async fn check_staged_settings(
     tx: &deadpool_postgres::Transaction<'_>,
     keys: &[&str],
     values: &[Option<&str>],

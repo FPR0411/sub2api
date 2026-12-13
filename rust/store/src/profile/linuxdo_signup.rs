@@ -1,28 +1,26 @@
-//! Transaction step only. The caller rolls back every error. Do not expose a
-//! commit path until proof reservation and credential publication are wired.
-use super::{LockedCreation, ProfileError};
+//! Atomic store boundary for the disposable LinuxDo signup fixture. The HTTP
+//! route must still supply a real mailbox hold and reversible token reservation.
+use super::{CreationRequest, LockedCreation, ProfileError, read_error};
 use crate::{
-    profile::{LinuxDoFixtureChoice, first_bind},
+    LocalStore, StoreError,
+    identity::{Identity, read_identity_row},
+    profile::{LinuxDoFixtureChoice, LinuxDoFixtureSignup, first_bind, pending_logout},
     registration::{
         CheckedAccount, DomainQuota, Invitation, PasswordRegistration, RegistrationError,
-        stage_account,
+        check_staged_settings, stage_account, unmet_suffix_allowlist,
     },
-    settings::{SettingsError, SettingsLimits, read_rows},
+    settings::{Setting, SettingsError, SettingsLimits, read_rows},
 };
-
-#[derive(Debug, thiserror::Error)]
-pub(super) enum SignupError {
-    #[error(transparent)]
-    Profile(#[from] ProfileError),
-    #[error(transparent)]
-    Registration(#[from] RegistrationError),
-}
 
 const SWITCH: &str = "auth_source_default_linuxdo_grant_on_signup";
 const BALANCE: &str = "auth_source_default_linuxdo_balance";
 const CONCURRENCY: &str = "auth_source_default_linuxdo_concurrency";
 const KEYS: &[&str] = &[
     "registration_enabled",
+    "session_binding_enabled",
+    "registration_email_blacklist",
+    "registration_email_suffix_whitelist",
+    "registration_email_domain_quota_enabled",
     "backend_mode_enabled",
     "turnstile_enabled",
     "tencent_captcha_enabled",
@@ -37,6 +35,32 @@ const KEYS: &[&str] = &[
     CONCURRENCY,
 ];
 
+pub(super) struct Staged {
+    pub(super) user_id: i64,
+    rows: Vec<Setting>,
+}
+impl Staged {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.rows
+            .iter()
+            .find(|r| r.key() == key)
+            .map(Setting::value)
+    }
+    async fn recheck(&self, tx: &deadpool_postgres::Transaction<'_>) -> Result<(), ProfileError> {
+        // Lock existing rows in key order. A separate READ COMMITTED statement
+        // after any wait also compares absent keys with the original snapshot.
+        tx.query(
+            "SELECT key FROM public.settings WHERE key=ANY($1::text[]) ORDER BY key FOR SHARE",
+            &[&KEYS],
+        )
+        .await
+        .map_err(read_error)?;
+        let values: Vec<_> = KEYS.iter().map(|key| self.get(key)).collect();
+        check_staged_settings(tx, KEYS, &values).await?;
+        Ok(())
+    }
+}
+
 impl LockedCreation<'_, '_> {
     pub(super) async fn stage_signup(
         self,
@@ -44,7 +68,8 @@ impl LockedCreation<'_, '_> {
         invitation: Option<Invitation<'_>>,
         quota: Option<DomainQuota>,
         choice: LinuxDoFixtureChoice,
-    ) -> Result<i64, SignupError> {
+        address_policy: &crate::settings::SettingsValues,
+    ) -> Result<Staged, ProfileError> {
         let tx = self.tx;
         let receipt = self.request.receipt;
         let edits = choice
@@ -66,6 +91,25 @@ impl LockedCreation<'_, '_> {
                 .find(|row| row.key() == key)
                 .map(|row| row.value())
         };
+        for key in [
+            "registration_email_blacklist",
+            "registration_email_suffix_whitelist",
+            "registration_email_domain_quota_enabled",
+        ] {
+            if value(key) != address_policy.get(key) {
+                return Err(RegistrationError::SettingsChanged.into());
+            }
+        }
+        // Comparing snapshots does not authorize an address. Repeat the same
+        // bounded policy and require the matching domain capability on exception.
+        let outside = unmet_suffix_allowlist(address_policy, self.request.email)
+            .map_err(|_| RegistrationError::InvalidInput)?
+            .is_some();
+        if outside != quota.is_some()
+            || (outside && value("registration_email_domain_quota_enabled") != Some("true"))
+        {
+            return Err(RegistrationError::InvalidInput.into());
+        }
         let enabled = |key: &str| value(key) == Some("true");
         let stamp = self.request.stamp;
         if !enabled("registration_enabled")
@@ -77,7 +121,7 @@ impl LockedCreation<'_, '_> {
             || enabled("force_email_on_third_party_signup") != stamp.force
             || !receipt.live()
         {
-            return Err(ProfileError::CredentialsChanged.into());
+            return Err(ProfileError::CredentialsChanged);
         }
         if enabled("invitation_code_enabled") != invitation.is_some() {
             return Err(RegistrationError::InvalidInvitation.into());
@@ -116,8 +160,71 @@ impl LockedCreation<'_, '_> {
         edits.insert_signup_identity(tx, receipt, user).await?;
         edits.apply_avatar(tx, user).await?;
         if !receipt.live() {
-            return Err(ProfileError::CredentialsChanged.into());
+            return Err(ProfileError::CredentialsChanged);
         }
-        Ok(user)
+        Ok(Staged {
+            user_id: user,
+            rows,
+        })
+    }
+}
+
+impl LocalStore {
+    /// Prepare only private, Drop-reversible state. Neither callback may
+    /// publish credentials or perform I/O. `ready` checks the reservation and
+    /// mailbox proof again after all waits. The value escapes only after COMMIT.
+    pub async fn complete_linuxdo_fixture_signup<T>(
+        &self,
+        signup: LinuxDoFixtureSignup<'_>,
+        safe: impl FnOnce(&str, &str, &str) -> bool,
+        prepare: impl FnOnce(&Identity, bool) -> Option<T>,
+        ready: impl FnOnce(&T) -> bool,
+    ) -> Result<(T, Identity), ProfileError> {
+        let LinuxDoFixtureSignup {
+            receipt,
+            token,
+            browser,
+            email,
+            password_hash,
+            invitation,
+            quota,
+            address_policy,
+            choice,
+        } = signup;
+        let request = CreationRequest::new(receipt, token, browser, email)?;
+        if password_hash.len() != 60 || password_hash.contains('\0') {
+            return Err(RegistrationError::InvalidInput.into());
+        }
+        self.identity_write(async move |tx| {
+            let locked = request.lock(tx, safe).await?;
+            let staged = locked
+                .stage_signup(password_hash, invitation, quota, choice, address_policy)
+                .await?;
+            // Only commit an owner the existing mock login can actually resolve.
+            super::super::super::lock_user(tx, Some(staged.user_id), "")
+                .await?
+                .ok_or(ProfileError::Missing)?;
+            let user = read_identity_row(tx, staged.user_id).await?;
+            if user.role != "user"
+                || user.status != "active"
+                || user.totp_enabled
+                || user.signup_source != "linuxdo"
+                || user.email != email
+            {
+                return Err(ProfileError::CredentialsChanged);
+            }
+            let bound = staged.get("session_binding_enabled") == Some("true");
+            let held = prepare(&user, bound).ok_or(ProfileError::Store(StoreError::Busy))?;
+            staged.recheck(tx).await?;
+            if !pending_logout::consume_locked(tx, receipt.session).await?
+                || !receipt.live()
+                || !ready(&held)
+            {
+                // Returning Ok(None) here would commit the user and the claim.
+                return Err(ProfileError::CredentialsChanged);
+            }
+            Ok((held, user))
+        })
+        .await
     }
 }

@@ -260,7 +260,6 @@ async fn record(
 impl Selected<'_> {
     // Signup has no target on the pending row. Only the freshly staged ID
     // is eligible. No upsert or transfer, even for soft-deleted owners.
-    #[cfg(test)]
     pub(super) async fn insert_signup_identity(
         &self,
         tx: &Transaction<'_>,

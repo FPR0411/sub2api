@@ -134,38 +134,9 @@ fn registration_email_suffixes(raw: &str) -> Vec<String> {
     let Ok(items) = serde_json::from_str::<Vec<Option<String>>>(raw.trim()) else {
         return Vec::new();
     };
-    normalize_registration_suffixes(items.into_iter().flatten())
+    sub2api_store::registration::normalize_registration_suffixes(items.into_iter().flatten())
 }
 
-pub(super) fn normalize_registration_suffixes(items: impl Iterator<Item = String>) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
-    items
-        .filter_map(|raw| {
-            // Go applies simple (single-codepoint) Unicode lowercase.
-            let value: String = raw
-                .trim()
-                .chars()
-                .filter_map(|ch| ch.to_lowercase().next())
-                .collect();
-            let (prefix, domain) = match value.strip_prefix("*.") {
-                Some(domain) => ("*.", domain),
-                None => ("@", value.strip_prefix('@').unwrap_or(&value)),
-            };
-            let valid = domain.contains('.')
-                && domain.split('.').all(|label| {
-                    let bytes = label.as_bytes();
-                    bytes.len() <= 63
-                        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-                        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
-                        && bytes
-                            .iter()
-                            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
-                });
-            valid.then(|| format!("{prefix}{domain}"))
-        })
-        .filter(|suffix| seen.insert(suffix.clone()))
-        .collect()
-}
 // Decode into the original public DTOs rather than returning raw JSON from the
 // settings table. Unknown fields must not be exposed to unauthenticated users.
 #[derive(Default, serde::Deserialize, serde::Serialize)]
