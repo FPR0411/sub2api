@@ -1,6 +1,8 @@
 //! Only for a receipt produced by the disposable mock. Re-read the rows in
 //! lock order; the read-only eligibility result is never a write authority.
-use super::{LinuxDoFixtureReceipt, LocalStore, ProfileError, confirm, lock_user, read_error};
+use super::{
+    LinuxDoFixtureChoice, LinuxDoFixtureReceipt, LocalStore, ProfileError, lock_user, read_error,
+};
 use crate::{
     StoreError,
     identity::{Identity, read_identity_row},
@@ -16,6 +18,7 @@ impl LocalStore {
         receipt: LinuxDoFixtureReceipt,
         token: &str,
         browser: &str,
+        choice: LinuxDoFixtureChoice,
         prepare: impl FnOnce(&Identity, bool, &str, &str, &str) -> Option<T>,
     ) -> Result<Option<(T, Identity)>, ProfileError> {
         let Some((identity, version)) = receipt.login_identity else {
@@ -69,17 +72,23 @@ impl LocalStore {
             if (admin_only && user.role != "admin") || !receipt.live() {
                 return Ok(None);
             }
+            let name: &str = row.try_get(1).map_err(read_error)?;
+            let avatar: &str = row.try_get(2).map_err(read_error)?;
+            let Some(edits) = choice.select(Some(name), Some(avatar)) else {
+                return Ok(None);
+            };
+            // The response carries the original suggestions. Only the saved
+            // name is truncated, and login never grants first-bind defaults.
             let prepared = prepare(
                 &user,
                 bind_session,
                 row.try_get(0).map_err(read_error)?,
-                row.try_get(1).map_err(read_error)?,
-                row.try_get(2).map_err(read_error)?,
+                name,
+                avatar,
             )
             .ok_or(ProfileError::Store(StoreError::Busy))?;
-            // An existing locked identity receives metadata and a false/false
-            // decision. Never change the profile or run LinuxDo first-bind grants.
-            confirm::bind(tx, session, target, None, None).await?;
+            edits.apply_identity(tx, session, target).await?;
+            edits.apply_avatar(tx, target).await?;
             if !receipt.live() || !pending_logout::consume_locked(tx, session).await? {
                 return Err(ProfileError::CredentialsChanged);
             }

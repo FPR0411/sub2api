@@ -1,5 +1,5 @@
-//! Bind with optional name and URL adoption. Only an unmodified fixture
-//! issued by this process may enter this transaction. No login or tokens.
+//! Binding confirmation and shared profile edits. Only an unmodified fixture
+//! issued by this process may enter the transaction. No token handling here.
 use super::{
     LinuxDoFixtureChoice, LinuxDoFixtureReceipt, LocalStore, ProfileError, linuxdo_avatar_allowed,
     lock_user, read_error,
@@ -76,28 +76,13 @@ impl LocalStore {
                 let Some(row) = row else {
                     return Ok(false);
                 };
-                // Never accept a name from the request or the earlier HTTP snapshot.
-                let name = if choice.adopt_name {
-                    let raw: Option<&str> = row.try_get(0).map_err(read_error)?;
-                    let Some(value) = raw.and_then(adopted_name) else {
-                        return Ok(false);
-                    };
-                    Some(value)
-                } else {
-                    None
+                let Some(edits) = choice.select(
+                    row.try_get(0).map_err(read_error)?,
+                    row.try_get(1).map_err(read_error)?,
+                ) else {
+                    return Ok(false);
                 };
-                // Applying a missing or disallowed URL must never delete the old
-                // avatar. Recheck the locked value with the same rule as the prompt.
-                let avatar = if choice.adopt_avatar {
-                    let raw: Option<&str> = row.try_get(1).map_err(read_error)?;
-                    let Some(url) = raw.map(str::trim).filter(|v| linuxdo_avatar_allowed(v)) else {
-                        return Ok(false);
-                    };
-                    Some(url)
-                } else {
-                    None
-                };
-                bind(tx, session, target, name.as_deref(), avatar).await?;
+                edits.apply_identity(tx, session, target).await?;
                 first_bind::apply(
                     tx,
                     target,
@@ -105,10 +90,8 @@ impl LocalStore {
                     first_bind::Source::LinuxDo,
                 )
                 .await?;
-                if let Some(url) = avatar {
-                    // Match Go: the avatar write follows the grant, still in this transaction.
-                    upsert_avatar(tx, target, &StoredAvatar::remote_url(url)).await?;
-                }
+                // Match Go: the avatar write follows the grant, still in this transaction.
+                edits.apply_avatar(tx, target).await?;
                 if !receipt.live() || !pending_logout::consume_locked(tx, session).await? {
                     // An Ok(false) here would commit the preceding writes.
                     return Err(ProfileError::CredentialsChanged);
@@ -123,17 +106,63 @@ impl LocalStore {
     }
 }
 
-// Match Go TrimSpace then []rune[:100], not bytes or graphemes. Do not
-// normalize a control character away merely because it follows the cutoff.
-fn adopted_name(raw: &str) -> Option<String> {
-    let value = raw.trim();
-    if value.is_empty() || value.chars().any(char::is_control) {
-        return None;
+// Only validated values from the locked pending row can become edits. A
+// missing or disallowed requested field rejects the entire selection.
+pub(super) struct Selected<'a> {
+    name: Option<String>,
+    avatar: Option<&'a str>,
+}
+impl LinuxDoFixtureChoice {
+    pub(super) fn select<'a>(
+        &self,
+        name: Option<&str>,
+        avatar: Option<&'a str>,
+    ) -> Option<Selected<'a>> {
+        // Login returns and merges both original suggestions even if they
+        // were declined. Reject unsafe values before requesting session space.
+        let name = name.map(str::trim).filter(|v| !v.is_empty());
+        let avatar = avatar.map(str::trim).filter(|v| !v.is_empty());
+        if name.is_some_and(|v| v.chars().any(char::is_control))
+            || avatar.is_some_and(|v| !linuxdo_avatar_allowed(v))
+        {
+            return None;
+        }
+        // Match Go TrimSpace then []rune[:100], not bytes or graphemes.
+        let name = if self.adopt_name {
+            Some(name?.chars().take(100).collect())
+        } else {
+            None
+        };
+        let avatar = if self.adopt_avatar {
+            Some(avatar?)
+        } else {
+            None
+        };
+        Some(Selected { name, avatar })
     }
-    Some(value.chars().take(100).collect())
+}
+impl Selected<'_> {
+    pub(super) async fn apply_identity(
+        &self,
+        tx: &Transaction<'_>,
+        session: i64,
+        target: i64,
+    ) -> Result<(), ProfileError> {
+        bind(tx, session, target, self.name.as_deref(), self.avatar).await
+    }
+    pub(super) async fn apply_avatar(
+        &self,
+        tx: &Transaction<'_>,
+        target: i64,
+    ) -> Result<(), ProfileError> {
+        if let Some(url) = self.avatar {
+            upsert_avatar(tx, target, &StoredAvatar::remote_url(url)).await?;
+        }
+        Ok(())
+    }
 }
 
-pub(super) async fn bind(
+async fn bind(
     tx: &Transaction<'_>,
     session: i64,
     target: i64,

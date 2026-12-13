@@ -160,7 +160,7 @@ async fn conflicting_decision_rolls_back_metadata_and_can_be_retried_after_repai
 }
 #[tokio::test]
 #[ignore = "requires opted-in disposable PostgreSQL"]
-async fn profile_edits_or_another_instance_cannot_finish_the_login() {
+async fn missing_requested_avatar_or_another_instance_cannot_finish_the_login() {
     let mock = Mock::new().await;
     let (b, raw) = ready(&mock, false).await;
     let foreign = crate::application(enabled(&mock)).unwrap();
@@ -399,15 +399,25 @@ async fn uncertain_write_discards_preparation_and_never_retries_it() {
         .await
         .unwrap();
     let unavailable = store
-        .complete_linuxdo_fixture_login(receipt, &token, browser, |_, _, _, _, _| None::<()>)
+        .complete_linuxdo_fixture_login(
+            receipt,
+            &token,
+            browser,
+            Default::default(),
+            |_, _, _, _, _| None::<()>,
+        )
         .await;
     let untouched = unchanged(&b).await;
     block_decision(&b).await;
     let drops = AtomicUsize::new(0);
     let failed = store
-        .complete_linuxdo_fixture_login(receipt, &token, browser, |_, _, _, _, _| {
-            Some(Reserved(&drops))
-        })
+        .complete_linuxdo_fixture_login(
+            receipt,
+            &token,
+            browser,
+            Default::default(),
+            |_, _, _, _, _| Some(Reserved(&drops)),
+        )
         .await;
     b.f.db.batch_execute("COMMIT").await.unwrap();
     let checked = store.inspect_linuxdo_login(receipt, &token, browser).await;
@@ -418,3 +428,6 @@ async fn uncertain_write_discards_preparation_and_never_retries_it() {
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     assert!(matches!(checked, Ok(PendingExchange::LoginEligible)) && clean);
 }
+
+#[path = "linuxdo_login_choices.rs"]
+mod choices;

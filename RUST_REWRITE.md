@@ -298,9 +298,13 @@ The issuing mock dispatches by its live receipt before considering profile choic
 
 A second programmatic-only switch enables completion for an existing synthetic owner with no profile decision and no user TOTP. The receipt selects login, not binding. The write rechecks the session, owner, provider identity and settings under lock. A reserved refresh entry counts against the normal limits and cannot rotate. The metadata merge, false/false decision and consumption commit together without a LinuxDo first-bind grant. Only a confirmed commit can release a usable pair. Standalone preflight and ordinary JSON retain their prior behavior. No additional routes (55/743 mounted, 3 focused matches, 52 partial).
 
-### Next slice — P3.23e Existing-owner login choices (isolated fixture)
+### Closed slice — P3.23e Existing-owner LinuxDo login choices (isolated fixture)
 
-Compare Go's explicit and partial adoption decisions with Vue's callback requests. Reuse the same locked completion for eligible decisions, keeping profile edits bounded, login distinct from a first binding and cancellation safe. Test the name and avatar combinations, including a missing or disallowed suggestion, against the default completion and the binding regression suite. Do not open a new path for TOTP or unlinked accounts. Then move on to the unlinked-account state machine. Real provider trust, registration, captcha, distributed sessions and browser acceptance remain separate gates.
+The same login transaction now accepts either or both profile flags, including an explicit decline. On a fresh login decision, omitted/null flags default to false. The binding flow still requires two explicit flags. Both paths select only locked suggestions. A failed avatar write rolls back the name, metadata, decision and consumption. Login never grants LinuxDo first-bind defaults. No new switches or routes: 55/743 mounted, 3 focused matches and 52 partial.
+
+### Next slice — P3.23f Unlinked LinuxDo account choice (isolated fixture)
+
+Compare `backend/internal/handler/auth_linuxdo_oauth.go:325-502` with the Vue pending-account UI. Start with the non-terminal `create_account_required` and account-choice branches, including verification and forced-email policy, normalized compatibility email matches and ambiguous matches. Keep this handoff distinct from an existing-owner login or a signed current-user binding. A compatibility match is not proof of ownership. In these steps neither decision flags nor a stored target may create a link, issue tokens or consume a session. Test logout and changed state before moving to proof, registration and direct signup. Live providers, distributed sessions and browser acceptance remain open.
 
 ## Delivery gates
 

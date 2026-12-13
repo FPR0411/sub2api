@@ -952,3 +952,24 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 154 passed outside opt-in suites
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Existing-owner LinuxDo login profile choices (isolated fixture) — P3.23e
+
+Parent `6985f7e4ffca2f59838bdd2292121cc70d907210`. No route or schema changes. This extends only the programmatic login fixture from P3.23d, not JSON configuration, live OAuth, TOTP or new accounts.
+
+* Baseline `aa5d53fe81509314f371d53e3b3aa6495ac88b00`, `backend/internal/handler/auth_oauth_pending_flow.go:56-59,458-460,495-501,620-693,1194-1265,1347-1390,1977-1979,2016-2065`; `frontend/src/views/auth/LinuxDoCallbackView.vue:391-407,664,784-817`. `GO111MODULE=off GOPROXY=off go run target/p323e.go` executed 19 assertions using extracted Go code: all 16 combinations of omitted/null/false/true for two fields on a new decision, Unicode truncation, trimming and suggestions after prompt removal. No full Go server or browser run.
+* A fresh login defaults each omitted or null flag independently. Existing conflicting decisions still cause rollback, not Go-style updates. Current-user binding still needs two explicit flags. The database transaction uses only the locked provider claims; login does not run LinuxDo first-bind defaults. Names are capped at 100 Unicode scalars in storage, not in the returned suggestion. Avatar adoption replaces local storage fields with an allowlisted URL reference; no image fetch. A missing requested avatar or an unsafe suggestion returns 501 without saving a partial choice, even if the unsafe suggestion was declined: merged identity metadata can also appear in profile reads. This is deliberately stricter than Go.
+* Ten new HTTP/PostgreSQL tests cover all choices, partial and null fields, ignored client profile fields, successful authenticated readback, Unicode, invalid suggestions, contention, rollback and explicit retry. Two different concurrent choices produce one complete decision and one consumed response. Tests share the original local token limits and login checks. Serial PostgreSQL 16.16 on `127.0.0.1:55432`, `sub2api_rust_panel_test`, `SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`. Before and after: 306 migrations, 15 prior synthetic users and zero pending rows, decisions or matching LinuxDo fixture identities.
+
+```text
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 existing_login::completion::choices::  # RED: eight 501 mismatches, one guard passed; GREEN: 9 passed
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 choices::invalid_unselected  # RED: 503 instead of 501; GREEN: 1 passed
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 existing_login::completion::choices:: issuance::confirmation::  # 35 passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 linuxdo_exchange::userinfo::tests email_binding:: first_bind refresh::  # 200 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 250 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 154 passed outside opt-in suites
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

@@ -203,6 +203,7 @@ async fn complete(
     token: &str,
     browser: &str,
     fingerprint: &str,
+    choice: LinuxDoFixtureChoice,
 ) -> Result<Option<Response>, PendingExchange> {
     let prepared = panel
         .store
@@ -210,6 +211,7 @@ async fn complete(
             receipt,
             token,
             browser,
+            choice,
             |user, bound, redirect, name, avatar| {
                 let profile = projection(redirect, name, avatar)?;
                 let version = super::derived_token_version(
@@ -282,13 +284,15 @@ async fn preflight(
             .store
             .inspect_linuxdo_login(receipt, &token, &browser)
             .await;
-        if complete_login
-            && choice.display_name.is_none()
-            && choice.avatar.is_none()
-            && matches!(checked, Ok(PendingExchange::LoginEligible))
-        {
+        if complete_login && matches!(checked, Ok(PendingExchange::LoginEligible)) {
+            // New decision on an existing-owner login: Go defaults omitted
+            // fields independently. Binding below still requires both flags.
+            let edits = LinuxDoFixtureChoice {
+                adopt_name: choice.display_name.unwrap_or_default(),
+                adopt_avatar: choice.avatar.unwrap_or_default(),
+            };
             let fingerprint = super::binding(&addr, &parts.headers);
-            match complete(panel, mock, receipt, &token, &browser, &fingerprint).await {
+            match complete(panel, mock, receipt, &token, &browser, &fingerprint, edits).await {
                 Ok(Some(mut response)) => {
                     oauth_logout::clear_pending(&mut response, secure);
                     return Ok(response);

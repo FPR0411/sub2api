@@ -2,7 +2,9 @@
 use super::{LocalStore, ProfileError, read_error};
 use serde_json::{Value, json};
 
-// Both choices must be explicit. Do not accept a caller-supplied URL or name.
+// Binding requires two explicit choices. A new login decision defaults each
+// omitted choice to false. Never accept a caller-supplied URL or name.
+#[derive(Default)]
 pub struct LinuxDoFixtureChoice {
     pub adopt_name: bool,
     pub adopt_avatar: bool,
