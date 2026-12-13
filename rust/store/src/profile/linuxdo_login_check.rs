@@ -1,11 +1,12 @@
-//! Existing-owner login only. No row locks, writes, credentials or user data
-//! leave this read. Completion must recheck under lock in its own transaction.
-use super::{LinuxDoFixtureReceipt, LocalStore};
+//! Read-only dispatch by original receipt. Existing-owner completion must
+//! recheck under lock; account suggestions are never eligible to sign in.
+use super::{Authority, LinuxDoFixtureReceipt, LocalStore, unlinked};
 use crate::{database_error, profile::PendingExchange, registration::RegistrationError};
 
 impl LinuxDoFixtureReceipt {
+    /// Login intent includes nonterminal choices, not permission to issue tokens.
     pub fn is_login(&self) -> bool {
-        self.login_identity.is_some()
+        !matches!(self.authority, Authority::Binding { .. })
     }
 }
 
@@ -17,9 +18,6 @@ impl LocalStore {
         browser: &str,
     ) -> Result<PendingExchange, RegistrationError> {
         use PendingExchange::*;
-        let Some((identity, identity_version)) = receipt.login_identity else {
-            return Ok(Unsupported);
-        };
         if std::env::var("SUB2API_LOCAL_DB_TESTS").as_deref() != Ok("1") || !receipt.live() {
             return Ok(Unsupported);
         }
@@ -30,6 +28,17 @@ impl LocalStore {
             return Ok(BrowserMismatch);
         }
         self.registration_read(async |tx| {
+            let (target, user_version, identity, identity_version) = match receipt.authority {
+                Authority::Choice(stamp) => {
+                    return unlinked::inspect(tx, receipt, stamp, token, browser).await;
+                }
+                Authority::Binding { .. } => return Ok(Unsupported),
+                Authority::Login {
+                    target,
+                    user_version,
+                    identity: (id, version),
+                } => (target, user_version, id, version),
+            };
             let row = tx
                 .query_opt(
                     include_str!("linuxdo_login_check.sql"),
@@ -38,8 +47,8 @@ impl LocalStore {
                         &token,
                         &browser,
                         &receipt.session_version,
-                        &receipt.target,
-                        &receipt.user_version,
+                        &target,
+                        &user_version,
                         &identity,
                         &identity_version,
                     ],

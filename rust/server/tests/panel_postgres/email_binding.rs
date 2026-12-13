@@ -44,6 +44,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("auth_source_default_email_subscriptions", "[]"),
     ("default_subscriptions", "[]"),
     ("email_verify_enabled", "false"),
+    ("force_email_on_third_party_signup", "false"),
     ("turnstile_enabled", "true"),
     ("tencent_captcha_enabled", "false"),
     ("aliyun_captcha_enabled", "false"),

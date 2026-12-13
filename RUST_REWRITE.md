@@ -302,9 +302,13 @@ A second programmatic-only switch enables completion for an existing synthetic o
 
 The same login transaction now accepts either or both profile flags, including an explicit decline. On a fresh login decision, omitted/null flags default to false. The binding flow still requires two explicit flags. Both paths select only locked suggestions. A failed avatar write rolls back the name, metadata, decision and consumption. Login never grants LinuxDo first-bind defaults. No new switches or routes: 55/743 mounted, 3 focused matches and 52 partial.
 
-### Next slice — P3.23f Unlinked LinuxDo account choice (isolated fixture)
+### Closed slice — P3.23f Unlinked LinuxDo account choice (isolated fixture)
 
-Compare `backend/internal/handler/auth_linuxdo_oauth.go:325-502` with the Vue pending-account UI. Start with the non-terminal `create_account_required` and account-choice branches, including verification and forced-email policy, normalized compatibility email matches and ambiguous matches. Keep this handoff distinct from an existing-owner login or a signed current-user binding. A compatibility match is not proof of ownership. In these steps neither decision flags nor a stored target may create a link, issue tokens or consume a session. Test logout and changed state before moving to proof, registration and direct signup. Live providers, distributed sessions and browser acceptance remain open.
+The pending fixture can return two read-only Vue steps for an unlinked subject. A unique eligible compatibility match suggests an account; verification or forced email with no match requests creation. Ambiguous matches stop at the callback. Choice receipts cannot authorize login or binding, even when a target exists and both adoption flags are submitted. A browser-scoped transaction lock covers duplicate login callbacks without a user to lock. No route count change: 55/743 mounted, 3 focused matches and 52 partial.
+
+### Next slice — P3.23g Pending OAuth email verification and existing-account transition
+
+Start with `POST /api/v1/auth/oauth/pending/send-verify-code` (`backend/internal/server/routes/auth.go:127-131`, `backend/internal/handler/auth_oauth_pending_flow.go:565-618,1572-1622`). Compare Vue's raw status response and Go's success envelope. Enforce body, rate, captcha and browser checks before changing a synthetic choice. Test the case in which the submitted email already exists: recheck under lock, update the choice and its receipt together from the caller's perspective, do not send mail or treat the target as proof. Keep real delivery disabled. Handle new-address delivery with local mail capture separately, then proof, registration, invitation and direct signup. Live providers, distributed sessions and browser acceptance remain open.
 
 ## Delivery gates
 

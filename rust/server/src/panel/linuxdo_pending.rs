@@ -65,6 +65,13 @@ pub(super) async fn issue(
                 "user is not active",
             ));
         }
+        Err(ProfileError::AmbiguousEmail) if matches!(intent, LinuxDoFixtureIntent::Login) => {
+            return Some(super::redirect(
+                "session_error",
+                "USER_EMAIL_CONFLICT",
+                "normalized email matched multiple users",
+            ));
+        }
         Err(_) => return None,
     };
     mock.remember(&token, receipt, slot)?;

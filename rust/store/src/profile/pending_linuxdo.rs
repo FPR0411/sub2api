@@ -72,8 +72,8 @@ fn valid_claims(claims: &Value) -> bool {
 }
 
 impl LocalStore {
-    /// Serialize on the active synthetic user. A fresh statement then sees any
-    /// previous winner, including a row consumed by the logout handler.
+    /// Serialize on the signed user for binding and the browser for login.
+    /// A fresh statement sees any winner, even after it was logged out.
     pub async fn create_linuxdo_fixture_session(
         &self,
         input: PendingLinuxDoFixture<'_>,
@@ -124,6 +124,7 @@ impl LocalStore {
         {
             return Err(ProfileError::DataLimit);
         }
+        let compat = claims.get("compat_email").and_then(Value::as_str);
         let claims = claims.to_string();
         if claims.len() > super::MAX_PROFILE_METADATA_BYTES {
             return Err(ProfileError::DataLimit);
@@ -132,7 +133,6 @@ impl LocalStore {
         if let Some(code) = promo.map(str::trim).filter(|s| !s.is_empty()) {
             flow["promo_code"] = code.into();
         }
-        let flow = flow.to_string();
         self.identity_write(async |tx| {
             tx.batch_execute("SET LOCAL lock_timeout='500ms'")
                 .await
@@ -141,12 +141,30 @@ impl LocalStore {
                 LinuxDoFixtureIntent::Bind(id) => (Some(id), "bind_current_user"),
                 LinuxDoFixtureIntent::Login => (None, "login"),
             };
-            let owner = lock_user(tx, signed_target, subject).await?.ok_or(ProfileError::Missing)?;
-            let target = owner.id;
-            let login_identity = match signed_target {
-                Some(_) => None,
-                None => Some(lock_identity(tx, target, subject).await?),
+            // A choice with no target has no user lock. Serialize callbacks
+            // for this browser even across a change of ownership or policy.
+            if signed_target.is_none() {
+                tx.query_one("SELECT pg_advisory_xact_lock(hashtextextended($1, 2316))", &[&browser])
+                    .await.map_err(read_error)?;
+            }
+            let (authority, target, resolved) = match lock_user(tx, signed_target, subject).await? {
+                Some(user) => {
+                    let target = user.id;
+                    let user_version = user.version;
+                    let authority = if signed_target.is_some() {
+                        Authority::Binding {target, user_version}
+                    } else {
+                        let identity = lock_identity(tx, target, subject).await?;
+                        Authority::Login {target, user_version, identity}
+                    };
+                    (authority, Some(target), user.email)
+                }
+                None if signed_target.is_none() => {
+                    unlinked::suggest(tx, subject, compat, &mut flow).await?
+                }
+                None => return Err(ProfileError::Missing),
             };
+            let flow = flow.to_string();
             // After an owner change the original browser must not be handed
             // a second login for the same subject, even after consumption.
             let inserted = tx.query_opt(
@@ -163,13 +181,11 @@ impl LocalStore {
                                      (target_user_id=$3 OR ($8::text='login' AND provider_type='linuxdo'
                                        AND provider_key='linuxdo' AND provider_subject=$2)))
                  RETURNING id, xmin::text::bigint",
-                &[&token, &subject, &target, &browser, &redirect, &claims, &flow, &intent, &owner.email],
+                &[&token, &subject, &target, &browser, &redirect, &claims, &flow, &intent, &resolved],
             ).await.map_err(read_error)?;
             let row = inserted.ok_or(ProfileError::IdentityConflict)?;
             Ok(LinuxDoFixtureReceipt {
-                target,
-                user_version: owner.version,
-                login_identity,
+                authority,
                 session: row.try_get(0).map_err(read_error)?,
                 session_version: row.try_get(1).map_err(read_error)?,
                 issued: std::time::Instant::now(),
@@ -182,14 +198,29 @@ impl LocalStore {
 // is a conservative row-change detector, not an identity or a durable version.
 #[derive(Clone, Copy)]
 pub struct LinuxDoFixtureReceipt {
-    target: i64,
-    user_version: i64,
-    // Some pins the existing identity (id, xmin) and cannot authorize binding.
-    login_identity: Option<(i64, i64)>,
+    authority: Authority,
     session: i64,
     session_version: i64,
     issued: std::time::Instant,
 }
+
+// Only a signed binding can bind, and only a pinned identity can log in.
+// In particular a compatibility suggestion may have a target but neither right.
+#[derive(Clone, Copy)]
+enum Authority {
+    Binding {
+        target: i64,
+        user_version: i64,
+    },
+    Login {
+        target: i64,
+        user_version: i64,
+        identity: (i64, i64),
+    },
+    Choice(unlinked::Stamp),
+}
+#[path = "linuxdo_unlinked.rs"]
+mod unlinked;
 
 // Recheck the full key in a fresh statement after the user lock. Unbind and
 // binding confirmation take the user before the identity; keep that order.

@@ -18,6 +18,11 @@ pub enum PendingExchange {
     // The issuing mock alone may inspect an existing-identity login. Even the
     // eligible outcome is advisory; never issue credentials from a snapshot.
     LoginEligible,
+    AccountChoice {
+        fields: serde_json::Value,
+        display_name: String,
+        avatar: String,
+    },
     LoginUserNotFound,
     LoginInactive,
     LoginAdminOnly,

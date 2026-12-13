@@ -134,6 +134,24 @@ fn outcome(status: PendingExchange) -> Response {
         } => {
             return suggestion(&redirect, &display_name, &avatar).unwrap_or_else(unsupported);
         }
+        AccountChoice {
+            mut fields,
+            display_name,
+            avatar,
+        } => {
+            let Some(profile) = fields["redirect"]
+                .as_str()
+                .and_then(|r| projection(r, &display_name, &avatar))
+            else {
+                return unsupported();
+            };
+            for key in ["suggested_display_name", "suggested_avatar_url"] {
+                if let Some(value) = profile.get(key) {
+                    fields[key] = value.clone();
+                }
+            }
+            return super::success(fields);
+        }
         LoginUserNotFound => (StatusCode::NOT_FOUND, "USER_NOT_FOUND", "user not found"),
         LoginInactive => (
             StatusCode::FORBIDDEN,
@@ -331,6 +349,7 @@ async fn preflight(
     Ok(match status.unwrap_or(PendingExchange::Unavailable) {
         status @ (PendingExchange::Unsupported
         | PendingExchange::LoginEligible
+        | PendingExchange::AccountChoice { .. }
         | PendingExchange::Suggestion { .. }) => outcome(status),
         other => deny(other),
     })

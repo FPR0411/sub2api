@@ -21,7 +21,12 @@ impl LocalStore {
         choice: LinuxDoFixtureChoice,
         prepare: impl FnOnce(&Identity, bool, &str, &str, &str) -> Option<T>,
     ) -> Result<Option<(T, Identity)>, ProfileError> {
-        let Some((identity, version)) = receipt.login_identity else {
+        let super::Authority::Login {
+            target,
+            user_version,
+            identity: (identity, version),
+        } = receipt.authority
+        else {
             return Ok(None);
         };
         if std::env::var("SUB2API_LOCAL_DB_TESTS").as_deref() != Ok("1")
@@ -37,11 +42,10 @@ impl LocalStore {
             tx.batch_execute("SET LOCAL lock_timeout='500ms'")
                 .await
                 .map_err(read_error)?;
-            let target = receipt.target;
             let Some(owner) = lock_user(tx, Some(target), "").await? else {
                 return Ok(None);
             };
-            if owner.version != receipt.user_version {
+            if owner.version != user_version {
                 return Ok(None);
             }
             let session = receipt.session;

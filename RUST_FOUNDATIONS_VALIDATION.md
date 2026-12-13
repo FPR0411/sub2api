@@ -973,3 +973,24 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 154 passed outside opt-in suites
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Unlinked LinuxDo account choice (isolated fixture) — P3.23f
+
+Parent `b905939a4b07534aba8176af259aa63f699f1c5b`. Same two partial routes. No migration, additional runtime switch or normal JSON enablement.
+
+* Go `aa5d53fe81509314f371d53e3b3aa6495ac88b00`: `backend/internal/handler/auth_linuxdo_oauth.go:325-502`, `auth_oauth_pending_flow.go:353-366,745-754,1549-1570,1940-2015`; `frontend/src/views/auth/LinuxDoCallbackView.vue:448-493`. `GO111MODULE=off GOPROXY=off go run target/p323f.go` ran 29 assertions with the extracted choice construction, normalization, suggestion and token-eligibility logic, using in-memory user/session substitutes. Seven applicable combinations of candidate and two policy flags, plus absent compatibility email. No full Go server or browser run.
+* Only `local_pending_fixture` on the disposable loopback database, with an absent provider triple, can issue this choice. Compatibility input is restricted to synthetic `example.invalid` mailboxes, matching `lower(trim(email))` on nondeleted users with a two-row limit. A candidate must be active and have an exact synthetic fixture address. This is intentionally narrower than Go. No candidate and neither flag remains unsupported, not automatic registration. Email verification takes precedence over forced email. The provider address and local suggestion stay distinct.
+* The callback serializes by browser even without a user row. Exchange uses one read-only SQL statement to validate the session, browser, deadlines, provider absence, candidate id/version and effective policy. Only the issuing instance can rebuild public fields. A candidate is not proof; neither flag submission nor a stored target can authorize edits, grants, binding, token issuance or consumption. Tests cover the exact Vue fields, normalized ambiguity before and after handoff, concurrent issuance, another instance, changed intent, policy, ownership and account status, invalid suggestions, expiry, logout and replay. No external mail or provider calls.
+* Serial PostgreSQL 16.16 `127.0.0.1:55432/sub2api_rust_panel_test`, `SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`. Before and after: 306 migrations, 15 prior synthetic users, zero pending sessions, decisions or matching LinuxDo fixture identities. Counts below overlap.
+
+```text
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 existing_login::unlinked::  # RED: five 501 instead of 302; GREEN: 5 passed
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 existing_login::  # 50 passed including all 9 unlinked tests
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 linuxdo_exchange::userinfo::tests email_binding:: first_bind refresh::  # 209 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 259 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 154 passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

@@ -25,13 +25,19 @@ impl LocalStore {
         choice: LinuxDoFixtureChoice,
     ) -> Result<bool, ProfileError> {
         if std::env::var("SUB2API_LOCAL_DB_TESTS").as_deref() != Ok("1")
-            || receipt.login_identity.is_some()
             || !receipt.live()
             || token.len() != 48
             || browser.len() != 43
         {
             return Ok(false);
         }
+        let super::Authority::Binding {
+            target,
+            user_version,
+        } = receipt.authority
+        else {
+            return Ok(false);
+        };
         let result = self
             .identity_write(async |tx| {
                 tx.batch_execute("SET LOCAL lock_timeout='500ms'")
@@ -39,8 +45,7 @@ impl LocalStore {
                     .map_err(read_error)?;
                 // Same order as issuance. The user version also rejects changes to
                 // the login address, password, status or role since the callback.
-                let target = receipt.target;
-                if lock_user(tx, Some(target), "").await?.map(|u|u.version) != Some(receipt.user_version) {
+                if lock_user(tx, Some(target), "").await?.map(|u|u.version) != Some(user_version) {
                     return Ok(false);
                 }
                 let session = receipt.session;

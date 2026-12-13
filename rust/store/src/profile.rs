@@ -93,6 +93,8 @@ pub enum ProfileError {
     Missing,
     #[error("linked user is inactive")]
     InactiveOwner,
+    #[error("ambiguous normalized fixture email")]
+    AmbiguousEmail,
     #[error("invalid sign-in provider")]
     InvalidProvider,
     #[error("cannot remove the last sign-in method")]

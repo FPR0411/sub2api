@@ -422,3 +422,6 @@ mod eligibility;
 
 #[path = "linuxdo_login_complete.rs"]
 mod completion;
+
+#[path = "linuxdo_unlinked.rs"]
+mod unlinked;

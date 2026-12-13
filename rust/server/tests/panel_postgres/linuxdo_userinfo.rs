@@ -42,6 +42,10 @@ pub(super) fn endpoint(
                     .strip_prefix("Bearer mock-profile-")
                     .unwrap_or_default()
                 {
+                    mode if mode.starts_with("compat-") => axum::Json(serde_json::json!({
+                        "sub":"A-1_x", "name":"Local",
+                        "email":format!("  {}@EXAMPLE.INVALID  ",mode[7..].to_ascii_uppercase())
+                    })).into_response(),
                     "avatar" => axum::Json(serde_json::json!({
                         "sub":"A-1_x", "username":"fixture_handle", "name":"  Local  ",
                         "avatar_url":"  https://linux.do/user_avatar/linux.do/fixture/90/123.png  "
