@@ -241,19 +241,8 @@ async fn complete(
             choice,
             |user, bound, redirect, name, avatar| {
                 let profile = projection(redirect, name, avatar)?;
-                let version = super::derived_token_version(
-                    &user.email,
-                    user.password_hash.expose_secret(),
-                    0,
-                );
-                let now = clock().ok()?;
-                let binding = if bound { fingerprint } else { "" };
-                let (refresh, hold) = panel
-                    .auth_state
-                    .reserve_login(user.id, version, binding, now)
-                    .ok()?;
-                let mut pair =
-                    super::signed_pair(panel, user, &refresh, hold.session(), now).ok()?;
+                let (hold, mut pair) =
+                    super::reserve_pair(panel, user, if bound { fingerprint } else { "" })?;
                 if let serde_json::Value::Object(fields) = profile {
                     pair.as_object_mut()?.extend(fields);
                 }

@@ -65,12 +65,28 @@ pub(super) struct MailboxProof<'a> {
     key: Option<CodeKey>,
 }
 impl MailboxProof<'_> {
-    pub(super) fn consume(mut self) -> Result<(), EmailError> {
+    pub(super) fn consume(mut self, recipient: &str, now: u64) -> Result<(), EmailError> {
         let mut entries = self
             .cache
             .codes
             .lock()
             .map_err(|_| EmailError::Unavailable)?;
+        let key = self.key.as_ref().ok_or(EmailError::Unavailable)?;
+        // A hold prevents replacement, not expiry. Check the original slot and
+        // exact mailbox again after any waits, without charging another attempt.
+        if key != &mailbox_key(recipient)
+            || !entries.get(key).is_some_and(|entry| {
+                entry.reserved
+                    && entry.delivered
+                    && entry.version == 0
+                    && entry.attempts < MAX_ATTEMPTS
+                    && now
+                        .checked_sub(entry.issued_at)
+                        .is_some_and(|age| age < CODE_TTL)
+            })
+        {
+            return Err(EmailError::InvalidCode);
+        }
         // Disarm Drop before releasing the mutex. A subsequent issuance for
         // this mailbox must never be unlocked by the previous consumer.
         let key = self.key.take().ok_or(EmailError::Unavailable)?;
@@ -206,7 +222,8 @@ impl EmailVerification {
     }
 
     pub fn verify_mailbox(&self, recipient: &str, code: &str, now: u64) -> Result<(), EmailError> {
-        self.reserve_mailbox(recipient, code, now)?.consume()
+        self.reserve_mailbox(recipient, code, now)?
+            .consume(recipient, now)
     }
 
     pub fn reserve_mailbox(
@@ -534,3 +551,19 @@ mod tests {
 #[cfg(test)]
 #[path = "mailbox_proof_tests.rs"]
 mod mailbox_tests;
+
+#[cfg(test)]
+impl EmailVerification {
+    pub(crate) fn expire_held_fixture(&self, email: &str) {
+        let mut codes = self.codes.lock().unwrap();
+        let entry = codes.get_mut(&mailbox_key(email)).unwrap();
+        assert!(entry.reserved);
+        entry.issued_at -= CODE_TTL;
+    }
+    pub(crate) fn delivered_fixture(&self, email: &str, now: u64) -> Zeroizing<String> {
+        let key = mailbox_key(email);
+        let code = self.issue(&key, 0, now).unwrap();
+        self.codes.lock().unwrap().get_mut(&key).unwrap().delivered = true;
+        Zeroizing::new(std::str::from_utf8(&*code).unwrap().to_owned())
+    }
+}

@@ -1192,3 +1192,27 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 158 passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## P3.23m.1 — Credential reservations across a real fixture commit
+
+Parent `d0024014e257fdba01f0e6c4a6cda963687568b1`. This is a server-library test adapter, **not** an HTTP success path. The normal build shares final mailbox consumption checks, input parsing and the existing login reservation/signing helper. No deployment, external SMTP, provider call, schema, Go or Vue changes.
+
+* RED: consuming the original hold after a wait accepted both a mismatched alias and an expired proof. Checking only the refresh session copy missed user revocation. Recheck the exact normalized mailbox, delivery, original age and attempts under the cache lock, and look up the live held refresh slot. A failed check releases the reservation without refreshing its lifetime. Publication validates again under lock.
+* RED at the unsupported service boundary: zero competing winners and 501 instead of the byte-limit error. The first integration build hit E0507 moving adoption flags from a borrowed input; transfer the creation fields by value and drop the zeroizing password immediately after hashing. GREEN: one winner with a JWT independently verified using the panel key, matching family, user, session binding and version derived from the stored bcrypt hash. The stored hash verifies the untrimmed password; the real refresh cache accepts the published token. 73 bytes fails without spending the proof; 72 succeeds on retry. Email delivery is seeded directly in the test cache; invitation and quota capabilities are absent in these service cases.
+* Five serial database tests plus four unit tests. Filling all 4096 slots rejects signup without spending proof or committing, then freeing one allows retry. A second connection locks the registration switch. Observe one private rotating slot, a reserved proof and no committed result before dropping the future or aging the held code by its TTL. Both remove the reservation; only cancellation permits the original proof to retry. The final synchronous callback spends the proof immediately before COMMIT, not on publication. A failure after this point can cost a code. No network-loss simulation or distributed atomicity claim.
+* Go `aa5d53fe81509314f371d53e3b3aa6495ac88b00`, `backend/internal/handler/auth_oauth_pending_flow.go:68-79,1613-1621,1832-1893`. Offline `GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local`: `go run target/p323m.go` passed 16 checks with the extracted request type and token writer (stand-ins for Gin and token pair types); `go run target/p323l4.go` passed 30 transaction-tail checks with stub services. Verified duplicate/null scalar and pointer behavior and the raw four-field token payload, not an end-to-end Go server.
+* `CARGO_BUILD_JOBS=2 SUB2API_LOCAL_DB_TESTS=1`. Disposable PostgreSQL 16.16, `127.0.0.1:55432`, `sub2api_rust_panel_test`, 306 migrations. The service cases require three initially absent settings and remove only their own IDs. After all tests, 15 prior panel users by count, zero matching added users, identities, sessions, decisions, invitations or policy settings. The following suites overlap.
+
+```text
+cargo test -p sub2api-server --lib --offline --locked -- signup_final_check  # RED 3 failed; GREEN 3 passed
+cargo test -p sub2api-server --lib --offline --locked -- --ignored --test-threads=1 pending_verify::signup::  # RED 2 failed; GREEN 2 passed after ownership fix
+cargo test -p sub2api-server --lib --offline --locked -- --include-ignored --test-threads=1 pending_verify::signup:: signup_final_check  # expanded 9 passed
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-store --offline --locked --lib -- --ignored --test-threads=1 creation_tests:: registration::staging_tests::  # 23 passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 pending_verify::signup:: linuxdo_exchange::userinfo::tests email_binding:: invitations:: first_bind refresh:: email_verification:: password_registration  # 293 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 304 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 162 passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

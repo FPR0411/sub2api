@@ -23,7 +23,14 @@ use zeroize::Zeroizing;
 // Validate every known field, including ignored legacy tokens. Like Go,
 // strings accept null without changing their previous value. No proof from
 // the body can replace either HttpOnly cookie.
+#[derive(Default)]
+struct CreationFields {
+    password: Zeroizing<String>,
+    affiliate: Zeroizing<String>,
+    choice: sub2api_store::profile::LinuxDoFixtureChoice,
+}
 struct Submission {
+    creation: CreationFields,
     email: String,
     code: Zeroizing<String>,
     invitation: Zeroizing<String>,
@@ -40,7 +47,7 @@ impl<'de> serde::de::Visitor<'de> for Recipient {
         let mut invitation = Zeroizing::new(String::new());
         // A choice is never a password check.
         let create = self.0 == Action::CreateAccount;
-        let mut password_len = 0;
+        let mut creation = CreationFields::default();
         while let Some(key) = map.next_key::<String>()? {
             match key.to_ascii_lowercase().as_str() {
                 "email" => {
@@ -50,11 +57,16 @@ impl<'de> serde::de::Visitor<'de> for Recipient {
                 }
                 "password" if create => {
                     if let Some(value) = map.next_value::<Option<String>>()? {
-                        password_len = Zeroizing::new(value).chars().count();
+                        creation.password = Zeroizing::new(value);
                     }
                 }
-                "adopt_display_name" | "adopt_avatar" if create => {
-                    map.next_value::<Option<bool>>()?;
+                "adopt_display_name" if create => {
+                    creation.choice.adopt_name =
+                        map.next_value::<Option<bool>>()?.unwrap_or_default();
+                }
+                "adopt_avatar" if create => {
+                    creation.choice.adopt_avatar =
+                        map.next_value::<Option<bool>>()?.unwrap_or_default();
                 }
                 "verify_code" if create => {
                     if let Some(value) = map.next_value::<Option<String>>()? {
@@ -67,7 +79,9 @@ impl<'de> serde::de::Visitor<'de> for Recipient {
                     }
                 }
                 "aff_code" if create => {
-                    drop(Zeroizing::new(map.next_value::<Option<String>>()?));
+                    if let Some(value) = map.next_value::<Option<String>>()? {
+                        creation.affiliate = Zeroizing::new(value);
+                    }
                 }
                 "pending_auth_token" | "pending_oauth_token" if !create => {
                     drop(Zeroizing::new(map.next_value::<Option<String>>()?));
@@ -80,10 +94,11 @@ impl<'de> serde::de::Visitor<'de> for Recipient {
                 }
             }
         }
-        if create && password_len < 6 {
+        if create && creation.password.chars().count() < 6 {
             return Err(serde::de::Error::custom("password requires six characters"));
         }
         Ok(Submission {
+            creation,
             email,
             code,
             invitation,
@@ -203,10 +218,13 @@ async fn handle(
     let secure = bind_cookie::secure(&request);
     let (parts, body) = request.into_parts();
     let Submission {
+        creation,
         email,
         code,
         invitation,
     } = recipient(&bounded_body(body).await?, action)?;
+    // HTTP is still preflight-only. Do not retain password bytes across I/O.
+    drop(creation);
     if action == Action::SendCode {
         check_captcha(panel).await?;
     }
@@ -392,3 +410,7 @@ async fn respond(state: &AppState, action: Action, request: Request) -> Response
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
+
+#[cfg(test)]
+#[path = "pending_signup.rs"]
+mod signup;

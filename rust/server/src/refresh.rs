@@ -7,7 +7,7 @@ use std::{
 };
 
 pub(super) const REFRESH_TTL_SECONDS: u64 = 30 * 24 * 3600;
-const MAX_SESSIONS: usize = 4096;
+pub(crate) const MAX_SESSIONS: usize = 4096;
 const MAX_USER_SESSIONS: usize = 32;
 const MAX_RATE_KEYS: usize = 1024;
 #[derive(Clone)]
@@ -66,6 +66,25 @@ impl LoginHold<'_> {
     pub fn session(&self) -> &Session {
         &self.0.session
     }
+    fn check(&self, inner: &Inner, now: u64) -> Result<(), SessionError> {
+        let held = inner
+            .sessions
+            .get(&self.0.hash)
+            .ok_or(SessionError::Invalid)?;
+        if !held.rotating || held.expires_at <= now || held.family != self.0.session.family {
+            return Err(SessionError::Invalid);
+        }
+        Ok(())
+    }
+    // Non-publishing check for signup. Publication must check again under lock.
+    #[cfg(test)]
+    pub fn ready(&self, now: u64) -> bool {
+        self.0
+            .state
+            .inner
+            .lock()
+            .is_ok_and(|inner| self.check(&inner, now).is_ok())
+    }
     pub fn publish(mut self, now: u64) -> Result<(), SessionError> {
         let mut inner = self
             .0
@@ -73,13 +92,11 @@ impl LoginHold<'_> {
             .inner
             .lock()
             .map_err(|_| SessionError::Unavailable)?;
+        self.check(&inner, now)?;
         let held = inner
             .sessions
             .get_mut(&self.0.hash)
             .ok_or(SessionError::Invalid)?;
-        if !held.rotating || held.expires_at <= now {
-            return Err(SessionError::Invalid);
-        }
         held.rotating = false;
         self.0.released = true;
         Ok(())
@@ -90,6 +107,14 @@ enum Issue<'a> {
     Held,
 }
 impl AuthState {
+    #[cfg(test)]
+    pub(crate) fn fixture_slots(&self) -> (usize, usize) {
+        let inner = self.inner.lock().unwrap();
+        (
+            inner.sessions.len(),
+            inner.sessions.values().filter(|s| s.rotating).count(),
+        )
+    }
     // The token never exists as a consumable entry before publish. Only a new
     // login can create this guard; there is no API to un-rotate a used token.
     pub fn reserve_login(
@@ -460,6 +485,17 @@ mod held_login {
         assert!(state.consume(&token, 104).is_ok());
         drop(held);
         assert!(state.inner.lock().unwrap().sessions.is_empty());
+    }
+    #[test]
+    fn signup_final_check_notices_revocation_without_publishing() {
+        let state = AuthState::default();
+        let (t, guard) = reserve(&state);
+        let ready = |now| guard.ready(now);
+        assert!(ready(101));
+        assert!(state.consume(&t, 102).is_err());
+        assert!(!ready(100 + REFRESH_TTL_SECONDS));
+        state.revoke_user(7).unwrap();
+        assert!(!ready(103), "revoked reservation still ready");
     }
     #[test]
     fn revoked_or_expired_reservations_cannot_publish() {

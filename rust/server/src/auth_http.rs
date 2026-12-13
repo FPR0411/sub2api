@@ -227,6 +227,23 @@ fn token_pair(
     }
     pair
 }
+/// Prepare an unpublished login in a normal bounded slot. Signing failure or
+/// cancellation drops the guard; only the caller with a confirmed commit can
+/// publish it. The caller supplies the binding selected under the row lock.
+fn reserve_pair<'a>(
+    panel: &'a Panel,
+    user: &Identity,
+    binding: &str,
+) -> Option<(crate::refresh::LoginHold<'a>, Value)> {
+    let now = clock().ok()?;
+    let version = derived_token_version(&user.email, user.password_hash.expose_secret(), 0);
+    let (refresh, hold) = panel
+        .auth_state
+        .reserve_login(user.id, version, binding, now)
+        .ok()?;
+    let pair = signed_pair(panel, user, &refresh, hold.session(), now).ok()?;
+    Some((hold, pair))
+}
 fn signed_pair(
     panel: &Panel,
     user: &Identity,
