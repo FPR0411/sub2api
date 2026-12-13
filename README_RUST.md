@@ -42,7 +42,9 @@ cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignor
 
 `POST /api/v1/user/auth-identities/bind/start` 仅生成第三方绑定地址。登录后提交 `provider`（`linuxdo`、`oidc`、`wechat` 或 `dingtalk`）和可选的 `redirect_to`，默认返回路径为 `/settings/profile`。接口不会写入身份、设置 Cookie 或访问第三方。原 Vue 页面自行拼接地址。
 
-Vue 实际调用的 `POST /api/v1/auth/oauth/bind-token` 已接入。通过鉴权后返回空的 204 响应，并设置仅限 `/api/v1/auth/oauth` 路径的 HttpOnly Cookie，有效期 10 分钟。第三方授权跳转、回调和实际绑定尚未实现。
+Vue 实际调用的 `POST /api/v1/auth/oauth/bind-token` 已接入。通过鉴权后返回空的 204 响应，并设置仅限 `/api/v1/auth/oauth` 路径的 HttpOnly Cookie，有效期 10 分钟。
+
+`GET /api/v1/auth/oauth/linuxdo/bind/start` 已支持发起 LinuxDo 绑定。它会重新校验 Cookie 对应的用户，清除交接 Cookie，并返回 302 授权地址。开关、客户端 ID、密钥和回调地址读取现有 PostgreSQL 设置。可在 Rust 的 `linuxdo_connect` 中配置 `use_pkce`（默认关闭）、`scopes`（默认 `user`），或用数字回环地址覆盖 `authorize_url` 做本地测试。后端不会跟随跳转，回调、换取令牌和实际绑定尚未实现。
 
 `POST /api/v1/auth/logout` 会撤销提交的本地刷新令牌，并按 Go 原路径清除 23 个 Cookie。仅当请求同时携带匹配的待授权会话和浏览器凭据时，才会尝试将有效记录标记为已使用，并清除暂存的登录令牌。退出成功不代表数据库中的待授权记录一定已更新。若携带 Go 清理清单外的钉钉、邮箱 OAuth 或优惠码 Cookie，本地清理后仍返回 501。
 

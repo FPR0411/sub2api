@@ -242,9 +242,13 @@ When binding is enabled, a changed peer or normalized User-Agent on a bound JWT 
 
 The existing logout route emits all 23 deletions at their Go paths. A matching browser/session pair can consume a live PostgreSQL row exactly once and remove the stored completion credentials without returning them. Local refresh revocation precedes the best-effort pending write. Browser deletion alone does not prove database consumption. DingTalk, email OAuth and promo state outside the Go cleanup list still report 501 when supplied.
 
-### Next slice — P3.22j LinuxDo binding start
+### Closed slice — P3.22j LinuxDo binding start
 
-Begin with `GET /api/v1/auth/oauth/linuxdo/bind/start`. Compare the forced binding intent, provider and backend-mode settings, handoff-cookie validation and expiry, return-path filtering, state, browser key, signed binding context, PKCE and authorization response with Go. Validate against synthetic loopback configurations without following live redirects. Keep provider callback, exchange, persistence and other providers separate from starting authorization.
+The LinuxDo binding GET revalidates the browser handoff against the active user and current credential version. It generates the authorization URL, state, browser key, signed binding context and optional PKCE challenge. No provider request or database write occurs. The tested redirect is not a completed binding. The Go-compatible default provider URL is fixed; custom authorization endpoints must be numeric loopback mocks.
+
+### Next slice — P3.22k LinuxDo callback validation
+
+Follow `backend/internal/handler/auth_linuxdo_oauth.go:156-226,275-298` and the Vue callback. Test provider denial, missing parameters, state, browser key, signed target, intent, PKCE, safe frontend fragments and exact cleanup timing. Feed successful start cookies through the callback. Fail explicitly before unsupported exchanges; never emit a fake login or binding. Then implement bounded loopback token/userinfo exchange, pending-session creation and identity persistence as separate testable changes.
 
 ## Delivery gates
 

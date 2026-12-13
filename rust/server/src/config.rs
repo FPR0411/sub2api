@@ -11,7 +11,90 @@ pub struct RuntimeConfig {
     pub upstream_api_key: Option<String>,
     pub limits: Limits,
     pub panel: Option<PanelConfig>,
+    pub linuxdo_connect: LinuxDoConnect,
     pub timezone: String,
+}
+
+/// Authorization response only. Do not accept arbitrary provider hosts or
+/// credentials here. Enablement, client values and callback come from the DB.
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LinuxDoConnect {
+    pub authorize_url: String,
+    pub scopes: String,
+    pub use_pkce: bool,
+}
+const LINUXDO_AUTHORIZE: &str = "https://connect.linux.do/oauth2/authorize";
+impl Default for LinuxDoConnect {
+    fn default() -> Self {
+        Self {
+            authorize_url: LINUXDO_AUTHORIZE.into(),
+            scopes: "user".into(),
+            use_pkce: false,
+        }
+    }
+}
+impl LinuxDoConnect {
+    fn validate(&self) -> Result<(), ConfigError> {
+        let invalid = ConfigError("invalid LinuxDo authorization settings");
+        if self.scopes.len() > 512 || self.scopes.chars().any(char::is_control) {
+            return Err(invalid);
+        }
+        if self.authorize_url == LINUXDO_AUTHORIZE {
+            return Ok(());
+        }
+        let Some(url) = oauth_url(&self.authorize_url) else {
+            return Err(invalid);
+        };
+        // Fixed query parameters on a local mock may select a tenant, but
+        // must not transmit secrets or inject an unrelated PKCE challenge.
+        if !numeric_loopback(&url)
+            || url.query_pairs().any(|(name, _)| {
+                matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "client_secret"
+                        | "access_token"
+                        | "refresh_token"
+                        | "id_token"
+                        | "code"
+                        | "code_verifier"
+                        | "code_challenge"
+                        | "code_challenge_method"
+                )
+            })
+        {
+            return Err(invalid);
+        }
+        Ok(())
+    }
+}
+fn numeric_loopback(url: &reqwest::Url) -> bool {
+    url.host_str()
+        .and_then(|s| s.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok())
+        .is_some_and(|ip| ip.is_loopback())
+}
+pub(crate) fn oauth_url(raw: &str) -> Option<reqwest::Url> {
+    if raw.len() > 2048
+        || raw.contains('\\')
+        || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
+    let (_, rest) = raw.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let url = reqwest::Url::parse(raw).ok()?;
+    if !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || !(url.scheme() == "https" || (url.scheme() == "http" && numeric_loopback(&url)))
+    {
+        return None;
+    }
+    Some(url)
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -48,6 +131,7 @@ impl Default for RuntimeConfig {
             upstream_api_key: None,
             limits: Limits::default(),
             panel: None,
+            linuxdo_connect: LinuxDoConnect::default(),
             timezone: sub2api_store::DEFAULT_SERVER_TIMEZONE.to_owned(),
         }
     }
@@ -91,6 +175,7 @@ impl RuntimeConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         sub2api_store::validate_timezone_text(&self.timezone)
             .map_err(|_| ConfigError("invalid server timezone text"))?;
+        self.linuxdo_connect.validate()?;
         if let Some(panel) = &self.panel {
             if !self.listen.ip().is_loopback() {
                 return Err(ConfigError("experimental panel listener must be loopback"));

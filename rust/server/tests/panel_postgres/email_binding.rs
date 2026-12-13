@@ -11,6 +11,8 @@ use tokio_postgres::Row;
 mod bind_cookie;
 #[path = "identity_start.rs"]
 mod identity_start;
+#[path = "linuxdo_start.rs"]
+mod linuxdo_start;
 #[path = "revoke_sessions.rs"]
 mod revoke_sessions;
 #[path = "session_binding.rs"]
@@ -26,6 +28,10 @@ const BLOCKED: &str = "registration_email_blacklist";
 const SETTINGS: &[(&str, &str)] = &[
     ("backend_mode_enabled", "false"),
     ("registration_enabled", "false"),
+    ("linuxdo_connect_enabled", "false"),
+    ("linuxdo_connect_client_id", ""),
+    ("linuxdo_connect_client_secret", ""),
+    ("linuxdo_connect_redirect_url", ""),
     ("session_binding_enabled", "false"),
     ("totp_enabled", "false"),
     ("auth_source_default_email_grant_on_first_bind", "true"),

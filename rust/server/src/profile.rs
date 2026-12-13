@@ -288,6 +288,22 @@ pub(super) fn third_party_provider(raw: &str) -> Option<&'static str> {
         .find(|name| *name == normalized)
 }
 
+pub(super) fn local_return_path(path: &str) -> bool {
+    path.len() <= 2048
+        && path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.contains('\\')
+        && !path.chars().any(|ch| ch.is_ascii_control())
+}
+
+// Go url.QueryEscape differs from HTML form serialization on '*' and '~'.
+pub(super) fn query_escape(value: &str) -> String {
+    form_urlencoded::byte_serialize(value.as_bytes())
+        .collect::<String>()
+        .replace('*', "%2A")
+        .replace("%7E", "~")
+}
+
 // Both the profile hint and the explicit preparation endpoint point to a
 // local GET, not directly to a third party. Never decode the inner path.
 pub(super) fn bind_start_path(provider: &str, redirect: &str) -> Option<String> {
@@ -295,21 +311,10 @@ pub(super) fn bind_start_path(provider: &str, redirect: &str) -> Option<String> 
         "" => "/settings/profile",
         path => path,
     };
-    // Backslashes and control characters can change the browser's view of
-    // the authority. Reject them even though the Go preparer only checks '/'.
-    if redirect.len() > 2048
-        || !redirect.starts_with('/')
-        || redirect.starts_with("//")
-        || redirect.contains('\\')
-        || redirect.chars().any(|ch| ch.is_ascii_control())
-    {
+    if !local_return_path(redirect) {
         return None;
     }
-    // Go url.QueryEscape differs from HTML form serialization on '*' and '~'.
-    let encoded = form_urlencoded::byte_serialize(redirect.as_bytes())
-        .collect::<String>()
-        .replace('*', "%2A")
-        .replace("%7E", "~");
+    let encoded = query_escape(redirect);
     Some(format!(
         "/api/v1/auth/oauth/{provider}/bind/start?intent=bind_current_user&redirect={encoded}"
     ))

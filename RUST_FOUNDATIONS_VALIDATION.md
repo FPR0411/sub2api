@@ -610,3 +610,29 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 140 passed outside the opt-in suites
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## LinuxDo binding authorization start — P3.22j
+
+References under `backend/internal`: `server/routes/auth.go:101-107`, `server/middleware/backend_mode_guard.go:30-93`, `handler/auth_oauth_captcha_start.go:24-50`, `handler/auth_linuxdo_oauth.go:82-154,787-808,988-1010,1158-1269`, `handler/auth_oauth_pending_flow.go:111-127,171-198`, `service/setting_oauth.go:471-558`, `config/config.go:2277-2290` and `pkg/oauth/oauth.go:130-168`. Vue uses the preceding POST and navigates separately (`frontend/src/api/user.ts:141-177`). The sole new method/path is `GET /api/v1/auth/oauth/linuxdo/bind/start`: 51/743 mounted, three focused matches, 48 partial, 692 not mounted. This measures routing, not product completion.
+
+* The initial four assertions reproduced 404 instead of 403, 401 and 302, plus rejection of the loopback config. Backend mode and provider settings now precede cookie handling. The binding-only GET skips the login CAPTCHA as in Go, forces `bind_current_user` and will not select a user by header or query. A password login, 204 cookie handoff and 302 test supplied a second user's bearer on the GET and verified that only the cookie owner was signed. The original refresh still works. Cookie deletion does not revoke an access JWT or guarantee one-time use by an independent client.
+* Synthetic PostgreSQL settings supply enablement, client ID, secret presence and callback. There is no YAML/environment credential fallback or public-client mode. The authorization endpoint defaults to Go's LinuxDo HTTPS endpoint, scope `user`, PKCE off. An override accepts numeric loopback only. Callback URLs must be HTTPS or HTTP on numeric loopback, without userinfo or fragments. Client ID and scopes are capped at 512 bytes each, URLs at 2048, emitted Location at 8192, input query at 16384 and promo code at 2048. The server returns an empty 302 with `no-store` and `no-referrer`, not Go's HTML body. No live provider request or browser test.
+* The first matching cookie is unquoted, capped at 8192 bytes, query-decoded once, checked as compact JWT and matched to a current active user. Failure expires only the handoff, intentionally avoiding Go's partially issued state before a rejection. No user or pending session is created. Valid starts issue independent 32-byte state and browser randomness and optional fresh S256 PKCE, a base64url-wrapped HMAC binding context, scoped promo handling and pending-session deletion. Unsafe return paths fall back to `/dashboard`; Rust also rejects backslashes and embedded ASCII controls. Tests check path, Secure, HttpOnly, SameSite, max age, signature, state equality, field isolation and verifier challenge.
+* A second RED pass caught automatic HEAD triggering a 302, a single escaped handoff being rejected, and a local mock accepting a fixed secret in its query. HEAD now returns 405 without cookies. Mock overrides reject reserved credential and PKCE query fields. The no-database config test is in the normal workspace run. The database cases remain opt-in and serial.
+* Offline `GO111MODULE=off GOPROXY=off go run target/p322j-auth-check.go` used extracted baseline Go helpers from `aa5d53fe81509314f371d53e3b3aa6495ac88b00` with synthetic parameters and a minimal config struct. It verified the same default Location template and query override behavior tested against Rust, RFC 7636 S256, safe path cases and a synthetic signing digest checked independently with Python. This was a helper comparison, not a live integration. Callback, pending exchange, browser acceptance and actual identity linking remain open.
+
+Local commands (`SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`):
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked email_binding::linuxdo_start:: -- --ignored --test-threads=1  # RED: 4 behavioral failures
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 email_binding::linuxdo_start:: email_binding::identity_start:: email_binding::bind_cookie::  # 24 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 email_binding::linuxdo_start::  # 7 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --include-ignored --test-threads=1 linuxdo_start::head_does_not linuxdo_start::handoff_query_unescape linuxdo_start::loopback_config  # RED: 3 behavioral failures
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --include-ignored --test-threads=1 email_binding::linuxdo_start:: email_binding::bind_cookie:: email_binding::identity_start::  # 30 passed
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 133 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 141 passed outside the opt-in suites
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

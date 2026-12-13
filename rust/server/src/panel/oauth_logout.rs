@@ -2,10 +2,7 @@
 //! are expired by name and path; their values must never be reflected.
 use super::bind_cookie;
 use axum::{
-    http::{
-        HeaderMap, HeaderValue,
-        header::{COOKIE, SET_COOKIE},
-    },
+    http::{HeaderMap, HeaderValue, header::SET_COOKIE},
     response::Response,
 };
 use base64::{
@@ -98,10 +95,6 @@ pub(crate) fn clear(response: &mut Response, secure: bool) {
 }
 
 fn decode(raw: &[u8]) -> Option<Zeroizing<String>> {
-    let raw = raw
-        .strip_prefix(b"\"")
-        .and_then(|s| s.strip_suffix(b"\""))
-        .unwrap_or(raw);
     if raw.len() > 4096 {
         return None;
     }
@@ -122,43 +115,30 @@ pub(crate) fn read(headers: &HeaderMap) -> Logout {
     let (mut session, mut browser) = (None, None);
     let mut unsupported = false;
     let mut has_state = false;
-    for value in headers.get_all(COOKIE) {
-        for part in value.as_bytes().split(|b| *b == b';') {
-            let mut fields = part.trim_ascii().splitn(2, |b| *b == b'=');
-            let Some(name) = fields
-                .next()
-                .and_then(|n| std::str::from_utf8(n.trim_ascii()).ok())
-            else {
-                continue;
-            };
-            let Some(raw) = fields.next() else {
-                continue;
-            };
-            // Request.Cookie returns the first match, even across headers.
-            match name {
-                SESSION => {
-                    session.get_or_insert(raw);
-                }
-                BROWSER => {
-                    browser.get_or_insert(raw);
-                }
-                // These names are not in Go's logout cleanup list. Keep their
-                // unsupported status explicit without blocking local revocation.
-                "dingtalk_oauth_state"
-                | "dingtalk_oauth_redirect"
-                | "dingtalk_oauth_intent"
-                | "dingtalk_oauth_bind_user"
-                | "email_oauth_affiliate"
-                | "email_oauth_provider"
-                | "email_oauth_redirect"
-                | "email_oauth_state"
-                | "oauth_promo_code" => unsupported = true,
-                _ => {}
+    for (name, raw) in bind_cookie::pairs(headers) {
+        // Request.Cookie returns the first match, even across headers.
+        match name {
+            SESSION => {
+                session.get_or_insert(raw);
             }
-            has_state = has_state
-                || (name != bind_cookie::NAME
-                    && SCOPES.iter().any(|(_, names)| names.contains(&name)));
+            BROWSER => {
+                browser.get_or_insert(raw);
+            }
+            // These names are not in Go's logout cleanup list. Keep their
+            // unsupported status explicit without blocking local revocation.
+            "dingtalk_oauth_state"
+            | "dingtalk_oauth_redirect"
+            | "dingtalk_oauth_intent"
+            | "dingtalk_oauth_bind_user"
+            | "email_oauth_affiliate"
+            | "email_oauth_provider"
+            | "email_oauth_redirect"
+            | "email_oauth_state"
+            | "oauth_promo_code" => unsupported = true,
+            _ => {}
         }
+        has_state = has_state
+            || (name != bind_cookie::NAME && SCOPES.iter().any(|(_, names)| names.contains(&name)));
     }
     let pair = session
         .zip(browser)
