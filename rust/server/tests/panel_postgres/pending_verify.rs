@@ -327,3 +327,6 @@ mod mail;
 
 #[path = "pending_create.rs"]
 mod account;
+
+#[path = "pending_bind_login.rs"]
+mod bind_login;

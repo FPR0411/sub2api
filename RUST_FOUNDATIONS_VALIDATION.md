@@ -1284,3 +1284,26 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 163 passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## P3.23o.1 — Bind-login request and browser preflight
+
+Parent `fcca12ede90e411bea7b47cc75fe94be8aa90890`. The sole added Axum method/path is `POST /api/v1/auth/oauth/pending/bind-login` (57 to 58; exclude Rust-only readiness and the static DELETE email disambiguation). No schema, Go or frontend change. No binding or authenticated completion claimed.
+
+* RED: the unmounted route returned 404 instead of 400, 401 or 501. The missing-cookie case initially failed decoding the empty fallback body; an explicit no-store assertion independently failed before implementation. GREEN: all five HTTP cases passed, then eight tests including the parser, panel-off and direct-peer cases. Request validation precedes cookie cleanup. Invalid fields return a generic 400, not echoed secrets. Within the 16 KiB / 2 s body limit, an existing password need only be nonempty. Nullable decision fields are type-checked, not persisted. The separate 10/minute bucket counts bad requests, ignores forwarding headers and port changes and leaves another direct peer and the creation bucket independent.
+* Checked absent and wrong cookies, body tokens, consumed/expiry precedence including the completion deadline, target preservation, missing completion payload and logout replay. The browser-only SQL branch stops before intent, target or JSON checks. A valid session yields 501; it is not a grant to read account credentials. No password verification, backend-mode decision, TOTP, activity, adoption, first-bind grant, token or session mutation. The local limiter is not distributed. Rust rejects trailing JSON and uses bounded common email validation, not full Gin validator parity.
+* Offline Go baseline `aa5d53fe81509314f371d53e3b3aa6495ac88b00`, `GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local`, `go run target/p323o1.go`: 153 assertions. Extracted the request type and `readPendingOAuthBrowserSession` from `auth_oauth_pending_flow.go`, `GetBrowserSession` and `validatePendingSessionState` from `auth_pending_identity_service.go`. Stub cookie reads/clears and repository; standard JSON decoding, not a Gin server. Reviewed `routes/auth.go:139-143` and `LinuxDoCallbackView.vue:708-721`; no live provider or browser test.
+* `SUB2API_LOCAL_DB_TESTS=1 CARGO_BUILD_JOBS=2`, serial PostgreSQL 16.16 at `127.0.0.1:55432`, `sub2api_rust_panel_test`, 306 migrations. Counts restored: 15 panel users and one existing identity; no pending sessions, decisions, invitations, affiliate profiles, promos/usages, subscriptions, quotas or five checked temporary settings. Suites overlap.
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 pending_verify::bind_login::  # RED 5 failed; GREEN 5 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 pending_verify::bind_login::both_browser  # RED missing no-store
+cargo test -p sub2api-server --lib --test panel_postgres --offline --locked -- --include-ignored --test-threads=1 pending_verify::bind_login:: pending_bind_login::  # 8 passed
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-store --offline --locked --lib -- --ignored --test-threads=1 creation_tests:: registration::staging_tests::  # 30 passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 pending_bind_login:: pending_verify::signup:: linuxdo_exchange::userinfo::tests email_binding:: invitations:: first_bind refresh:: email_verification:: password_registration  # 317 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 317 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 165 passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

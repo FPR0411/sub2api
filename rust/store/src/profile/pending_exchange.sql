@@ -7,6 +7,8 @@ WITH checked AS MATERIALIZED (
           OR completion_code_expires_at < statement_timestamp() THEN 'expired'
         WHEN octet_length(browser_session_key) > 4096 THEN 'mismatch'
         WHEN btrim(browser_session_key, $3) NOT IN ('', $2) THEN 'mismatch'
+        -- Bind-login stops before inspecting intent, target, or completion JSON.
+        WHEN $6::boolean THEN 'browser'
         WHEN $5::boolean AND (btrim(intent,$3)<>'login' OR target_user_id>0) THEN 'invalid_registration'
         WHEN pg_column_size(local_flow_state) > 65536 THEN 'unsupported'
         WHEN $5::boolean AND lower(btrim(local_flow_state#>>'{completion_response,step}',$3))='bind_login_required'

@@ -360,9 +360,13 @@ The store shares post-commit affiliate initialization, gated referral binding an
 
 The isolated `create-account` router can now carry a captured proof through signup, return the Go token payload and clear the pending cookies. `local_signup_fixture` is off by default and unavailable in JSON. It requires the existing mock, pending, login, capture and disposable database gates. The address must match the exact synthetic panel format before hashing. Existing account suggestions are not logins. A confirmed policy rollback can report registration closure without spending proof. The route is still partial (57/743 mounted: 3 focused, 54 partial). No live signup or browser acceptance.
 
-### Next slice — P3.23o Pending bind-login
+### Closed slice — P3.23o.1 Bind-login request and browser preflight
 
-Start with the Go request, cookie, rate, state and rejection contract for `POST /api/v1/auth/oauth/pending/bind-login` (see `backend/internal/handler/auth_oauth_pending_flow.go:1622` onward). Keep this distinct from logging in an already linked identity. Write HTTP rejection tests first, preserve existing pending choices, then add verified synthetic credential handling and an independently guarded transaction. No automatic linking from the provider email, no bypass of TOTP or mode restrictions. Verify both failure and successful completion before marking any additional behavior covered. Direct signup and live providers remain open.
+`POST /api/v1/auth/oauth/pending/bind-login` now validates input before cookies, then checks only browser session state. A matching session with or without a target stops at 501, preserving the browser and any prior account suggestion. The handler drops password input before database work and issues no credentials. The route delta is exactly one: 58/743 mounted (3 focused, 55 partial, 685 unregistered). This is not password or provider authentication.
+
+### Next slice — P3.23o.2 Existing-account credential checks
+
+Follow `backend/internal/handler/auth_oauth_pending_flow.go:1640-1678` and `ValidatePasswordCredentials`. Cover only an explicit disposable LinuxDo test capability with a browser-matched, current, unlinked receipt and synthetic accounts. Compare password failure, inactive account, target conflict, mode restriction and second-factor ordering. Never authenticate by compatibility email, take a target from the body or keep a pooled connection across bcrypt. Preserve 501 for ordinary completion. Keep actual binding, first-bind rewards, TOTP state, consumption and token publication in separately verified stages. Direct signup and live providers remain open.
 
 ## Delivery gates
 

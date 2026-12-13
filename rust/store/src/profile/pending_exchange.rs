@@ -12,6 +12,7 @@ pub enum PendingExchange {
     InvalidCompletion,
     InvalidRegistration,
     RegistrationContext,
+    BrowserContext,
     Suggestion {
         redirect: String,
         display_name: String,
@@ -32,15 +33,39 @@ pub enum PendingExchange {
     Unsupported,
 }
 
+enum Inspection {
+    Browser,
+    Registration,
+    Exchange { suggestion: bool },
+}
+
 impl LocalStore {
+    /// Bind-login reads the browser session before considering a password.
+    /// A target is allowed; neither a registration step nor a completion
+    /// payload is required. BrowserContext is never proof of user identity.
+    pub async fn inspect_pending_browser(
+        &self,
+        token: &str,
+        browser: &str,
+    ) -> Result<PendingExchange, RegistrationError> {
+        self.pending_context(token, browser, Inspection::Browser)
+            .await
+    }
+
     pub async fn inspect_pending_exchange(
         &self,
         token: &str,
         browser: &str,
         request_suggestion: bool,
     ) -> Result<PendingExchange, RegistrationError> {
-        self.pending_context(token, browser, request_suggestion, false)
-            .await
+        self.pending_context(
+            token,
+            browser,
+            Inspection::Exchange {
+                suggestion: request_suggestion,
+            },
+        )
+        .await
     }
 
     /// Session and intent only. This never searches for the submitted address.
@@ -49,15 +74,15 @@ impl LocalStore {
         token: &str,
         browser: &str,
     ) -> Result<PendingExchange, RegistrationError> {
-        self.pending_context(token, browser, false, true).await
+        self.pending_context(token, browser, Inspection::Registration)
+            .await
     }
 
     async fn pending_context(
         &self,
         token: &str,
         browser: &str,
-        request_suggestion: bool,
-        registration: bool,
+        inspection: Inspection,
     ) -> Result<PendingExchange, RegistrationError> {
         let token = token.trim();
         let browser = browser.trim();
@@ -75,8 +100,9 @@ impl LocalStore {
                         &token,
                         &browser,
                         &GO_SPACE,
-                        &request_suggestion,
-                        &registration,
+                        &matches!(inspection, Inspection::Exchange { suggestion: true }),
+                        &matches!(inspection, Inspection::Registration),
+                        &matches!(inspection, Inspection::Browser),
                     ],
                 )
                 .await
@@ -89,6 +115,7 @@ impl LocalStore {
                 "expired" => PendingExchange::Expired,
                 "mismatch" => PendingExchange::BrowserMismatch,
                 "registration" => PendingExchange::RegistrationContext,
+                "browser" => PendingExchange::BrowserContext,
                 "invalid_registration" => PendingExchange::InvalidRegistration,
                 "invalid" => PendingExchange::InvalidCompletion,
                 "candidate" => {

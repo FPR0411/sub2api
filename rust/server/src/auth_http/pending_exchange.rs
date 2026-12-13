@@ -173,7 +173,7 @@ pub(super) fn outcome(status: PendingExchange) -> Response {
             "Backend mode is active. Only admin login is allowed.",
         ),
         Unavailable => return unavailable(),
-        RegistrationContext | LoginEligible | Unsupported => return unsupported(),
+        BrowserContext | RegistrationContext | LoginEligible | Unsupported => return unsupported(),
     };
     failure(code, reason, message)
 }
