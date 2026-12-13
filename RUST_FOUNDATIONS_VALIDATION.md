@@ -636,3 +636,27 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 141 passed outside the opt-in suites
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## LinuxDo callback validation before exchange — P3.22k
+
+`GET /api/v1/auth/oauth/linuxdo/callback` is the only new pattern: 52/743 mounted (three focused matches, 49 partial), 691 unmounted. References: `backend/internal/server/middleware/backend_mode_guard.go:45-74`, `backend/internal/handler/auth_linuxdo_oauth.go:156-226,275-298,810-820,851-866,1032-1062,1088-1100,1249-1269`, `frontend/src/views/auth/LinuxDoCallbackView.vue:352-356,750-785`. This is a pre-exchange check, not a login or binding success.
+
+* Five tests against the actual router initially returned 404 instead of three 302 redirects, 405 for HEAD and 501 at the exchange boundary. The real binding-start response supplies browser cookies and state. Backend mode permits the callback while disabled or incomplete provider settings fail first. A provider denial or missing code/state returns to the fixed local Vue error fragment without clearing the cookies. With parameters present, state must match and both it and the browser key must have the issued 32-byte format. Optional PKCE requires a 43-128 character verifier with the RFC alphabet. Its challenge is not proven until provider exchange. Cookie parsing uses the first match and caps encoded values at 4096 bytes. Binding checks the canonical positive target and HMAC before an exchange and does not downgrade a changed intent to login.
+* A valid binding stops explicitly at `501 LINUXDO_EXCHANGE_UNSUPPORTED`. Login remains `501 LINUXDO_LOGIN_UNSUPPORTED`. For both PKCE modes the user row version, linked identity count and pending-session count were unchanged. Browser cookie deletion is not durable replay protection. No browser, live LinuxDo, token request, userinfo call or account adoption was tested.
+* Offline `GO111MODULE=off GOPROXY=off go run target/p322k-redirect.go` used `redirectOAuthError`, `redirectWithFragment` and `truncateFragmentValue` extracted from `aa5d53fe81509314f371d53e3b3aa6495ac88b00` with an `httptest` adapter. The six error locations confirmed the extra percent escaping in the fragment, including `missing+code%252Fstate`, and no-store/no-cache headers. A separate deferred test cookie was visible in the mutable header map but absent from the committed recorder result. This adapter is not a live Gin wire test. Rust attaches all five provider deletions and the promo deletion before returning the response after parameter validation, preserving the pending browser cookie. Rust adds no-referrer, uses an empty redirect body and does not allow user-controlled destinations.
+* The next RED pass showed that credential-like descriptions were still reflected and malformed codes reached the unsupported exchange branch. Duplicate/oversized state rejection already passed. Rust now recognizes standard OAuth authorization errors, substitutes a generic label otherwise, omits descriptions with controls, matching code/state or common credential markers, and truncates displayed values on a UTF-8 boundary at 512 bytes. This filter is not a general secret detector. Rust limits the query to 16384 bytes, rejects control or replacement characters in the trimmed code and caps it at 4096 bytes. These restrictions are deliberate differences from Go.
+
+Local checks (`SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`):
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked linuxdo_start::callback:: -- --ignored --test-threads=1  # RED: 5 behavioral failures
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 email_binding::linuxdo_start::callback::  # 5 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 callback::provider_errors_do_not callback::rejected_code callback::duplicate_cookie  # RED: 2 failures, 1 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --include-ignored --test-threads=1 email_binding::linuxdo_start:: email_binding::bind_cookie:: email_binding::identity_start::  # 38 passed including 8 callback tests
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 141 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 141 passed outside the opt-in suites
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

@@ -24,6 +24,14 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
 use sub2api_store::settings::SettingsLimits;
 
+#[path = "linuxdo_callback.rs"]
+mod callback;
+pub(crate) use callback::callback;
+
+enum Entry {
+    Bind,
+    Callback,
+}
 const PATH: &str = "/api/v1/auth/oauth/linuxdo";
 const KEYS: &[&str] = &[
     "backend_mode_enabled",
@@ -36,7 +44,7 @@ struct Client {
     id: String,
     callback: String,
 }
-async fn client(panel: &Panel) -> Result<Client, Response> {
+async fn client(panel: &Panel, entry: Entry) -> Result<Client, Response> {
     let error = || {
         failure(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -51,7 +59,8 @@ async fn client(panel: &Panel) -> Result<Client, Response> {
     };
     let repo = panel.store.settings(limits).map_err(|_| error())?;
     let values = repo.get_many(KEYS).await.map_err(|_| error())?;
-    if values.get("backend_mode_enabled") == Some("true") {
+    // BackendModeAuthGuard allows callbacks but not self-service starts.
+    if matches!(entry, Entry::Bind) && values.get("backend_mode_enabled") == Some("true") {
         return Err(handler_error(
             StatusCode::FORBIDDEN,
             403,
@@ -271,7 +280,7 @@ pub(crate) async fn bind(State(state): State<Arc<AppState>>, request: Request) -
             "config not loaded",
         );
     };
-    let client = match client(panel).await {
+    let client = match client(panel, Entry::Bind).await {
         Ok(client) => client,
         Err(e) => return e,
     };

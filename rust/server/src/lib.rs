@@ -168,6 +168,10 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
             get(panel::linuxdo_start::bind),
         )
         .route(
+            "/api/v1/auth/oauth/linuxdo/callback",
+            get(panel::linuxdo_start::callback),
+        )
+        .route(
             "/api/v1/auth/oauth/bind-token",
             post(panel::bind_cookie::issue),
         )

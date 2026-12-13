@@ -246,9 +246,13 @@ The existing logout route emits all 23 deletions at their Go paths. A matching b
 
 The LinuxDo binding GET revalidates the browser handoff against the active user and current credential version. It generates the authorization URL, state, browser key, signed binding context and optional PKCE challenge. No provider request or database write occurs. The tested redirect is not a completed binding. The Go-compatible default provider URL is fixed; custom authorization endpoints must be numeric loopback mocks.
 
-### Next slice — P3.22k LinuxDo callback validation
+### Closed slice — P3.22k LinuxDo callback validation
 
-Follow `backend/internal/handler/auth_linuxdo_oauth.go:156-226,275-298` and the Vue callback. Test provider denial, missing parameters, state, browser key, signed target, intent, PKCE, safe frontend fragments and exact cleanup timing. Feed successful start cookies through the callback. Fail explicitly before unsupported exchanges; never emit a fake login or binding. Then implement bounded loopback token/userinfo exchange, pending-session creation and identity persistence as separate testable changes.
+The binding start now feeds the callback in local HTTP tests. A provider error or incomplete request redirects to the Vue error fragment before cleanup. Once both parameters are present, the callback checks the state, browser key format, optional PKCE verifier syntax, intent and signed binding target. It attaches six cookie deletions before sending the response. A valid envelope still returns 501, not a successful grant, login or account link.
+
+### Next slice — P3.22l bounded LinuxDo token exchange
+
+Compare `backend/internal/handler/auth_linuxdo_oauth.go:632-690` and its response parsers using a local mock with synthetic credentials only. Keep outbound requests disabled by default. Require explicit numeric loopback configuration, disable proxies and redirect following, cap bytes and concurrency, enforce deadlines and redact error details. Exercise authorization-code form fields, optional verifier, supported client authentication, JSON/form replies and rejection paths. Do not forward secrets from existing deployments to a mock. Keep userinfo, synthetic subject mapping, pending session creation and final account linking separate.
 
 ## Delivery gates
 
