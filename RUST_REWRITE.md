@@ -364,9 +364,13 @@ The isolated `create-account` router can now carry a captured proof through sign
 
 `POST /api/v1/auth/oauth/pending/bind-login` now validates input before cookies, then checks only browser session state. A matching session with or without a target stops at 501, preserving the browser and any prior account suggestion. The handler drops password input before database work and issues no credentials. The route delta is exactly one: 58/743 mounted (3 focused, 55 partial, 685 unregistered). This is not password or provider authentication.
 
-### Next slice — P3.23o.2 Existing-account credential checks
+### Closed slice — P3.23o.2 Existing-account credential checks
 
-Follow `backend/internal/handler/auth_oauth_pending_flow.go:1640-1678` and `ValidatePasswordCredentials`. Cover only an explicit disposable LinuxDo test capability with a browser-matched, current, unlinked receipt and synthetic accounts. Compare password failure, inactive account, target conflict, mode restriction and second-factor ordering. Never authenticate by compatibility email, take a target from the body or keep a pooled connection across bcrypt. Preserve 501 for ordinary completion. Keep actual binding, first-bind rewards, TOTP state, consumption and token publication in separately verified stages. Direct signup and live providers remain open.
+An independent, JSON-inaccessible `local_bind_login_fixture` requires the local login fixture. Only the issuing LinuxDo mock with an unlinked, current, browser-matched choice can check a synthetic panel account. No stored credentials leave the server. Status precedes the password worker; target conflict precedes backend mode. Password work holds no PostgreSQL connection. Recheck the choice after verification and the user on a match. Passing these read-only checks still returns 501, including for admins and TOTP accounts. The baseline route count remains 58/743.
+
+### Next slice — P3.23o.3 Bind-login transaction guards
+
+Before writing any identity, lock the pending choice and user in the established order. Revalidate the original receipt, token, browser, intent, target, subject ownership, account status, credential version, backend policy and second-factor requirement after waits. Test invalidation and rollback on the disposable database. Do not reuse a read-only verdict as authorization. Keep adoption, first-bind grants, TOTP challenge/resumption, consumption and token publication in separate verified steps. Direct signup and live providers remain open.
 
 ## Delivery gates
 

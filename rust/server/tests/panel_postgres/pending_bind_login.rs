@@ -209,3 +209,6 @@ async fn forwarded_addresses_do_not_split_the_direct_peer_bucket() {
     assert_eq!(results[10], StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(fresh, StatusCode::BAD_REQUEST);
 }
+
+#[path = "pending_bind_credentials.rs"]
+mod credentials;

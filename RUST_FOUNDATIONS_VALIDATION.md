@@ -1307,3 +1307,26 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 165 passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## P3.23o.2 — Read-only bind-login password checks
+
+Parent `79e8b5e8300714f61da427e592fb2ad93ac5a582`. Same route count. The test-only switch requires the login and pending fixtures and cannot be set via JSON. A foreign mock or nonsynthetic request cannot enter credential lookup. The original choice stamp supplies the target, never a body parameter. No challenge, adoption, first-bind reward, activity, consumption or credential publication. Runtime remains 501 for a valid browser. No live provider, email or browser test.
+
+* RED after fixing a test constant scope (compile error not counted): 6 failed, 1 passed. Expected 401/403, got 501, and the login-fixture prerequisite was missing. Then 7 passed. The next 4 cases isolated one more mismatch: invalid bcrypt encoding returned 503 instead of 401. Keep normalized ambiguity and worker resource failures unavailable. Final 11 passed.
+* Both a compatibility choice and a subsequent email choice were checked. Verified case-folded input, a short password with surrounding spaces, disabled before wrong password, soft deletion, conflict before admin-only mode and noncompletion even for a TOTP-enabled admin. Compared pending and user row versions, decision/identity/grant counts. The fixture requires a canonical stored address and pins the candidate version more strictly than the Go handler. Worker limits still apply. A repeatable-read lookup blocked on `user_allowed_groups` allowed controlled concurrent consumption, password replacement or another binding before the old snapshot returned. All three invalidated the old result. This does not close the race to a future write; lock and revalidate in that transaction.
+* `GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local`, `go run target/p323o2.go`: 481 offline branch assertions from `aa5d53fe81509314f371d53e3b3aa6495ac88b00`. Extracted `ValidatePasswordCredentials`, `CheckPassword`, `IsActive`, `IsAdmin`, `ensureBackendModeAllowsUser` and `auth_oauth_pending_flow.go:1640-1652`. Stubbed repository, comparison, settings and HTTP error plumbing; not a Go bcrypt or Gin integration test. Rust router tests used real bounded bcrypt and PostgreSQL 16.16, `127.0.0.1:55432/sub2api_rust_panel_test`, 306 migrations. Post-suite counts restored (15 panel users, one pre-existing identity, zero pending, decisions, affiliate profiles, promos/usages, redeems, subscriptions, quotas and five checked temporary settings).
+
+`SUB2API_LOCAL_DB_TESTS=1 CARGO_BUILD_JOBS=2`; suites overlap.
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --include-ignored --test-threads=1 bind_login::credentials::  # RED 6 failed, 1 passed; GREEN 7; final 11 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 bind_login::credentials::concurrent bind_login::credentials::malformed  # RED 1 failed, 3 passed; included above after fix
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-store --offline --locked --lib -- --ignored --test-threads=1 creation_tests:: registration::staging_tests::  # 30 passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 pending_bind_login:: pending_verify::signup:: linuxdo_exchange::userinfo::tests email_binding:: invitations:: first_bind refresh:: email_verification:: password_registration  # 328 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 327 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 166 passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

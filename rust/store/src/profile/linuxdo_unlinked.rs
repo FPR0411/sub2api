@@ -15,6 +15,22 @@ pub(super) struct Stamp {
     submitted: bool,
 }
 
+impl LinuxDoFixtureReceipt {
+    /// Only an outstanding account choice can enter synthetic password checks.
+    /// The caller must also revalidate the stored session and suggestion.
+    pub fn is_choice(&self) -> bool {
+        matches!(self.authority, Authority::Choice(_))
+    }
+
+    /// Compare only after checking the password. Never expose the target id
+    /// or treat an email hint as the authenticated identity.
+    pub fn permits_choice_user(&self, user_id: i64) -> bool {
+        user_id > 0
+            && matches!(self.authority,Authority::Choice(stamp)
+            if stamp.candidate.is_none_or(|(target,_)|target==user_id))
+    }
+}
+
 impl Stamp {
     fn read(row: &Row, submitted: bool) -> Result<Self, tokio_postgres::Error> {
         Ok(Self {

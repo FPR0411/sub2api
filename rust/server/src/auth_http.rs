@@ -148,6 +148,22 @@ struct LoginRequest {
     tencent_captcha_ticket: Option<String>,
     tencent_captcha_randstr: Option<String>,
 }
+// Mirror the final store guard before spending a password worker slot.
+pub(super) fn fixture_address(email: &str) -> bool {
+    let Some(local) = email
+        .strip_prefix("rust-panel-")
+        .and_then(|v| v.strip_suffix("@example.invalid"))
+    else {
+        return false;
+    };
+    let mut parts = local.split('-');
+    (0..3).all(|_| {
+        parts
+            .next()
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    }) && parts.next().is_none()
+}
+
 fn valid_email(email: &str) -> bool {
     // Bounded conservative common-address subset of go-playground/validator's
     // email regex; quoted local-parts and unusual Unicode forms are unsupported.

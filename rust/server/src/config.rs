@@ -38,6 +38,9 @@ pub struct LinuxDoConnect {
     /// Separate opt-in for completing synthetic logins in integration tests only.
     #[serde(skip)]
     pub local_login_fixture: bool,
+    /// Permit synthetic password checks only, not binding or token issuance.
+    #[serde(skip)]
+    pub local_bind_login_fixture: bool,
     /// Only a test owning both the login fixture and SMTP capture can opt in.
     #[serde(skip)]
     pub local_signup_fixture: bool,
@@ -57,6 +60,7 @@ impl Default for LinuxDoConnect {
             local_userinfo_mock: false,
             local_pending_fixture: false,
             local_login_fixture: false,
+            local_bind_login_fixture: false,
             local_signup_fixture: false,
             local_mail_capture: None,
         }
@@ -225,6 +229,13 @@ impl RuntimeConfig {
         if self.linuxdo_connect.local_login_fixture && !self.linuxdo_connect.local_pending_fixture {
             return Err(ConfigError(
                 "LinuxDo login fixture requires the pending fixture",
+            ));
+        }
+        if self.linuxdo_connect.local_bind_login_fixture
+            && !self.linuxdo_connect.local_login_fixture
+        {
+            return Err(ConfigError(
+                "LinuxDo bind-login fixture requires the login fixture",
             ));
         }
         if self.linuxdo_connect.local_signup_fixture

@@ -206,22 +206,6 @@ fn reserve_proof<'a>(
         .map_err(email_error)
 }
 
-// Mirror the final store guard before spending a password worker slot.
-fn signup_address(email: &str) -> bool {
-    let Some(local) = email
-        .strip_prefix("rust-panel-")
-        .and_then(|v| v.strip_suffix("@example.invalid"))
-    else {
-        return false;
-    };
-    let mut parts = local.split('-');
-    (0..3).all(|_| {
-        parts
-            .next()
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    }) && parts.next().is_none()
-}
-
 async fn handle(
     panel: &Panel,
     mock: Option<&MockExchange>,
@@ -246,8 +230,9 @@ async fn handle(
     } = recipient(&bounded_body(body).await?, action)?;
     // Drop password bytes before I/O unless the in-process switch and the
     // precise address shape accepted by the synthetic login both match.
-    let creation = (signup_enabled && action == Action::CreateAccount && signup_address(&email))
-        .then_some(creation);
+    let creation =
+        (signup_enabled && action == Action::CreateAccount && super::fixture_address(&email))
+            .then_some(creation);
     if action == Action::SendCode {
         check_captcha(panel).await?;
     }
