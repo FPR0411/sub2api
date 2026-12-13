@@ -85,7 +85,7 @@ async fn replace(
             .await
             .map_err(read_error)?;
         }
-        None => first_bind::apply(tx, user.id, timezone).await?,
+        None => first_bind::apply(tx, user.id, timezone, first_bind::Source::Email).await?,
         Some(_) => {}
     }
     let role: &str = updated.try_get(0).map_err(read_error)?;

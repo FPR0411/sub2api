@@ -5,7 +5,7 @@ mod pending_exchange;
 pub use pending_exchange::PendingExchange;
 mod pending_linuxdo;
 mod pending_logout;
-pub use pending_linuxdo::PendingLinuxDoFixture;
+pub use pending_linuxdo::{LinuxDoFixtureReceipt, PendingLinuxDoFixture};
 mod sessions;
 pub use sessions::{SessionAudit, SessionEvent};
 mod unbind;
@@ -77,11 +77,11 @@ pub enum ProfileError {
     InvalidProvider,
     #[error("cannot remove the last sign-in method")]
     LastSignInMethod,
-    #[error("email identity belongs to another user")]
+    #[error("identity belongs to another user")]
     IdentityConflict,
     #[error("the authenticated credential changed before the update")]
     CredentialsChanged,
-    #[error("subscription group unavailable for email first bind")]
+    #[error("subscription group unavailable for first bind")]
     GrantUnavailable,
     #[error("profile update outcome not confirmed")]
     OutcomeUnknown,

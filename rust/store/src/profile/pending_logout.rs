@@ -36,37 +36,47 @@ impl LocalStore {
             // Filter before locking. READ COMMITTED rechecks the row after a
             // concurrent consume or browser-key change. Use a new statement
             // for the deadlines so time spent waiting cannot extend validity.
-            let row = tx.query_opt(
-                "SELECT id FROM public.pending_auth_sessions
+            let row = tx
+                .query_opt(
+                    "SELECT id FROM public.pending_auth_sessions
                  WHERE session_token=$1 AND consumed_at IS NULL
                    AND (browser_session_key=$2 OR btrim(browser_session_key,$3)='')
                  FOR UPDATE",
-                &[&token, &browser, &GO_SPACE],
-            )
-            .await
-            .map_err(read_error)?;
+                    &[&token, &browser, &GO_SPACE],
+                )
+                .await
+                .map_err(read_error)?;
             let Some(row) = row else {
                 return Ok(false);
             };
             let id: i64 = row.get(0);
-            let changed = tx.execute(
-                "UPDATE public.pending_auth_sessions
-                 SET consumed_at=statement_timestamp(),updated_at=statement_timestamp(),
-                     completion_code_hash='',completion_code_expires_at=NULL,
-                     local_flow_state=CASE
-                       WHEN jsonb_typeof(local_flow_state->'completion_response')='object'
-                       THEN jsonb_set(local_flow_state,'{completion_response}',
-                            (local_flow_state->'completion_response') -
-                            ARRAY['access_token','refresh_token','expires_in','token_type']::text[],false)
-                       ELSE local_flow_state END
-                 WHERE id=$1 AND consumed_at IS NULL AND expires_at>=statement_timestamp()
-                   AND (completion_code_expires_at IS NULL OR completion_code_expires_at>=statement_timestamp())",
-                &[&id],
-            )
-            .await
-            .map_err(read_error)?;
-            Ok(changed == 1)
+            consume_locked(tx, id).await
         })
         .await
     }
+}
+
+// Caller holds the matching session row lock. Check the time again after
+// any wait or grant work and scrub the same four credentials as Go.
+pub(super) async fn consume_locked(
+    tx: &deadpool_postgres::Transaction<'_>,
+    id: i64,
+) -> Result<bool, ProfileError> {
+    let changed = tx.execute(
+        "UPDATE public.pending_auth_sessions
+         SET consumed_at=statement_timestamp(),updated_at=statement_timestamp(),
+             completion_code_hash='',completion_code_expires_at=NULL,
+             local_flow_state=CASE
+               WHEN jsonb_typeof(local_flow_state->'completion_response')='object'
+               THEN jsonb_set(local_flow_state,'{completion_response}',
+                    (local_flow_state->'completion_response') -
+                    ARRAY['access_token','refresh_token','expires_in','token_type']::text[],false)
+               ELSE local_flow_state END
+         WHERE id=$1 AND consumed_at IS NULL AND expires_at>=statement_timestamp()
+           AND (completion_code_expires_at IS NULL OR completion_code_expires_at>=statement_timestamp())",
+        &[&id],
+    )
+    .await
+    .map_err(read_error)?;
+    Ok(changed == 1)
 }

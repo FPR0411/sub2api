@@ -5,8 +5,11 @@ use reqwest::{Client, Url};
 #[path = "linuxdo_userinfo.rs"]
 mod userinfo;
 use serde::Deserialize;
-use std::time::Duration;
-use tokio::sync::Semaphore;
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use std::{collections::HashMap, sync::Mutex, time::Duration};
+use sub2api_store::profile::LinuxDoFixtureReceipt;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zeroize::Zeroizing;
 
 // Public fixture markers, not credentials. Non-fixture settings fail closed.
@@ -21,6 +24,8 @@ pub(crate) struct MockExchange {
     method: MockTokenAuth,
     userinfo: bool,
     slots: Semaphore,
+    receipt_slots: Arc<Semaphore>,
+    receipts: Mutex<HashMap<[u8; 32], (LinuxDoFixtureReceipt, OwnedSemaphorePermit)>>,
 }
 pub(super) enum ExchangeError {
     Busy,
@@ -59,7 +64,42 @@ impl MockExchange {
             method,
             userinfo: config.local_userinfo_mock,
             slots: Semaphore::new(2),
+            receipt_slots: Arc::new(Semaphore::new(64)),
+            receipts: Mutex::default(),
         }))
+    }
+    // Never reconstruct binding authority from the database or public JSON.
+    // Keep only hashes and short-lived row receipts on the issuing mock.
+    pub(super) fn reserve_receipt(&self) -> Option<OwnedSemaphorePermit> {
+        self.receipts.lock().ok()?.retain(|_, (r, _)| r.live());
+        self.receipt_slots.clone().try_acquire_owned().ok()
+    }
+    pub(super) fn remember(
+        &self,
+        token: &str,
+        receipt: LinuxDoFixtureReceipt,
+        slot: OwnedSemaphorePermit,
+    ) -> Option<()> {
+        self.receipts
+            .lock()
+            .ok()?
+            .insert(Sha256::digest(token).into(), (receipt, slot));
+        Some(())
+    }
+    pub(crate) fn receipt(&self, token: &str) -> Option<LinuxDoFixtureReceipt> {
+        let key: [u8; 32] = Sha256::digest(token).into();
+        self.receipts
+            .lock()
+            .ok()?
+            .get(&key)
+            .map(|(r, _)| *r)
+            .filter(|r| r.live())
+    }
+    pub(crate) fn forget(&self, token: &str) {
+        let key: [u8; 32] = Sha256::digest(token).into();
+        if let Ok(mut receipts) = self.receipts.lock() {
+            receipts.remove(&key);
+        }
     }
     pub(super) fn accepts(&self, id: &str, secret: &str, callback: &str) -> bool {
         id == CLIENT

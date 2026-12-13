@@ -1,4 +1,4 @@
-//! Shared first-bind grant for explicit email binding and eligible login recovery.
+//! Shared first-bind grant for explicit bindings and eligible email login recovery.
 //! This is not a signup grant. Never award a newly backfilled identity.
 use super::{Identity, ProfileError, read_error};
 use crate::{
@@ -8,30 +8,34 @@ use crate::{
 use deadpool_postgres::Object;
 use std::time::Duration;
 
-const ENABLED: &str = "auth_source_default_email_grant_on_first_bind";
-const KEYS: &[&str] = &[
-    ENABLED,
-    "default_balance",
-    "default_concurrency",
-    "default_subscriptions",
-    "auth_source_default_email_balance",
-    "auth_source_default_email_concurrency",
-    "auth_source_default_email_subscriptions",
-];
+pub(super) enum Source {
+    Email,
+    LinuxDo,
+}
+
+impl Source {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Email => "email",
+            Self::LinuxDo => "linuxdo",
+        }
+    }
+}
 
 // Go parses absent / malformed provider fields as 0 and 5. Only a negative
 // balance or nonpositive concurrency inherits the corresponding global value.
-fn amounts<'a>(get: impl Fn(&str) -> &'a str) -> (f64, i64) {
-    let balance = get("auth_source_default_email_balance")
+fn amounts<'a>(
+    get: impl Fn(&str) -> &'a str,
+    balance_key: &str,
+    concurrency_key: &str,
+) -> (f64, i64) {
+    let balance = get(balance_key)
         .trim()
         .parse::<f64>()
         .ok()
         .filter(|v| v.is_finite())
         .unwrap_or(0.0);
-    let concurrency = get("auth_source_default_email_concurrency")
-        .trim()
-        .parse::<i64>()
-        .unwrap_or(5);
+    let concurrency = get(concurrency_key).trim().parse::<i64>().unwrap_or(5);
     let balance = if balance >= 0.0 {
         balance
     } else {
@@ -79,7 +83,7 @@ pub(super) async fn grant(
     if eligible.is_none() {
         return tx.rollback().await.map_err(read_error);
     }
-    match apply(&tx, user.id, timezone).await {
+    match apply(&tx, user.id, timezone, Source::Email).await {
         Err(ProfileError::GrantUnavailable) => {
             tx.rollback().await.map_err(read_error)?;
             eprintln!("Rolled back email first-bind defaults: unavailable subscription group");
@@ -96,13 +100,29 @@ pub(super) async fn apply(
     tx: &deadpool_postgres::Transaction<'_>,
     user_id: i64,
     timezone: &str,
+    source: Source,
 ) -> Result<(), ProfileError> {
+    let provider = source.name();
+    let key = |suffix: &str| format!("auth_source_default_{provider}_{suffix}");
+    let enabled = key("grant_on_first_bind");
+    let balance_key = key("balance");
+    let concurrency_key = key("concurrency");
+    let subscriptions = key("subscriptions");
+    let keys: &[&str] = &[
+        &enabled,
+        &balance_key,
+        &concurrency_key,
+        &subscriptions,
+        "default_balance",
+        "default_concurrency",
+        "default_subscriptions",
+    ];
     let limits = SettingsLimits {
         value_bytes: 64 * 1024,
-        query_rows: KEYS.len(),
+        query_rows: keys.len(),
         ..Default::default()
     };
-    let rows = read_rows(tx, limits, Some(KEYS))
+    let rows = read_rows(tx, limits, Some(keys))
         .await
         .map_err(|e| match e {
             SettingsError::Store(e) => ProfileError::Store(e),
@@ -113,18 +133,21 @@ pub(super) async fn apply(
             .find(|r| r.key() == key)
             .map_or("", |r| r.value())
     };
-    if get(ENABLED) != "true" {
+    if get(&enabled) != "true" {
         return Ok(());
     }
-    let claimed = tx.execute(
-        "INSERT INTO public.user_provider_default_grants(user_id,provider_type,grant_reason)
-         VALUES($1,'email','first_bind') ON CONFLICT(user_id,provider_type,grant_reason) DO NOTHING",
-        &[&user_id],
-    ).await.map_err(read_error)?;
+    let claimed = tx
+        .execute(
+            "INSERT INTO public.user_provider_default_grants(user_id,provider_type,grant_reason)
+             VALUES($1,$2,'first_bind') ON CONFLICT(user_id,provider_type,grant_reason) DO NOTHING",
+            &[&user_id, &provider],
+        )
+        .await
+        .map_err(read_error)?;
     if claimed == 0 {
         return Ok(());
     }
-    let (balance, concurrency) = amounts(get);
+    let (balance, concurrency) = amounts(get, &balance_key, &concurrency_key);
     tx.execute(
         "UPDATE public.users SET balance=balance+$2::text::numeric,
            concurrency=concurrency+$3::bigint, updated_at=now() WHERE id=$1",
@@ -133,7 +156,7 @@ pub(super) async fn apply(
     .await
     .map_err(read_error)?;
     let settings: Vec<_> = rows.iter().map(|r| (r.key(), Some(r.value()))).collect();
-    if !assign_first_bind(tx, user_id, &settings, timezone).await? {
+    if !assign_first_bind(tx, user_id, &settings, timezone, &subscriptions).await? {
         return Err(ProfileError::GrantUnavailable);
     }
     Ok(())

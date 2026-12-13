@@ -1,7 +1,7 @@
-//! Validate Vue's optional decision and the two pending cookies. No login,
-//! profile adoption, identity writes or session consumption at this boundary.
+//! Read-only except for an issued local LinuxDo fixture declining both edits.
+//! Never issue a login or accept client-supplied identity or target fields.
 use super::{AppState, Panel, bad_request, bounded_body, clock, failure, peer, rate, unavailable};
-use crate::panel::{bind_cookie, oauth_logout};
+use crate::panel::{bind_cookie, linuxdo_exchange::MockExchange, oauth_logout};
 use axum::{
     extract::{Request, State},
     http::{HeaderValue, StatusCode, header::CACHE_CONTROL},
@@ -149,7 +149,53 @@ fn outcome(status: PendingExchange) -> Response {
     failure(code, reason, message)
 }
 
-async fn preflight(panel: &Panel, request: Request) -> Result<Response, Response> {
+// A prompt can be rendered only from bounded safe data. Keep the response
+// private until the store verifies both original rows under lock and commits.
+async fn confirm(
+    panel: &Panel,
+    token: &str,
+    browser: &str,
+    mock: &MockExchange,
+    secure: bool,
+) -> Option<Response> {
+    let receipt = mock.receipt(token)?;
+    let checked = panel
+        .store
+        .inspect_pending_exchange(token, browser, true)
+        .await;
+    let Ok(PendingExchange::Suggestion {
+        redirect,
+        display_name,
+        avatar,
+    }) = checked
+    else {
+        return None;
+    };
+    let mut reply = suggestion(&redirect, &display_name, &avatar)?;
+    match panel
+        .store
+        .confirm_linuxdo_fixture(receipt, token, browser)
+        .await
+    {
+        Ok(true) => {
+            mock.forget(token);
+            oauth_logout::clear_pending(&mut reply, secure);
+            Some(reply)
+        }
+        Ok(false) => None, // Re-read after waiting for logout or a competing winner.
+        Err(_) => Some(failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "PENDING_AUTH_ADOPTION_APPLY_FAILED",
+            "failed to apply oauth profile adoption",
+        )),
+    }
+}
+
+async fn preflight(
+    panel: &Panel,
+    fixture: Option<&MockExchange>,
+    request: Request,
+) -> Result<Response, Response> {
     rate(
         &panel.auth_state,
         "oauth-pending-exchange",
@@ -166,6 +212,13 @@ async fn preflight(panel: &Panel, request: Request) -> Result<Response, Response
         Some(token) => match oauth_logout::pending_browser(&parts.headers) {
             None => Ok(PendingExchange::BrowserMismatch),
             Some(browser) => {
+                if choice.display_name == Some(false)
+                    && choice.avatar == Some(false)
+                    && let Some(mock) = fixture
+                    && let Some(result) = confirm(panel, &token, &browser, mock, secure).await
+                {
+                    return Ok(result);
+                }
                 panel
                     .store
                     .inspect_pending_exchange(&token, &browser, request_suggestion)
@@ -185,8 +238,14 @@ async fn preflight(panel: &Panel, request: Request) -> Result<Response, Response
 }
 
 pub(crate) async fn exchange(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let fixture = state
+        .linuxdo_mock
+        .as_ref()
+        .filter(|_| state.config.linuxdo_connect.local_pending_fixture);
     let mut reply = match state.panel.as_ref() {
-        Some(panel) => preflight(panel, request).await.unwrap_or_else(|e| e),
+        Some(panel) => preflight(panel, fixture, request)
+            .await
+            .unwrap_or_else(|e| e),
         None => unavailable(),
     };
     reply

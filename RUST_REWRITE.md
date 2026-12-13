@@ -268,11 +268,15 @@ The new POST route validates optional decisions, cookies and session state witho
 
 ### Closed slice — P3.22p read-only LinuxDo profile suggestion
 
-Before any decision is supplied, a matching, active LinuxDo binding session with a safe suggestion now returns the Vue adoption prompt. The callback fixture exercises this branch through the HTTP router. An explicit boolean, even false, is a decision and still stops at 501. No new session, identity, adoption decision or entitlement. 53/743 mounted, no new route.
+Before any decision is supplied, a matching, active LinuxDo binding session with a safe suggestion now returns the Vue adoption prompt. The callback fixture exercises this branch through the HTTP router. At this checkpoint an explicit boolean, even false, stopped at 501. No new session, identity, adoption decision or entitlement. 53/743 mounted, no new route.
 
-### Next slice — P3.22q isolated binding completion and ownership checks
+### Closed slice — P3.22q isolated binding completion and ownership checks
 
-Start with the explicit decline-both path. Under disposable database and mock-only guards, require a fixture-issued pair and synthetic target. Never trust client-supplied identity or user IDs. Compare `backend/internal/handler/auth_oauth_pending_flow.go:620-693,836-920,1112-1273,1347-1367,2001-2066` and provider first-bind defaults. Declining a profile is not declining a binding. Serialize with logout, revalidate all credentials and ownership inside the write transaction, prove conflict rollback and one-time consumption before returning a successful bind response. Avoid partially persisted decisions or completing unsupported grants. Keep real provider trust, login, profile edits and avatar adoption separate.
+Two explicit false values confirm a LinuxDo binding without changing the profile. Only a live receipt retained by the issuing mock can enable this on the disposable database. The transaction locks the original target and pending session, rejects foreign ownership and row changes, updates the decision link, applies the provider grant once and consumes the session. It cannot log in. The ten new regression cases include competing consumers, grant rollback, replay, rebind and the 64-receipt limit. Ordinary JSON and other app instances cannot enable the write. Still 53/743 patterns mounted.
+
+### Next slice — P3.22r isolated display name adoption
+
+Use the same mock-only receipt, locks, projection and transaction for explicit `adopt_display_name=true, adopt_avatar=false`. Compare Go `backend/internal/handler/auth_oauth_pending_flow.go:495-501,1194-1235` and Vue `LinuxDoCallbackView.vue:391-416,657-679`. Test Unicode trimming and truncation to 100 runes, stored username and identity metadata, preserving an existing avatar, foreign ownership and late grant rollback, replay and concurrent choices. No avatar retrieval, login, generic decision write or live provider binding. Handle avatar adoption and production provider trust in separate slices.
 
 ## Delivery gates
 

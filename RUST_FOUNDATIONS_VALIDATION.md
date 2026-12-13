@@ -791,3 +791,29 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 150 passed outside opt-in suites
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Confirm a LinuxDo fixture binding without profile edits — P3.22q
+
+No route change from `67781596848658b8c50a1e1dfedb11880dc7050f` (53/743, three focused matches and 50 partial). The mock-only exception below supersedes P3.22p's all-decisions-501 boundary. Runtime JSON, a restarted router, an incomplete choice and any request to adopt a profile still cannot bind. No deployment, migration, browser run, live provider, login token, remote image fetch or claim of production equivalence.
+
+* At `aa5d53fe81509314f371d53e3b3aa6495ac88b00`, see `backend/internal/handler/auth_oauth_pending_flow.go:458-460,620-693,836-878,1112-1122,1194-1273,1347-1367,2001-2066`, `backend/internal/service/auth_pending_identity_service.go:349-420`, `auth_oauth_first_bind.go:42-104`, `setting_features.go:410-436`, `setting_parse.go:1288-1312`. False/false is a decision, not a refusal to bind. Vue `frontend/src/views/auth/LinuxDoCallbackView.vue:391-416,572-591,657-679` submits the two flags and treats a successful completion without an access token as a bind. The response retains the bounded suggestion fields and local redirect, clears only the pending pair after commit and sends no credentials. No partial-success response on conflicts.
+* `GO111MODULE=off GOPROXY=off go run target/p322q.go` ran extracted Go decision, binding and provider-default merge functions with minimal struct adapters. Both false flags, six intents, two nil guards and three merge cases passed. This is not a Go server or Ent integration test. The Rust tests exercise the router, real loopback mocks and isolated PostgreSQL.
+* The mock reserves a slot before issuance and holds at most 64 SHA-256 token digests with short-lived row receipts. Each receipt lasts at most 600 seconds and is removed after binding. Expired slots are reclaimed at issuance. No raw cookie values in the cache. A success is sent only after a confirmed commit. A failed transaction can be retried while the original pair and receipt are valid. No automatic retry on an unknown commit outcome.
+* The actual database and active synthetic user are checked inside the write transaction, with a 500 ms lock timeout. Recheck both cookies, target, intent, provider, unconsumed state and deadlines. The receipt pins the database row ids and their PostgreSQL xmin values at callback time. This is a short-lived test guard, not a durable credential version: even an unrelated update may invalidate it. The provider triple's unique index arbitrates competing owners. A rebind preserves metadata, moves the link to the latest decision and never grants twice. The first-bind code now selects email or LinuxDo settings explicitly. The tests distinguish their amounts and cover the disabled switch, balance and concurrency deltas, plus missing subscription rollback. Consumption shares logout's deadline check and credential scrubbing.
+* Intentional limits: refuse transfers even from a soft-deleted foreign owner. Refuse pre-existing decisions for the session rather than editing them. Unlike the separate Go exchange operations, identity, decision, grant and consumption commit together or roll back. No submitted target id or subject is trusted. Login, accepting either edit, other pending flows, distributed revocation, signed callback replay across browsers and live provider trust remain open.
+* Local PostgreSQL 16.16, 306 migrations, `SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`. After regression: zero pending sessions, adoption decisions and matching synthetic LinuxDo identities; the 15 older fixture users remained untouched by cleanup.
+
+```text
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 issuance::confirmation::  # RED: 5 failed, all 501 instead of 200 or 500
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 confirmation::rebind_keeps confirmation::changed_credentials  # RED: rebind 501 vs 200; changed-row rejection passed
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 issuance::confirmation::  # GREEN: 7 passed
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 confirmation::full_receipt confirmation::logout_and confirmation::confirmation_lock  # RED: 65 rows at capacity 64, two lock cases passed
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 issuance::confirmation::  # GREEN: 10 passed with reservation before insertion
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 linuxdo_exchange::userinfo::tests email_binding:: first_bind  # 124 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 184 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 150 passed outside opt-in suites
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

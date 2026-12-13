@@ -38,7 +38,7 @@ impl LocalStore {
     pub async fn create_linuxdo_fixture_session(
         &self,
         input: PendingLinuxDoFixture<'_>,
-    ) -> Result<(), ProfileError> {
+    ) -> Result<LinuxDoFixtureReceipt, ProfileError> {
         let PendingLinuxDoFixture {
             target,
             browser,
@@ -96,21 +96,8 @@ impl LocalStore {
             tx.batch_execute("SET LOCAL lock_timeout='500ms'")
                 .await
                 .map_err(read_error)?;
-            // Check the actual connection inside the write transaction, not
-            // only the configured DSN. Never lock a non-fixture user.
-            let user = tx.query_opt(
-                "SELECT id FROM public.users WHERE id=$1 AND status='active' AND deleted_at IS NULL
-                   AND email ~ '^rust-panel-[0-9]+-[0-9]+-[0-9]+@example[.]invalid$'
-                   AND current_database()='sub2api_rust_panel_test' AND current_user='postgres'
-                   AND host(inet_server_addr())='127.0.0.1' AND inet_server_port()=55432
-                   AND NOT pg_is_in_recovery() AND (SELECT count(*) FROM public.schema_migrations)=306
-                 FOR UPDATE",
-                &[&target],
-            ).await.map_err(read_error)?;
-            if user.is_none() {
-                return Err(ProfileError::Missing);
-            }
-            let inserted = tx.execute(
+            let user_version = lock_target(tx, target).await?.ok_or(ProfileError::Missing)?;
+            let inserted = tx.query_opt(
                 "INSERT INTO public.pending_auth_sessions
                     (session_token,intent,provider_type,provider_key,provider_subject,target_user_id,
                      browser_session_key,redirect_to,resolved_email,upstream_identity_claims,local_flow_state,
@@ -119,13 +106,51 @@ impl LocalStore {
                         ($6::text::jsonb)->>'email',$6::text::jsonb,$7::text::jsonb,
                         statement_timestamp(),statement_timestamp(),statement_timestamp()+interval '15 minutes'
                  WHERE NOT EXISTS (SELECT 1 FROM public.pending_auth_sessions
-                                   WHERE target_user_id=$3 AND browser_session_key=$4)",
+                                   WHERE target_user_id=$3 AND browser_session_key=$4)
+                 RETURNING id, xmin::text::bigint",
                 &[&token, &subject, &target, &browser, &redirect, &claims, &flow],
             ).await.map_err(read_error)?;
-            if inserted != 1 {
-                return Err(ProfileError::IdentityConflict);
-            }
-            Ok(())
+            let row = inserted.ok_or(ProfileError::IdentityConflict)?;
+            Ok(LinuxDoFixtureReceipt {
+                target,
+                user_version,
+                session: row.try_get(0).map_err(read_error)?,
+                session_version: row.try_get(1).map_err(read_error)?,
+                issued: std::time::Instant::now(),
+            })
         }).await
     }
 }
+
+// A short-lived in-memory receipt, never a browser credential. PostgreSQL xmin
+// is a conservative row-change detector, not an identity or a durable version.
+#[derive(Clone, Copy)]
+pub struct LinuxDoFixtureReceipt {
+    target: i64,
+    user_version: i64,
+    session: i64,
+    session_version: i64,
+    issued: std::time::Instant,
+}
+
+async fn lock_target(
+    tx: &deadpool_postgres::Transaction<'_>,
+    target: i64,
+) -> Result<Option<i64>, ProfileError> {
+    // Check the actual connection inside the write transaction, not
+    // only the configured DSN. Never lock a non-fixture user.
+    let user = tx.query_opt(
+        "SELECT xmin::text::bigint FROM public.users WHERE id=$1 AND status='active' AND deleted_at IS NULL
+           AND email ~ '^rust-panel-[0-9]+-[0-9]+-[0-9]+@example[.]invalid$'
+           AND current_database()='sub2api_rust_panel_test' AND current_user='postgres'
+           AND host(inet_server_addr())='127.0.0.1' AND inet_server_port()=55432
+           AND NOT pg_is_in_recovery() AND (SELECT count(*) FROM public.schema_migrations)=306
+         FOR UPDATE",
+        &[&target],
+    ).await.map_err(read_error)?;
+    user.map(|row| row.try_get(0).map_err(read_error))
+        .transpose()
+}
+
+#[path = "linuxdo_confirm.rs"]
+mod confirm;

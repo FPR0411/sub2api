@@ -378,3 +378,6 @@ async fn issued_pair_reaches_the_exchange_boundary_without_consumption_or_adopti
         assert!(!r.headers.contains_key(LOCATION));
     }
 }
+
+#[path = "linuxdo_confirm.rs"]
+mod confirmation;

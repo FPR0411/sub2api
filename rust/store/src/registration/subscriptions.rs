@@ -38,12 +38,9 @@ fn parse(raw: &str) -> Option<Vec<Term>> {
     Some(terms)
 }
 
-fn selected(settings: &[(&str, Option<&str>)], use_email_terms: bool) -> Vec<Term> {
-    if use_email_terms
-        && let Some(terms) = parse(signup_setting(
-            settings,
-            "auth_source_default_email_subscriptions",
-        ))
+fn selected(settings: &[(&str, Option<&str>)], provider_key: Option<&str>) -> Vec<Term> {
+    if let Some(key) = provider_key
+        && let Some(terms) = parse(signup_setting(settings, key))
         && !terms.is_empty()
     {
         return terms;
@@ -61,7 +58,10 @@ pub(super) async fn assign(
     // The caller bounds both settings bytes and total elapsed time. Never retry
     // an uncertain commit: a repeated group extends the previous subscription.
     let email = signup_setting(settings, "auth_source_default_email_grant_on_signup") == "true";
-    for term in selected(settings, email) {
+    for term in selected(
+        settings,
+        email.then_some("auth_source_default_email_subscriptions"),
+    ) {
         let tx = client.transaction().await.map_err(database_error)?;
         configure_transaction(&tx, statement_timeout).await?;
         tx.query_one("SELECT set_config('TimeZone',$1,true)", &[&timezone])
@@ -103,8 +103,9 @@ pub(crate) async fn assign_first_bind(
     user_id: i64,
     settings: &[(&str, Option<&str>)],
     timezone: &str,
+    subscriptions_key: &str,
 ) -> Result<bool, crate::StoreError> {
-    let terms = selected(settings, true);
+    let terms = selected(settings, Some(subscriptions_key));
     if terms.is_empty() {
         return Ok(true);
     }

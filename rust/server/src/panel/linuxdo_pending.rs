@@ -31,6 +31,9 @@ pub(super) async fn issue(
     claims: &impl serde::Serialize,
 ) -> Option<Response> {
     let store = flow.fixture?;
+    // Reserve first. A full cache cannot leave a committed orphan session.
+    let mock = flow.mock?.0;
+    let slot = mock.reserve_receipt()?;
     let token = opaque_token()?;
     let raw = cookie(headers, "linuxdo_oauth_redirect");
     let redirect = raw
@@ -40,7 +43,7 @@ pub(super) async fn issue(
         .unwrap_or("/dashboard");
     let promo = cookie(headers, "oauth_promo_code");
     let claims = serde_json::to_value(claims).ok()?;
-    store
+    let receipt = store
         .create_linuxdo_fixture_session(PendingLinuxDoFixture {
             target,
             browser,
@@ -51,6 +54,7 @@ pub(super) async fn issue(
         })
         .await
         .ok()?;
+    mock.remember(&token, receipt, slot)?;
     // Never send a usable cookie until COMMIT has been acknowledged.
     let mut response = StatusCode::FOUND.into_response();
     response
