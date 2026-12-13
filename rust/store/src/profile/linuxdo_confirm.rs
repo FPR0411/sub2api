@@ -257,15 +257,24 @@ async fn record(
     Ok(())
 }
 
+pub(super) enum NewIdentityOwner {
+    Signup(i64),
+    VerifiedExisting(i64),
+}
+
 impl Selected<'_> {
-    // Signup has no target on the pending row. Only the freshly staged ID
-    // is eligible. No upsert or transfer, even for soft-deleted owners.
-    pub(super) async fn insert_signup_identity(
+    // A choice was unlinked at issuance. Never merge even a same-user
+    // identity that won a race after the last ownership check.
+    pub(super) async fn insert_choice_identity(
         &self,
         tx: &Transaction<'_>,
         receipt: LinuxDoFixtureReceipt,
-        user: i64,
+        owner: NewIdentityOwner,
     ) -> Result<(), ProfileError> {
+        let (user, signup) = match owner {
+            NewIdentityOwner::Signup(id) => (id, true),
+            NewIdentityOwner::VerifiedExisting(id) => (id, false),
+        };
         let name = self.name.as_deref();
         let edits = metadata_edits(name, self.avatar);
         let row = tx
@@ -275,15 +284,25 @@ impl Selected<'_> {
              SELECT u.id,s.provider_type,s.provider_key,s.provider_subject,
                     s.upstream_identity_claims || $3::text::jsonb
              FROM public.pending_auth_sessions s JOIN public.users u ON u.id=$2
-             WHERE s.id=$1 AND s.xmin::text::bigint=$4 AND s.target_user_id IS NULL
+             WHERE s.id=$1 AND s.xmin::text::bigint=$4
+               AND CASE WHEN $5::boolean THEN s.target_user_id IS NULL AND u.signup_source='linuxdo'
+                        ELSE (s.target_user_id IS NULL OR s.target_user_id=u.id)
+                          AND u.deleted_at IS NULL AND u.status='active' AND NOT u.totp_enabled
+                          AND u.email ~ '^rust-panel-[0-9]+-[0-9]+-[0-9]+@example[.]invalid$' END
                AND s.intent='login' AND s.provider_type='linuxdo' AND s.provider_key='linuxdo'
                AND s.provider_subject=s.upstream_identity_claims->>'subject'
                AND s.consumed_at IS NULL AND s.expires_at>=statement_timestamp()
-               AND s.completion_code_expires_at IS NULL AND u.signup_source='linuxdo'
+               AND s.completion_code_expires_at IS NULL
                AND octet_length(s.upstream_identity_claims::text)<=65536
              ON CONFLICT (provider_type,provider_key,provider_subject) DO NOTHING
              RETURNING i.id,octet_length(i.metadata::text)<=65536",
-                &[&receipt.session, &user, &edits, &receipt.session_version],
+                &[
+                    &receipt.session,
+                    &user,
+                    &edits,
+                    &receipt.session_version,
+                    &signup,
+                ],
             )
             .await
             .map_err(read_error)?

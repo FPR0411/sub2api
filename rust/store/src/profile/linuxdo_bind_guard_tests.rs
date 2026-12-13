@@ -28,7 +28,10 @@ async fn checked_choice_and_consumption_can_roll_back_together() {
     let mut tx = c.transaction().await.unwrap();
     let (s, u) = issued(&tx).await;
     let unit = tx.transaction().await.unwrap();
-    assert!(matches!(check(&unit, &s, &u).await, Ok(Guard::Checked)));
+    assert!(matches!(
+        check(&unit, &s, &u).await,
+        Ok(Guard::Checked { .. })
+    ));
     assert!(
         pending_logout::consume_locked(&unit, s.receipt.session)
             .await
@@ -39,7 +42,10 @@ async fn checked_choice_and_consumption_can_roll_back_together() {
         Err(ProfileError::CredentialsChanged)
     ));
     unit.rollback().await.unwrap();
-    assert!(matches!(check(&tx, &s, &u).await, Ok(Guard::Checked)));
+    assert!(matches!(
+        check(&tx, &s, &u).await,
+        Ok(Guard::Checked { .. })
+    ));
     tx.rollback().await.unwrap();
 }
 #[tokio::test]
@@ -139,3 +145,6 @@ async fn browser_and_login_policy_are_required_inside_the_transaction() {
     ));
     tx.rollback().await.unwrap();
 }
+
+#[path = "linuxdo_bind_adoption_tests.rs"]
+mod adoption_tests;

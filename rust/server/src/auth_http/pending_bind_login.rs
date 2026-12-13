@@ -1,4 +1,4 @@
-//! Read-only bind-login preflight. Neither a browser nor an account suggestion
+//! Bind-login preflight with rollback-only adoption in the disposable fixture. Neither a browser nor an account suggestion
 //! authorizes a binding, a password login, or a second-factor challenge.
 use super::{
     AppState, Panel, bad_request, bounded_body, clock, peer,
@@ -14,13 +14,14 @@ use axum::{
 use std::sync::Arc;
 use sub2api_store::{
     identity::{Identity, IdentityError},
-    profile::{LinuxDoFixtureReceipt, PendingExchange},
+    profile::{LinuxDoFixtureChoice, LinuxDoFixtureReceipt, PendingExchange},
 };
 use zeroize::Zeroizing;
 
 // Go decodes field names case-insensitively, ignores unknown fields and
 // leaves a previous string unchanged on null. Login has no signup minimum.
 struct LoginFields {
+    choice: LinuxDoFixtureChoice,
     email: String,
     password: Zeroizing<String>,
 }
@@ -31,6 +32,7 @@ impl<'de> serde::de::Visitor<'de> for Credentials {
         f.write_str("a pending login request")
     }
     fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<LoginFields, M::Error> {
+        let mut choice = LinuxDoFixtureChoice::default();
         let mut email = String::new();
         let mut password = Zeroizing::new(String::new());
         while let Some(key) = map.next_key::<String>()? {
@@ -45,8 +47,11 @@ impl<'de> serde::de::Visitor<'de> for Credentials {
                         password = Zeroizing::new(value);
                     }
                 }
-                "adopt_avatar" | "adopt_display_name" => {
-                    map.next_value::<Option<bool>>()?;
+                "adopt_avatar" => {
+                    choice.adopt_avatar = map.next_value::<Option<bool>>()?.unwrap_or_default()
+                }
+                "adopt_display_name" => {
+                    choice.adopt_name = map.next_value::<Option<bool>>()?.unwrap_or_default()
                 }
                 _ => {
                     map.next_value::<serde::de::IgnoredAny>()?;
@@ -57,6 +62,7 @@ impl<'de> serde::de::Visitor<'de> for Credentials {
             return Err(serde::de::Error::custom("invalid pending login fields"));
         }
         Ok(LoginFields {
+            choice,
             email: email.to_ascii_lowercase(),
             password,
         })
@@ -157,11 +163,21 @@ impl Choice<'_> {
         // earlier settings snapshot that could change while waiting.
         match panel
             .store
-            .check_linuxdo_fixture_bind_login(self.receipt, self.token, self.browser, &user)
+            .preview_linuxdo_fixture_bind_login(
+                self.receipt,
+                self.token,
+                self.browser,
+                &user,
+                input.choice,
+            )
             .await
         {
             Ok(PendingExchange::LoginAdminOnly) => Err(outcome(PendingExchange::LoginAdminOnly)),
-            Ok(PendingExchange::Unsupported) => Ok(unsupported()),
+            Ok(PendingExchange::Unsupported)
+            | Err(
+                sub2api_store::profile::ProfileError::Missing
+                | sub2api_store::profile::ProfileError::IdentityConflict,
+            ) => Ok(unsupported()),
             Err(sub2api_store::profile::ProfileError::CredentialsChanged) => {
                 // Classify only a confirmed rollback. Never retry a transaction
                 // or reuse a pre-wait password verdict as a successful result.
@@ -262,5 +278,31 @@ fn bind_login_fields_accept_nullable_decisions_but_not_invalid_known_types() {
         r#"{"email":"a@example.invalid","password":"x"} {}"#,
     ] {
         assert!(validate(input.as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn new_choice_preserves_independent_flags_and_null_reset() {
+    for (extra, name, avatar) in [
+        ("", false, false),
+        (r#", "adopt_display_name":true"#, true, false),
+        (r#", "adopt_avatar":true"#, false, true),
+        (
+            r#", "ADOPT_AVATAR":true,"Adopt_Display_Name":true"#,
+            true,
+            true,
+        ),
+        (
+            r#", "adopt_avatar":true,"ADOPT_AVATAR":null,"adopt_display_name":false"#,
+            false,
+            false,
+        ),
+    ] {
+        let text = format!(r#"{{"email":"a@example.invalid","password":"x"{extra}}}"#);
+        let fields = validate(text.as_bytes()).unwrap();
+        assert_eq!(
+            (fields.choice.adopt_name, fields.choice.adopt_avatar),
+            (name, avatar)
+        );
     }
 }

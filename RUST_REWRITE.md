@@ -372,9 +372,13 @@ An independent, JSON-inaccessible `local_bind_login_fixture` requires the local 
 
 After fixture password verification, the choice guard locks pending first (same receipt and order as account selection), then the active user and ordered login settings. It compares the verified credential, role and enrollment and rechecks the unlinked choice and normalized email after the last wait. The dry run never returns an authorization to another transaction. Both checked and second-factor branches remain 501. No added route (58/743), no provider calls or binding writes.
 
-### Next slice — P3.23o.4 Stage bind-login identity and adoption
+### Closed slice — P3.23o.4 Stage bind-login identity and adoption
 
-Exercise non-TOTP synthetic choices under rollback. Call the guard **inside** the staging transaction, not the public dry run. Keep the original subject insert-only, reject a competing owner and prior conflicting decisions, and preserve independent name and avatar flags. Compare `applyPendingOAuthBindingTx` and `ensurePendingOAuthIdentityForUser` with the existing fixture helpers. Test rollback after partial work, then separately cover first-bind grants, final policy and ownership checks, consumption and token publication. TOTP challenge and resumption need a dedicated flow. Ordinary completion stays closed.
+Only the existing in-process bind-login fixture rehearses the mutation. Fresh decisions default each absent or null field to false. The protected choice supplies both suggestions; signup and existing owners now share an insert-only identity path with separate eligibility predicates. The existing-owner preview rolls back all staged data on success or failure. It cannot transfer a provider identity, commit profile changes, consume a pending session or authenticate the browser. PostgreSQL sequences can advance. No new route (58/743 mounted).
+
+### Next slice — P3.23o.5 First-bind grants and final checks
+
+In the same rollback-only fixture transaction, exercise LinuxDo first-bind defaults between identity/decision and avatar, matching `applyPendingOAuthBindingTx` order. Test disabled and already-granted cases, subscription failures, settings and ownership changes after waits, deadline checks and full rollback. A later completion must reserve credentials privately, consume exactly once, and publish only after confirmed commit. Keep ordinary completion closed; TOTP challenge and resumption are separate work.
 
 ## Delivery gates
 

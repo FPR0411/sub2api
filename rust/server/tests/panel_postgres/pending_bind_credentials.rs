@@ -317,3 +317,82 @@ async fn concurrent_binding_revokes_an_unlinked_choice() {
 
 #[path = "pending_bind_guards.rs"]
 mod guards;
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn adoption_preview_rolls_back_before_returning_unsupported() {
+    preview_wait(false).await;
+}
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn late_adoption_timeout_rolls_back_before_retry() {
+    preview_wait(true).await;
+}
+async fn preview_wait(expire: bool) {
+    let mock = Mock::new().await;
+    let p = Probe::start(&mock, false).await;
+    let before = p.snapshot().await;
+    let db = &p.b.f.db;
+    // Block decision writes, not reads. Test both savepoint rollback on
+    // success and full transaction rollback on a late lock timeout.
+    db.batch_execute("BEGIN; SET LOCAL lock_timeout='500ms'; LOCK TABLE public.identity_adoption_decisions IN SHARE MODE").await.unwrap();
+    let (seen, reply) = {
+        let request = p.check(&p.other, PASSWORD);
+        tokio::pin!(request);
+        let blocked = async {
+            loop {
+                let waited: bool = db
+                    .query_one(
+                        "SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted
+                    AND relation='public.identity_adoption_decisions'::regclass
+                    AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+                        &[],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                if waited {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let (seen, early) = tokio::select! {
+            result=&mut request=>(false,Some(result)),
+            waited=timeout(Duration::from_secs(4),blocked)=>(waited.is_ok(),None),
+        };
+        let early = if seen && expire {
+            Some(
+                timeout(Duration::from_secs(2), &mut request)
+                    .await
+                    .expect("bounded decision lock timeout"),
+            )
+        } else {
+            early
+        };
+        db.batch_execute("ROLLBACK").await.unwrap();
+        (
+            seen,
+            match early {
+                Some(r) => r,
+                None => request.await,
+            },
+        )
+    };
+    let same = before == p.snapshot().await;
+    let retry = p.check(&p.other, PASSWORD).await;
+    let still_same = before == p.snapshot().await;
+    p.finish().await;
+    assert!(
+        seen,
+        "no adoption staging attempted after valid credentials"
+    );
+    if expire {
+        preserved(&reply, 503, "SERVICE_UNAVAILABLE");
+    } else {
+        preserved(&reply, 501, UNSUPPORTED);
+    }
+
+    preserved(&retry, 501, UNSUPPORTED);
+    assert!(same && still_same, "preview persisted changes");
+}

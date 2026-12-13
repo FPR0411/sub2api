@@ -1353,3 +1353,27 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 166 passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## P3.23o.4 — Insert-only identity and adoption rehearsal
+
+Parent `bb7f0b6151a1509b9d63a1a62473be30b70bcfd8`. The previous lock-only check now stages changes for an eligible synthetic choice behind the same JSON-inaccessible opt-in. The HTTP fixture uses a savepoint before locking. Success rolls back and releases it before the outer commit; errors propagate to the existing transaction rollback. Sequence increments do not roll back. Neither path commits a binding, records login, consumes the session, issues a challenge or publishes credentials. No changes to Go, Vue, schema or route counts.
+
+* RED: 4 of 5 store cases failed on the lock-only path: neither choice shape created an identity, a pre-existing decision did not conflict, and a requested missing avatar was not rejected. A parser test observed `(false,false)` instead of `(true,false)` and the HTTP test never reached the decision table. A shell argument error was not counted as RED. All three corrected commands passed after implementation.
+* Inspected the staged identity, decision, metadata, 100-scalar Unicode name and avatar reference before rollback for four combinations on each of targeted and untargeted sessions. Checked the absence of grants and login activity. Enrolled and admin-only cases stop before edits. A decision conflict occurs after identity and nickname writes; rolling back removes both. A claimant inserted after the guard, including a same-user or deleted owner, is never merged or transferred. Actual router tests wait for a blocked decision write, then release or trigger the 500 ms lock timeout. Both permit fresh requests with unchanged pending and user row versions and identity/decision counts.
+* Go `aa5d53fe81509314f371d53e3b3aa6495ac88b00`, `auth_oauth_pending_flow.go:669-693,836-878,1165-1273`. Offline `GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local go run target/p323o4.go`: 434 assertions using extracted request, adoption mapping, string trimming, name normalization and metadata overlay. Valid avatar assumed, no network, Ent or Gin. Rust intentionally rejects missing requested suggestions, disallowed avatars and prior decisions and never reassigns even a deleted owner's identity. First-bind rewards are not yet part of this preview.
+* `SUB2API_LOCAL_DB_TESTS=1 CARGO_BUILD_JOBS=2`, PostgreSQL 16.16 `127.0.0.1:55432/sub2api_rust_panel_test`, 306 migrations. Afterward 15 panel users, one existing identity, zero pending sessions, decisions, subscriptions, quotas, redeems, affiliate profiles, promos/usages and five checked temporary settings. Suites overlap.
+
+```text
+cargo test -p sub2api-store --lib --offline --locked -- --ignored --test-threads=1 guard_tests::adoption_tests::  # RED 4 failed, 1 passed; GREEN 5; final 6 passed
+cargo test -p sub2api-server --lib --offline --locked -- new_choice_preserves  # RED 1 failed; GREEN 1 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --include-ignored --test-threads=1 new_choice_preserves adoption_preview_rolls  # RED 1 failed; GREEN 1 passed
+cargo test -p sub2api-server --lib --test panel_postgres --offline --locked -- --include-ignored --test-threads=1 pending_verify::bind_login:: pending_bind_login::  # 30 passed
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-store --offline --locked --lib -- --ignored --test-threads=1 creation_tests:: registration::staging_tests::  # 40 passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 pending_bind_login:: pending_verify::signup:: linuxdo_exchange::userinfo::tests email_binding:: invitations:: first_bind refresh:: email_verification:: password_registration  # 339 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 337 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 167 passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

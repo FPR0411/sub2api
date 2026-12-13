@@ -1,5 +1,6 @@
 //! Atomic store boundary for the disposable LinuxDo signup fixture. The HTTP
 //! route must still supply a real mailbox hold and reversible token reservation.
+use super::super::super::confirm::NewIdentityOwner;
 use super::{CreationRequest, LockedCreation, ProfileError, read_error};
 use crate::{
     LocalStore, StoreError,
@@ -161,7 +162,9 @@ impl LockedCreation<'_, '_> {
             affiliate_code: None,
         })?;
         let user = stage_account(tx, checked).await?;
-        edits.insert_signup_identity(tx, receipt, user).await?;
+        edits
+            .insert_choice_identity(tx, receipt, NewIdentityOwner::Signup(user))
+            .await?;
         edits.apply_avatar(tx, user).await?;
         if !receipt.live() {
             return Err(ProfileError::CredentialsChanged);

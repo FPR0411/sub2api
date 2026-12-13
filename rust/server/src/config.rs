@@ -38,7 +38,7 @@ pub struct LinuxDoConnect {
     /// Separate opt-in for completing synthetic logins in integration tests only.
     #[serde(skip)]
     pub local_login_fixture: bool,
-    /// Permit synthetic password checks only, not binding or token issuance.
+    /// Permit synthetic password checks and rollback-only adoption, never token issuance.
     #[serde(skip)]
     pub local_bind_login_fixture: bool,
     /// Only a test owning both the login fixture and SMTP capture can opt in.

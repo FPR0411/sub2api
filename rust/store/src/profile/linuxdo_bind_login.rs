@@ -1,6 +1,8 @@
 //! Lock only an unlinked, issuing choice. The public check is a dry run;
 //! these internal verdicts cannot authorize work in another transaction.
-use super::super::{lock_user, login_complete::policy};
+use super::super::{
+    LinuxDoFixtureChoice, confirm::NewIdentityOwner, lock_user, login_complete::policy,
+};
 use super::{Authority, LinuxDoFixtureReceipt, ProfileError, inspect, read_error};
 use crate::{
     LocalStore,
@@ -10,7 +12,10 @@ use crate::{
 use deadpool_postgres::Transaction;
 
 pub(super) enum Guard {
-    Checked,
+    Checked {
+        display_name: String,
+        avatar: String,
+    },
     AdminOnly,
     SecondFactor,
 }
@@ -101,14 +106,18 @@ pub(super) async fn lock(
     {
         return Err(ProfileError::AmbiguousEmail);
     }
-    match inspect(tx, receipt, stamp, token, browser)
+    let (display_name, avatar) = match inspect(tx, receipt, stamp, token, browser)
         .await
         .map_err(|_| ProfileError::DataLimit)?
     {
-        PendingExchange::AccountChoice { .. } => (),
+        PendingExchange::AccountChoice {
+            display_name,
+            avatar,
+            ..
+        } => (display_name, avatar),
         PendingExchange::Unavailable => return Err(ProfileError::DataLimit),
         _ => return Err(ProfileError::CredentialsChanged),
-    }
+    };
     if admin_only && user.role != "admin" {
         return Ok(Guard::AdminOnly);
     }
@@ -116,23 +125,63 @@ pub(super) async fn lock(
     if user.totp_enabled {
         return Ok(Guard::SecondFactor);
     }
-    Ok(Guard::Checked)
+    Ok(Guard::Checked {
+        display_name,
+        avatar,
+    })
+}
+
+pub(super) async fn stage(
+    tx: &Transaction<'_>,
+    receipt: LinuxDoFixtureReceipt,
+    token: &str,
+    browser: &str,
+    verified: &Identity,
+    choice: LinuxDoFixtureChoice,
+) -> Result<Guard, ProfileError> {
+    let result = lock(tx, receipt, token, browser, verified).await?;
+    if let Guard::Checked {
+        display_name,
+        avatar,
+    } = &result
+    {
+        let edits = choice
+            .select(Some(display_name), Some(avatar))
+            .ok_or(ProfileError::Missing)?;
+        edits
+            .insert_choice_identity(tx, receipt, NewIdentityOwner::VerifiedExisting(verified.id))
+            .await?;
+        edits.apply_avatar(tx, verified.id).await?;
+        if !receipt.live() {
+            return Err(ProfileError::CredentialsChanged);
+        }
+    }
+    Ok(result)
 }
 
 impl LocalStore {
-    /// No writes or transferable authorization. Any future completion must
-    /// call lock and stage its changes inside the very same transaction.
-    pub async fn check_linuxdo_fixture_bind_login(
+    /// Disposable fixture rehearsal only. Success rolls back the savepoint;
+    /// errors roll back the entire transaction via identity_write. PostgreSQL
+    /// sequence increments are not transactional. No reusable grant escapes.
+    pub async fn preview_linuxdo_fixture_bind_login(
         &self,
         receipt: LinuxDoFixtureReceipt,
         token: &str,
         browser: &str,
         verified: &Identity,
+        choice: LinuxDoFixtureChoice,
     ) -> Result<PendingExchange, ProfileError> {
-        self.identity_write(async |tx| {
-            Ok(match lock(tx, receipt, token, browser, verified).await? {
+        self.identity_write(async move |tx| {
+            tx.batch_execute("SAVEPOINT bind_preview")
+                .await
+                .map_err(read_error)?;
+            let result = stage(tx, receipt, token, browser, verified, choice).await?;
+            tx.batch_execute("ROLLBACK TO SAVEPOINT bind_preview; RELEASE SAVEPOINT bind_preview")
+                .await
+                .map_err(read_error)?;
+            Ok(match result {
                 Guard::AdminOnly => PendingExchange::LoginAdminOnly,
-                Guard::SecondFactor | Guard::Checked => PendingExchange::Unsupported,
+                Guard::SecondFactor | Guard::Checked { .. } => PendingExchange::Unsupported,
             })
         })
         .await
