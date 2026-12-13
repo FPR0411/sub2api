@@ -44,6 +44,8 @@ cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignor
 
 Vue 实际调用的 `POST /api/v1/auth/oauth/bind-token` 已接入。通过鉴权后返回空的 204 响应，并设置仅限 `/api/v1/auth/oauth` 路径的 HttpOnly Cookie，有效期 10 分钟。
 
+`GET` 和 `POST /api/v1/auth/oauth/linuxdo/start` 已支持发起 LinuxDo 登录。GET 返回 302，POST 返回 Vue 所需的 `data.authorize_url`，后端不跟随跳转。POST 按直连 IP 在单进程内每分钟最多 20 次，请求体上限 16 KiB，读取超时 2 秒。仅开启 Turnstile 不影响该入口；启用腾讯或阿里云验证码时返回 `501 CAPTCHA_UNSUPPORTED`，多个验证码服务同时启用时返回 `503 CAPTCHA_PROVIDER_CONFLICT`。普通登录会清除旧绑定目标，通过校验的登录回调仍返回 `501 LINUXDO_LOGIN_UNSUPPORTED`，不创建账号或签发登录令牌。显式传入 `intent=bind` 或 `intent=bind_current_user` 时还需校验绑定 Cookie。
+
 `GET /api/v1/auth/oauth/linuxdo/bind/start` 已支持发起 LinuxDo 绑定。它会重新校验 Cookie 对应的用户，清除交接 Cookie，并返回 302 授权地址。开关、客户端 ID、密钥和回调地址读取现有 PostgreSQL 设置。可在 Rust 的 `linuxdo_connect` 中配置 `use_pkce`（默认关闭）、`scopes`（默认 `user`），或用数字回环地址覆盖 `authorize_url` 做本地测试。后端不会跟随跳转。
 
 `GET /api/v1/auth/oauth/linuxdo/callback` 已接入回调校验。授权被拒绝、缺少参数或状态不匹配时，会跳转到原 Vue 回调页显示错误。默认配置下，绑定校验通过后仍返回 `501 LINUXDO_EXCHANGE_UNSUPPORTED`，不会请求服务商、创建待授权会话或更改账号绑定。

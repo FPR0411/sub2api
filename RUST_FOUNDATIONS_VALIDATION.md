@@ -862,3 +862,26 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 150 passed outside opt-in suites
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## LinuxDo login initiation via GET and POST — P3.23a
+
+Compared the Axum `.route` registrations with `c6bcd5f29bd5a39c54b1ee75ae70e0ff868aa07c`, including chained verbs. The only additions are GET and POST `/api/v1/auth/oauth/linuxdo/start`. Excluding Rust-only `/readyz` and counting the static email DELETE as part of the existing `{provider}` wildcard gives **55/743** mounted (3 common, 17 auth, 33 user, 1 admin, 1 gateway). Three focused matches, 52 partial, 688 unregistered.
+
+* Baseline `aa5d53fe81509314f371d53e3b3aa6495ac88b00`: `backend/internal/server/routes/auth.go:29-32,75-78`, `handler/auth_linuxdo_oauth.go:82-154,787-808,988-1010,1147-1164`, `handler/auth_oauth_captcha_start.go:24-50`, `handler/auth_oauth_pending_flow.go:171-186`, `service/auth_service.go:462-508` and `service/setting_features.go:499-534`. Vue uses query parameters and a separate proof body (`frontend/src/api/auth.ts:35-62`, `LoginView.vue:676-685`, `RegisterView.vue:878-887`). This was not a browser test.
+* `GO111MODULE=off GOPROXY=off go run target/p323a.go` used extracted Go functions and minimal config/response adapters. The initial comparison incorrectly expected a trailing carriage return to invalidate a path. Go trims it first. The corrected comparison distinguished trailing whitespace from interior controls. Six intents, seven redirect inputs, eight captcha combinations, two URL encodings and two method responses passed. No complete Go server or network request.
+* GET returns 302, POST returns numeric success with only `data.authorize_url` and no Location. HEAD cannot mint cookies. Both use query-only intent, redirect and promo, with the first occurrence winning. The existing same-origin return policy also rejects backslashes and ASCII controls. Login clears old signed binding and pending session cookies, generates fresh state and browser values and optionally uses S256. Explicit bind intent still needs the verified handoff and does not bypass the public action gate. The dedicated binding path forces binding regardless of query intent. Tests send the resulting login cookies to the actual callback: `501 LINUXDO_LOGIN_UNSUPPORTED`, no users, identities or pending sessions created.
+* A bounded settings read precedes policy checks. Backend mode denies the start before counting the POST or reading its body. POST counts failed starts too (direct peer, process-local 20/minute, not Redis); GET does not share this limit. The POST body is drained within 16 KiB and two seconds. Go ignores binding errors for this proof; Rust does not rely on any submitted proof. Turnstile alone is not an action gate. Conflicting providers return `503 CAPTCHA_PROVIDER_CONFLICT`; a single active Tencent or Aliyun provider returns `501 CAPTCHA_UNSUPPORTED` instead of attempting external verification. No real captcha, login exchange, browser acceptance, new deployment or migration.
+* Disposable PostgreSQL 16.16, `SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`: after the run, 306 migrations, 15 previous synthetic users, two previous avatar records, no pending sessions, adoption decisions or matching LinuxDo fixture identities.
+
+```text
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 linuxdo_start::login::  # RED: six missing-route failures (404 or absent JSON); GREEN: 6 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 linuxdo_start::login::  # RED: 8 passed, oversized POST in backend mode got 413 instead of 403; GREEN: 9 passed
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed after correcting the borrowed cookie type in the refactor
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 linuxdo_start::  # 72 passed, including 10 new login cases and stalled body
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 linuxdo_exchange::userinfo::tests email_binding:: first_bind  # 149 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 209 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 150 passed outside opt-in suites
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

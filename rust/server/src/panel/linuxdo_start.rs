@@ -1,4 +1,4 @@
-//! LinuxDo browser binding start only. Generate a 302, never follow it or
+//! LinuxDo browser login and binding starts. Build the URL, never follow it or
 //! exchange credentials here. The callback is a separate state transition.
 use super::{
     AppState, Panel,
@@ -6,14 +6,14 @@ use super::{
     handler_error,
 };
 use crate::{
-    auth_http::failure,
+    auth_http::{failure, linuxdo_start_post, success},
     config::{LinuxDoConnect, oauth_url},
     profile::{local_return_path, query_escape},
 };
 use axum::{
     extract::{Request, State},
     http::{
-        HeaderValue, StatusCode,
+        HeaderValue, Method, StatusCode,
         header::{CACHE_CONTROL, LOCATION, REFERRER_POLICY, SET_COOKIE},
     },
     response::{IntoResponse, Response},
@@ -21,14 +21,15 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ring::hmac;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 use sub2api_store::settings::SettingsLimits;
 
 #[path = "linuxdo_callback.rs"]
 mod callback;
 pub(crate) use callback::callback;
 
-enum Entry {
+enum Entry<'a> {
+    Login(&'a mut Request),
     Bind,
     Callback,
 }
@@ -46,7 +47,7 @@ struct Client {
 }
 async fn client(
     panel: &Panel,
-    entry: Entry,
+    entry: Entry<'_>,
     mock: Option<&super::linuxdo_exchange::MockExchange>,
 ) -> Result<Client, Response> {
     let error = || {
@@ -62,14 +63,46 @@ async fn client(
         ..SettingsLimits::default()
     };
     let repo = panel.store.settings(limits).map_err(|_| error())?;
-    let values = repo.get_many(KEYS).await.map_err(|_| error())?;
+    let mut keys = KEYS.to_vec();
+    if matches!(entry, Entry::Login(_)) {
+        keys.extend([
+            "turnstile_enabled",
+            "tencent_captcha_enabled",
+            "aliyun_captcha_enabled",
+        ]);
+    }
+    let values = repo.get_many(&keys).await.map_err(|_| error())?;
     // BackendModeAuthGuard allows callbacks but not self-service starts.
-    if matches!(entry, Entry::Bind) && values.get("backend_mode_enabled") == Some("true") {
+    if !matches!(entry, Entry::Callback) && values.get("backend_mode_enabled") == Some("true") {
         return Err(handler_error(
             StatusCode::FORBIDDEN,
             403,
             "Backend mode is active. Registration and self-service auth flows are disabled.",
         ));
+    }
+    if let Entry::Login(request) = entry {
+        // The Go backend guard runs outside the POST limiter. The settings
+        // repository has released its connection before waiting for the body.
+        if request.method() == Method::POST {
+            linuxdo_start_post(panel, request).await?;
+        }
+        // Go VerifyActionCaptchaIfEnabled does not extend Turnstile to OAuth.
+        let tencent = values.get("tencent_captcha_enabled") == Some("true");
+        let aliyun = values.get("aliyun_captcha_enabled") == Some("true");
+        if tencent || aliyun {
+            if (tencent && aliyun) || values.get("turnstile_enabled") == Some("true") {
+                return Err(failure(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "CAPTCHA_PROVIDER_CONFLICT",
+                    "multiple captcha providers are enabled",
+                ));
+            }
+            return Err(failure(
+                StatusCode::NOT_IMPLEMENTED,
+                "CAPTCHA_UNSUPPORTED",
+                "captcha verification is unsupported in this build",
+            ));
+        }
     }
     if values.get("linuxdo_connect_enabled") != Some("true") {
         return Err(failure(
@@ -178,41 +211,65 @@ fn location(
     HeaderValue::from_str(url.as_str()).ok()
 }
 
+// Parse the first occurrence of each query parameter, just like Gin Query.
+// Body fields can never select the flow, return URL or promotion.
+#[derive(Default)]
+struct StartQuery<'a> {
+    redirect: Option<Cow<'a, str>>,
+    promo: Option<Cow<'a, str>>,
+    bind: Option<bool>,
+}
+
+impl<'a> StartQuery<'a> {
+    fn parse(query: &'a str) -> Option<Self> {
+        if query.len() > 16384 {
+            return None;
+        }
+        let mut params = Self::default();
+        for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+            match key.as_ref() {
+                "redirect" if params.redirect.is_none() => params.redirect = Some(value),
+                "promo_code" if params.promo.is_none() => params.promo = Some(value),
+                "intent" if params.bind.is_none() => params.bind = Some(bind_intent(&value)),
+                _ => {}
+            }
+        }
+        Some(params)
+    }
+}
+
+fn bind_intent(value: &str) -> bool {
+    let intent = value.trim();
+    intent.eq_ignore_ascii_case("bind") || intent.eq_ignore_ascii_case("bind_current_user")
+}
+
 fn start(
     config: &LinuxDoConnect,
     client: &Client,
-    id: i64,
-    secret: &str,
-    query: &str,
+    binding: Option<(i64, &str)>,
+    query: Option<StartQuery<'_>>,
     secure: bool,
+    post: bool,
 ) -> Response {
-    if query.len() > 16384 {
-        return failure(
+    let too_large = || {
+        failure(
             StatusCode::PAYLOAD_TOO_LARGE,
             "REQUEST_TOO_LARGE",
             "request too large",
-        );
-    }
-    let (mut redirect, mut promo) = (None, None);
-    for (key, value) in form_urlencoded::parse(query.as_bytes()) {
-        match key.as_ref() {
-            "redirect" if redirect.is_none() => redirect = Some(value),
-            "promo_code" if promo.is_none() => promo = Some(value),
-            _ => {}
-        }
-    }
-    let redirect = redirect
+        )
+    };
+    let Some(query) = query else {
+        return too_large();
+    };
+    let redirect = query
+        .redirect
         .as_deref()
         .map(str::trim)
         .filter(|p| local_return_path(p) && !p.contains("://"))
         .unwrap_or("/dashboard");
-    let promo = promo.as_deref().unwrap_or_default().trim();
+    let promo = query.promo.as_deref().unwrap_or_default().trim();
     if promo.len() > 2048 {
-        return failure(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "REQUEST_TOO_LARGE",
-            "request too large",
-        );
+        return too_large();
     }
     let Some(state) = random() else {
         return failure(
@@ -247,13 +304,28 @@ fn start(
             "failed to build oauth authorization url",
         );
     };
-    let payload = id.to_string();
-    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
-    let signature = B64.encode(hmac::sign(&key, payload.as_bytes()).as_ref());
-    let signed = format!("{payload}.{signature}");
-    let mut response = StatusCode::FOUND.into_response();
+    let (intent, signed) = if let Some((id, secret)) = binding {
+        let payload = id.to_string();
+        let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+        let signature = B64.encode(hmac::sign(&key, payload.as_bytes()).as_ref());
+        ("bind_current_user", format!("{payload}.{signature}"))
+    } else {
+        // A new login must clear any stale signed target, not bind it.
+        ("login", String::new())
+    };
+    let mut response = if post {
+        let Ok(authorize_url) = url.to_str() else {
+            return failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "OAUTH_BUILD_URL_FAILED",
+                "failed to build oauth authorization url",
+            );
+        };
+        success(serde_json::json!({"authorize_url":authorize_url}))
+    } else {
+        (StatusCode::FOUND, [(LOCATION, url)]).into_response()
+    };
     let headers = response.headers_mut();
-    headers.insert(LOCATION, url);
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     let mut put = |name, path, value: &str| {
@@ -261,7 +333,7 @@ fn start(
     };
     put("linuxdo_oauth_state", PATH, &state);
     put("linuxdo_oauth_redirect", PATH, redirect);
-    put("linuxdo_oauth_intent", PATH, "bind_current_user");
+    put("linuxdo_oauth_intent", PATH, intent);
     put("oauth_promo_code", OAUTH_PATH, promo);
     put("oauth_pending_browser_session", OAUTH_PATH, &browser);
     put("oauth_pending_session", OAUTH_PATH, "");
@@ -273,12 +345,24 @@ fn start(
 }
 
 pub(crate) async fn bind(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    begin(&state, request, true).await
+}
+
+pub(crate) async fn login(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    begin(&state, request, false).await
+}
+
+async fn begin(state: &AppState, mut request: Request, force_bind: bool) -> Response {
     // Axum routes HEAD through GET unless explicitly guarded. Never rotate
     // browser state on metadata probes.
-    if request.method() != axum::http::Method::GET {
+    let post = !force_bind && request.method() == Method::POST;
+    if request.method() != Method::GET && !post {
         return (
             StatusCode::METHOD_NOT_ALLOWED,
-            [(axum::http::header::ALLOW, "GET")],
+            [(
+                axum::http::header::ALLOW,
+                if force_bind { "GET" } else { "GET, POST" },
+            )],
         )
             .into_response();
     }
@@ -289,20 +373,39 @@ pub(crate) async fn bind(State(state): State<Arc<AppState>>, request: Request) -
             "config not loaded",
         );
     };
-    let client = match client(panel, Entry::Bind, state.linuxdo_mock.as_ref()).await {
+    // Only the dedicated /bind/start skips the login captcha gate. The query
+    // intent on /start may require a handoff but never bypass these checks.
+    let entry = if force_bind {
+        Entry::Bind
+    } else {
+        Entry::Login(&mut request)
+    };
+    let client = match client(panel, entry, state.linuxdo_mock.as_ref()).await {
         Ok(client) => client,
         Err(e) => return e,
     };
     let secure = bind_cookie::secure(&request);
+    let query = StartQuery::parse(request.uri().query().unwrap_or_default());
+    let binding = force_bind || query.as_ref().and_then(|q| q.bind).unwrap_or(false);
+    if !binding {
+        return start(
+            &state.config.linuxdo_connect,
+            &client,
+            None,
+            query,
+            secure,
+            post,
+        );
+    }
     let secret = panel_config.jwt_secret.trim();
     let mut response = match bind_cookie::target(panel, request.headers()).await {
         Some(id) if !secret.is_empty() => start(
             &state.config.linuxdo_connect,
             &client,
-            id,
-            secret,
-            request.uri().query().unwrap_or_default(),
+            Some((id, secret)),
+            query,
             secure,
+            post,
         ),
         _ => failure(
             StatusCode::UNAUTHORIZED,

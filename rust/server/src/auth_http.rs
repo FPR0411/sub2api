@@ -115,6 +115,24 @@ async fn bounded_body(body: axum::body::Body) -> Result<axum::body::Bytes, Respo
             )
         })
 }
+// Only POST login starts have a per-provider budget. As in Go, a malformed
+// proof body cannot block a start when action captcha is disabled. Otherwise
+// the provider gate rejects the request; no unverified proof is trusted.
+pub(super) async fn linuxdo_start_post(
+    panel: &Panel,
+    request: &mut Request,
+) -> Result<(), Response> {
+    rate(
+        &panel.auth_state,
+        "oauth-linuxdo-start",
+        &peer(request),
+        20,
+        clock()?,
+    )?;
+    bounded_body(std::mem::take(request.body_mut())).await?;
+    Ok(())
+}
+
 pub(super) async fn body<T: for<'de> Deserialize<'de>>(request: Request) -> Result<T, Response> {
     let bytes = bounded_body(request.into_body()).await?;
     serde_json::from_slice(&bytes).map_err(|_| bad_request("Invalid request: malformed JSON body"))

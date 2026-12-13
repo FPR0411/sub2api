@@ -282,9 +282,13 @@ The issuing mock now accepts `adopt_display_name=true, adopt_avatar=false` as we
 
 The original mock accepts all four explicit name/avatar choices for eligible suggestions. The prompt and locked session use the same LinuxDo URL policy. The normal profile and binding paths share the `remote_url` record constructor and database upsert. The binding transaction writes the avatar after the first-bind grant, without fetching a picture. Eight focused cases cover profile readback, failed writes, races and the stricter missing/unsafe avatar rule. This closes the synthetic profile selection cases, not live provider binding. No route added (53/743).
 
-### Next slice — P3.23a LinuxDo login start (GET and POST)
+### Closed slice — P3.23a LinuxDo login start (GET and POST)
 
-Implement the public login initiation methods on `/api/v1/auth/oauth/linuxdo/start` against `backend/internal/server/routes/auth.go:75-78` and `backend/internal/handler/auth_linuxdo_oauth.go:82-154`. Share authorization URL, browser cookie, redirect and PKCE handling with the binding start. Check Go and Vue for the method-specific response, backend mode, action captcha, POST rate limit, promo and explicit binding intent. Fail closed when a required control is unavailable. Do not follow redirects or treat a successful start as proof of provider login. Keep trusted exchange, login completion and non-fixture binding open.
+`/api/v1/auth/oauth/linuxdo/start` now issues an authorization redirect on GET and the Vue JSON envelope on POST. Both reuse the binding cookies, state, return path and optional PKCE logic but clear stale targets for login. Explicit binding intent requires the same verified handoff. Backend mode precedes the process-local POST budget. Turnstile alone does not gate this flow; Tencent and Aliyun are unsupported and fail closed. Ten new tests include a login start through the current callback boundary (501, no account or token). Now 55/743 baseline patterns mounted, three focused matches and 52 partial.
+
+### Next slice — P3.23b LinuxDo login callback for an existing identity
+
+Follow `backend/internal/handler/auth_linuxdo_oauth.go:208-323` and `findOAuthIdentityUser`. Use the bounded loopback exchange and synthetic database guard to cover an existing active identity matched by the full provider triple. Keep binding and login intents separate. Check browser state, provider failures, missing or changed owner and collisions; never treat provider email as login authority. Test the resulting pending handoff separately from login token issuance. Leave real providers, new-account decisions, captcha services and distributed state explicitly open.
 
 ## Delivery gates
 

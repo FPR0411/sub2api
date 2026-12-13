@@ -143,9 +143,9 @@ async fn validate(headers: &HeaderMap, state: &str, flow: &Flow<'_>, code: &str)
         return redirect("missing_verifier", "missing pkce verifier", "");
     }
     let intent = cookie(headers, INTENT);
-    let binding = intent.as_ref().is_some_and(|v| {
-        v.trim().eq_ignore_ascii_case("bind_current_user") || v.trim().eq_ignore_ascii_case("bind")
-    });
+    let binding = intent
+        .as_ref()
+        .is_some_and(|value| super::bind_intent(value));
     if !binding && !bind_cookie::pairs(headers).any(|(name, _)| name == TARGET) {
         return failure(
             StatusCode::NOT_IMPLEMENTED,

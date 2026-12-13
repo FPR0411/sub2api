@@ -16,6 +16,8 @@ use tower::ServiceExt;
 
 #[path = "linuxdo_callback.rs"]
 mod callback;
+#[path = "linuxdo_login.rs"]
+mod login;
 
 const PATH: &str = "/api/v1/auth/oauth/linuxdo/bind/start";
 const CALLBACK: &str = "http://127.0.0.1:4311/api/v1/auth/oauth/linuxdo/callback";

@@ -41,7 +41,7 @@ async fn context(b: Binding) -> (Binding, Jar, String) {
     let query = format!("code=mock-exchange-only&state={state}");
     (b, jar, query)
 }
-async fn callback(b: &Binding, query: &str, jar: &Jar, tls: bool) -> Reply {
+pub(super) async fn callback(b: &Binding, query: &str, jar: &Jar, tls: bool) -> Reply {
     let mut req = Request::get(format!("{API}?{query}"));
     for (name, value) in jar {
         req = req.header("cookie", format!("{name}=\"{}\"", B64.encode(value)));
@@ -62,7 +62,7 @@ async fn callback(b: &Binding, query: &str, jar: &Jar, tls: bool) -> Reply {
         body: body.collect().await.unwrap().to_bytes().to_vec(),
     }
 }
-fn cleanup(reply: &Reply, tls: bool) {
+pub(super) fn cleanup(reply: &Reply, tls: bool) {
     let cleared = cookies(reply, tls);
     assert_eq!(cleared.len(), 6);
     for name in [
