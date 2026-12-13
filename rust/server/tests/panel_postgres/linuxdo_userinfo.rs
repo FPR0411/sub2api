@@ -15,6 +15,8 @@ fn userinfo_requires_an_explicit_local_token_mock() {
 }
 
 use super::*;
+#[path = "linuxdo_pending.rs"]
+mod issuance;
 use tokio::time::{Duration, timeout};
 const ERROR: &str = "userinfo_failed&error_message=failed+to+fetch+user+info";
 

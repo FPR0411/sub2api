@@ -19,8 +19,19 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ring::hmac;
 use std::{borrow::Cow, sync::Arc};
+use sub2api_store::LocalStore;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
+#[path = "linuxdo_pending.rs"]
+mod pending;
+
+struct Flow<'a> {
+    pkce: bool,
+    secret: &'a str,
+    mock: Option<(&'a MockExchange, &'a str)>,
+    fixture: Option<&'a LocalStore>,
+    secure: bool,
+}
 
 const STATE: &str = "linuxdo_oauth_state";
 const VERIFIER: &str = "linuxdo_oauth_verifier";
@@ -108,26 +119,21 @@ fn signed_id(signed: &str, secret: &str) -> Option<i64> {
     hmac::verify(&key, payload.as_bytes(), &B64.decode(mac).ok()?).ok()?;
     Some(id)
 }
-async fn validate(
-    headers: &HeaderMap,
-    state: &str,
-    pkce: bool,
-    secret: &str,
-    mock: Option<(&MockExchange, &str)>,
-    code: &str,
-) -> Response {
+async fn validate(headers: &HeaderMap, state: &str, flow: &Flow<'_>, code: &str) -> Response {
     if !cookie(headers, STATE)
         .is_some_and(|v| nonce(&v) && bool::from(v.as_bytes().ct_eq(state.as_bytes())))
     {
         return redirect("invalid_state", "invalid oauth state", "");
     }
-    if !cookie(headers, "oauth_pending_browser_session").is_some_and(|v| nonce(&v)) {
+    let Some(browser) = cookie(headers, "oauth_pending_browser_session").filter(|v| nonce(v))
+    else {
         return redirect(
             "missing_browser_session",
             "missing oauth browser session",
             "",
         );
-    }
+    };
+    let pkce = flow.pkce;
     let verifier = if pkce {
         cookie(headers, VERIFIER)
     } else {
@@ -149,14 +155,13 @@ async fn validate(
     }
     // Check the signed target before any exchange, never fall back to login
     // when a binding cookie is present and the intent has changed.
-    if !binding
-        || cookie(headers, TARGET)
-            .and_then(|v| signed_id(&v, secret))
-            .is_none()
-    {
+    let Some(target) = cookie(headers, TARGET)
+        .filter(|_| binding)
+        .and_then(|v| signed_id(&v, flow.secret))
+    else {
         return redirect("invalid_state", "invalid oauth bind target", "");
-    }
-    let Some((mock, callback)) = mock else {
+    };
+    let Some((mock, callback)) = flow.mock else {
         return failure(
             StatusCode::NOT_IMPLEMENTED,
             "LINUXDO_EXCHANGE_UNSUPPORTED",
@@ -167,7 +172,14 @@ async fn validate(
         .exchange(code, verifier.as_ref().map(|v| v.as_str()), callback)
         .await
     {
-        Ok(Some(_claims)) => failure(
+        Ok(Some(claims)) if flow.fixture.is_some() => {
+            let Some(response) = pending::issue(flow, headers, target, &browser, &claims).await
+            else {
+                return redirect("session_error", "failed to continue oauth bind", "");
+            };
+            response
+        }
+        Ok(Some(_)) => failure(
             StatusCode::NOT_IMPLEMENTED,
             "LINUXDO_PENDING_UNSUPPORTED",
             "LinuxDo pending sessions are not yet supported",
@@ -235,13 +247,8 @@ fn provider_error(error: &str, description: &str, code: &str, state: &str) -> Re
     )
 }
 
-async fn handle(
-    request: Request,
-    pkce: bool,
-    secret: &str,
-    mock: Option<(&MockExchange, &str)>,
-) -> Response {
-    let secure = bind_cookie::secure(&request);
+async fn handle(request: Request, flow: Flow<'_>) -> Response {
+    let secure = flow.secure;
     let (parts, _) = request.into_parts();
     let query = parts.uri.query().unwrap_or_default();
     if query.len() > 16384 {
@@ -272,7 +279,7 @@ async fn handle(
     {
         return redirect("missing_params", "missing code/state", "");
     }
-    let mut response = validate(&parts.headers, state, pkce, secret, mock, code).await;
+    let mut response = validate(&parts.headers, state, &flow, code).await;
     // Go schedules these six deletions after code/state are present. Attach
     // them before committing the response, including on validation failure.
     for name in [STATE, VERIFIER, "linuxdo_oauth_redirect", INTENT, TARGET] {
@@ -302,13 +309,15 @@ pub(crate) async fn callback(State(state): State<Arc<AppState>>, request: Reques
         Ok(client) => client,
         Err(error) => return error,
     };
-    let mut response = handle(
-        request,
-        state.config.linuxdo_connect.use_pkce,
-        config.jwt_secret.trim(),
-        mock.map(|m| (m, client.callback.as_str())),
-    )
-    .await;
+    let provider = &state.config.linuxdo_connect;
+    let flow = Flow {
+        pkce: provider.use_pkce,
+        secret: config.jwt_secret.trim(),
+        mock: mock.map(|m| (m, client.callback.as_str())),
+        fixture: provider.local_pending_fixture.then_some(&panel.store),
+        secure: bind_cookie::secure(&request),
+    };
+    let mut response = handle(request, flow).await;
     let headers = response.headers_mut();
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));

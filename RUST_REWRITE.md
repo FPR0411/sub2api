@@ -256,11 +256,15 @@ Default callbacks still make no request. An explicit local mock can exercise the
 
 ### Closed slice — P3.22m LinuxDo mock userinfo and subject mapping
 
-An explicit second opt-in permits a same-origin GET after token exchange. Both operations share a single deadline and permit. Default Go subject and profile paths map to an allowlist of claims; only the provider subject supplies the synthetic address. Tests verify that two different subjects with the same provider email remain distinct. No mock identity is authenticated for a real installation. Claims are dropped at the pending-session boundary.
+An explicit second opt-in permits a same-origin GET after token exchange. Both operations share a single deadline and permit. Default Go subject and profile paths map to an allowlist of claims; only the provider subject supplies the synthetic address. Tests verify that two different subjects with the same provider email remain distinct. No mock identity is authenticated for a real installation. With ordinary runtime JSON, claims are dropped at the pending-session boundary.
 
-### Next slice — P3.22n isolated LinuxDo pending-session creation
+### Closed slice — P3.22n isolated LinuxDo pending-session creation
 
-Compare `backend/internal/handler/auth_linuxdo_oauth.go:275-298`, `backend/internal/handler/auth_oauth_pending_flow.go:234-270` and `backend/internal/service/auth_pending_identity_service.go:203-239`. Exercise session creation only against a positively identified disposable PostgreSQL fixture. Do not allow mock credentials to create usable pending identities in existing installations. Verify the signed active target, expiry, browser binding, local return path, claim allowlist, session cookie timing, collision and rollback behavior. Keep issuance separate from adoption, final binding and login.
+Only the in-process Rust fixture can opt into this write. The store confirms the disposable database and active synthetic target inside the transaction, locks that target and checks for a prior session on the same browser key. Only a confirmed commit issues the Go-shaped cookie. The tests cover lock failure, collision rollback, concurrent requests, logout and replay of the retained pair. No permanent identity, login, entitlement or adoption decision is created. This is not end-to-end replay protection or a production OAuth callback.
+
+### Next slice — P3.22o pending exchange request and session validation
+
+Compare `backend/internal/server/routes/auth.go:121-125`, `backend/internal/handler/auth_oauth_pending_flow.go:1898-1951` and `backend/internal/service/auth_pending_identity_service.go:312-345,422-441`. Add the bounded `POST /api/v1/auth/oauth/pending/exchange` request, rate limiting, adoption-input checks, both scoped cookies, status precedence, expiry and browser validation. Do not expose upstream tokens, mutate or consume sessions during validation. Fail explicitly for unimplemented completion states. Keep adoption, identity conflict handling and final binding in separate transactions/slices as required by the Go contract.
 
 ## Delivery gates
 

@@ -1,7 +1,9 @@
 //! Internal bounded avatar/auth-identity records, never public serialization.
 mod email_binding;
 mod first_bind;
+mod pending_linuxdo;
 mod pending_logout;
+pub use pending_linuxdo::PendingLinuxDoFixture;
 mod sessions;
 pub use sessions::{SessionAudit, SessionEvent};
 mod unbind;

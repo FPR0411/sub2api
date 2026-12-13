@@ -713,3 +713,28 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 149 passed outside opt-in suites
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## LinuxDo pending issuance in a disposable database — P3.22n
+
+`rust/server/src/lib.rs` unchanged from `3ebbd6de87925a5bd165d7f43dd90d5c22267761`; 52/743 mounted. Baseline `backend/internal/handler/auth_linuxdo_oauth.go:198-204,275-298,1020-1030`, `backend/internal/handler/auth_oauth_pending_flow.go:30-40,143-154,200-209,218-270`, `backend/internal/service/auth_pending_identity_service.go:37,203-239,529-538`. No migration or real provider call.
+
+* `local_pending_fixture` is an in-memory Rust field skipped by Serde. Runtime JSON rejects the field; enabling both JSON mocks alone still stops at 501. The fixture needs explicit local database tests, both mocks and the exact disposable panel DSN. The write transaction checks the database name, role, numeric server address, port, migration count, recovery state and the active undeleted synthetic target. The signed target is checked before provider I/O. This is not permission for a mock provider to write identities in an existing installation.
+* `identity_write` holds the target row with a 500 ms lock timeout. A fresh READ COMMITTED statement rejects reuse of a retained target/browser pair, including after logout. Concurrent callbacks had one winner. This stricter fixture guard does not prove provider-code uniqueness or prevent replay with replaced state/browser data or after row removal. A new authorization with a new browser key can succeed. A duplicate session token rolled back without replacing the winner, then another insert succeeded. Unknown commit outcomes cannot issue a cookie. No disconnect during COMMIT was simulated.
+* The resulting row contains the synthetic subject address, mapped claims, browser key, validated local redirect (unsafe input falls back to `/dashboard`), completion redirect and optional promo code. Expiry is 15 minutes from the insert statement timestamp. Password, completion and verification fields remain unset. The store rejects extra, nested and missing claim keys; it does not accept a raw upstream profile. The cookie uses a fresh 24-byte random value, lowercase hex in PostgreSQL, raw base64url of the hex text on the wire, a 600 s lifetime, OAuth path, HttpOnly, SameSite=Lax and conditional Secure. The successful response redirects to `/auth/linuxdo/callback` and clears six transient cookies. Errors use `session_error` without disclosing database details. User row version and permanent identity count were unchanged.
+* `GO111MODULE=off GOPROXY=off go run target/p322n-go.go` extracted the baseline random-token, codec and cookie functions and TTL constants with an `httptest` writer in place of Gin. Both secure modes matched the cookie checks, hex and encoded lengths and separate expiry constants. This is a helper comparison, not a browser or Go server run. The disposable database had zero pending rows before and after. An aggregate check found 15 older synthetic panel users predating this run; none was removed.
+
+Local commands (`SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`):
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --include-ignored --test-threads=1 userinfo::issuance::  # first RED: 4 failures; GREEN: 7 passed after implementation
+cargo test -p sub2api-server --offline --locked --test panel_postgres issuance:: -- --include-ignored --test-threads=1  # expanded RED after correcting snapshot tuple labels: 6 failures, pre-existing signature/provider denial passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 issuance::session_token_collision issuance::store_refuses  # collision passed; RED: direct caller could store 3 invalid claim shapes
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --include-ignored --test-threads=1 callback::exchange::userinfo::issuance::  # 9 passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo fmt --all --check  # passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 linuxdo_exchange::userinfo::tests email_binding::linuxdo_start:: email_binding::bind_cookie:: email_binding::identity_start::  # 66 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 160 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 150 passed outside opt-in suites
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

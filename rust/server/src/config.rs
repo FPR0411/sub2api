@@ -32,6 +32,9 @@ pub struct LinuxDoConnect {
     pub use_pkce: bool,
     pub local_token_mock: Option<MockTokenAuth>,
     pub local_userinfo_mock: bool,
+    /// In-process fixture switch only. A runtime JSON file cannot enable writes.
+    #[serde(skip)]
+    pub local_pending_fixture: bool,
 }
 const LINUXDO_AUTHORIZE: &str = "https://connect.linux.do/oauth2/authorize";
 impl Default for LinuxDoConnect {
@@ -42,6 +45,7 @@ impl Default for LinuxDoConnect {
             use_pkce: false,
             local_token_mock: None,
             local_userinfo_mock: false,
+            local_pending_fixture: false,
         }
     }
 }
@@ -205,6 +209,21 @@ impl RuntimeConfig {
         sub2api_store::validate_timezone_text(&self.timezone)
             .map_err(|_| ConfigError("invalid server timezone text"))?;
         self.linuxdo_connect.validate()?;
+        if self.linuxdo_connect.local_pending_fixture {
+            const FIXTURE_DSN: &str =
+                "host=127.0.0.1 port=55432 user=postgres dbname=sub2api_rust_panel_test";
+            if !self.linuxdo_connect.local_userinfo_mock
+                || std::env::var("SUB2API_LOCAL_DB_TESTS").as_deref() != Ok("1")
+                || self
+                    .panel
+                    .as_ref()
+                    .is_none_or(|p| p.database_url != FIXTURE_DSN)
+            {
+                return Err(ConfigError(
+                    "LinuxDo pending fixture requires the disposable panel test database",
+                ));
+            }
+        }
         if let Some(panel) = &self.panel {
             if !self.listen.ip().is_loopback() {
                 return Err(ConfigError("experimental panel listener must be loopback"));
