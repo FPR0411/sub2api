@@ -306,9 +306,13 @@ The same login transaction now accepts either or both profile flags, including a
 
 The pending fixture can return two read-only Vue steps for an unlinked subject. A unique eligible compatibility match suggests an account; verification or forced email with no match requests creation. Ambiguous matches stop at the callback. Choice receipts cannot authorize login or binding, even when a target exists and both adoption flags are submitted. A browser-scoped transaction lock covers duplicate login callbacks without a user to lock. No route count change: 55/743 mounted, 3 focused matches and 52 partial.
 
-### Next slice — P3.23g Pending OAuth email verification and existing-account transition
+### Closed slice — P3.23g Pending verification: existing synthetic mailbox
 
-Start with `POST /api/v1/auth/oauth/pending/send-verify-code` (`backend/internal/server/routes/auth.go:127-131`, `backend/internal/handler/auth_oauth_pending_flow.go:565-618,1572-1622`). Compare Vue's raw status response and Go's success envelope. Enforce body, rate, captcha and browser checks before changing a synthetic choice. Test the case in which the submitted email already exists: recheck under lock, update the choice and its receipt together from the caller's perspective, do not send mail or treat the target as proof. Keep real delivery disabled. Handle new-address delivery with local mail capture separately, then proof, registration, invitation and direct signup. Live providers, distributed sessions and browser acceptance remain open.
+`POST /api/v1/auth/oauth/pending/send-verify-code` checks rate, JSON, CAPTCHA settings, browser and registration context. Only the issuing LinuxDo fixture can select an existing account. A locked transition preserves the original deadline and publishes a new choice-only receipt after commit. This returns Go's top-level pending status, not a countdown or proof. The following exchange uses the normal envelope and checks the selected account version. 56/743 patterns mounted (3 focused matches, 53 partial, 687 unregistered).
+
+### Next slice — P3.23h Pending verification: local delivery to a new synthetic mailbox
+
+Compare `backend/internal/service/auth_oauth_email_flow.go:31-58` with the registration quota and verification code paths. Reuse the browser and intent gates, check reserved domains and quota, and use only isolated loopback capture. No ordinary registration switch or outbound provider. Test mock acceptance, cooldown, failures and races with a newly existing address; verify the normal success envelope with countdown, not a pending status. Do not hold DB locks over SMTP. Then address proof, registration, invitation, bind-login and direct signup separately. Browser behavior is still unverified.
 
 ## Delivery gates
 

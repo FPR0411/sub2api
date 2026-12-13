@@ -338,3 +338,6 @@ async fn conflict_appearing_after_issuance_invalidates_the_choice() {
     clean(b, &jar).await;
     denied(&invalid, 404, "PENDING_AUTH_SESSION_NOT_FOUND");
 }
+
+#[path = "pending_verify.rs"]
+mod pending_verify;

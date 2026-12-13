@@ -10,6 +10,8 @@ pub enum PendingExchange {
     Expired,
     BrowserMismatch,
     InvalidCompletion,
+    InvalidRegistration,
+    RegistrationContext,
     Suggestion {
         redirect: String,
         display_name: String,
@@ -37,6 +39,26 @@ impl LocalStore {
         browser: &str,
         request_suggestion: bool,
     ) -> Result<PendingExchange, RegistrationError> {
+        self.pending_context(token, browser, request_suggestion, false)
+            .await
+    }
+
+    /// Session and intent only. This never searches for the submitted address.
+    pub async fn inspect_pending_registration(
+        &self,
+        token: &str,
+        browser: &str,
+    ) -> Result<PendingExchange, RegistrationError> {
+        self.pending_context(token, browser, false, true).await
+    }
+
+    async fn pending_context(
+        &self,
+        token: &str,
+        browser: &str,
+        request_suggestion: bool,
+        registration: bool,
+    ) -> Result<PendingExchange, RegistrationError> {
         let token = token.trim();
         let browser = browser.trim();
         if token.is_empty() || token.len() > 4096 || token.contains('\0') {
@@ -49,7 +71,13 @@ impl LocalStore {
             let row = tx
                 .query_opt(
                     include_str!("pending_exchange.sql"),
-                    &[&token, &browser, &GO_SPACE, &request_suggestion],
+                    &[
+                        &token,
+                        &browser,
+                        &GO_SPACE,
+                        &request_suggestion,
+                        &registration,
+                    ],
                 )
                 .await
                 .map_err(database_error)?;
@@ -60,6 +88,8 @@ impl LocalStore {
                 "consumed" => PendingExchange::Consumed,
                 "expired" => PendingExchange::Expired,
                 "mismatch" => PendingExchange::BrowserMismatch,
+                "registration" => PendingExchange::RegistrationContext,
+                "invalid_registration" => PendingExchange::InvalidRegistration,
                 "invalid" => PendingExchange::InvalidCompletion,
                 "candidate" => {
                     let redirect: Option<String> = row.try_get(1).map_err(database_error)?;

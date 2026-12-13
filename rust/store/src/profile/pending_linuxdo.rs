@@ -196,7 +196,7 @@ impl LocalStore {
 
 // A short-lived in-memory receipt, never a browser credential. PostgreSQL xmin
 // is a conservative row-change detector, not an identity or a durable version.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct LinuxDoFixtureReceipt {
     authority: Authority,
     session: i64,
@@ -206,7 +206,7 @@ pub struct LinuxDoFixtureReceipt {
 
 // Only a signed binding can bind, and only a pinned identity can log in.
 // In particular a compatibility suggestion may have a target but neither right.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Authority {
     Binding {
         target: i64,

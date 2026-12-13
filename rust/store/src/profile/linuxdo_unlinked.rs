@@ -12,11 +12,13 @@ pub(super) struct Stamp {
     candidate: Option<(i64, i64)>,
     verify: bool,
     force: bool,
+    submitted: bool,
 }
 
 impl Stamp {
-    fn read(row: &Row) -> Result<Self, tokio_postgres::Error> {
+    fn read(row: &Row, submitted: bool) -> Result<Self, tokio_postgres::Error> {
         Ok(Self {
+            submitted,
             candidate: row
                 .try_get::<_, Option<i64>>("id")?
                 .zip(row.try_get("version")?),
@@ -35,12 +37,13 @@ impl Stamp {
     ) -> Value {
         let mut fields = json!({
             "redirect": redirect, "adoption_required": true, "create_account_allowed": true,
-            "existing_account_email": email, "existing_account_bindable": self.candidate.is_some(),
+            "existing_account_email": if self.submitted {""} else {email},
+            "existing_account_bindable": self.candidate.is_some(),
         });
         if let Some(value) = compat {
             fields["compat_email"] = value.into();
         }
-        if self.candidate.is_some() {
+        if self.candidate.is_some() && !self.submitted {
             fields["step"] = "choose_account_action_required".into();
             fields["choice_reason"] = "compat_email_match".into();
             fields["email"] = email.into();
@@ -56,6 +59,9 @@ impl Stamp {
                 "force_email_on_signup"
             }
             .into();
+        }
+        if self.submitted {
+            submitted_choice(&mut fields, email);
         }
         fields
     }
@@ -84,7 +90,10 @@ pub(super) async fn suggest(
         }
     }
     let rows = tx
-        .query(CONTEXT, &[&None::<i64>, &"", &"", &0i64, &subject, &compat])
+        .query(
+            CONTEXT,
+            &[&None::<i64>, &"", &"", &0i64, &subject, &compat, &false],
+        )
         .await
         .map_err(read_error)?;
     let row = rows.first().ok_or(ProfileError::Missing)?;
@@ -96,7 +105,7 @@ pub(super) async fn suggest(
     if rows.len() != 1 {
         return Err(ProfileError::AmbiguousEmail);
     }
-    let stamp = Stamp::read(row).map_err(read_error)?;
+    let stamp = Stamp::read(row, false).map_err(read_error)?;
     let resolved = if stamp.candidate.is_some() {
         row.try_get::<_, Option<String>>("email")
             .map_err(read_error)?
@@ -136,6 +145,7 @@ pub(super) async fn inspect(
                 &receipt.session_version,
                 &"",
                 &None::<&str>,
+                &expected.submitted,
             ],
         )
         .await
@@ -151,7 +161,9 @@ pub(super) async fn inspect(
         "ok" => {}
         _ => return Ok(NotFound),
     }
-    if !receipt.live() || expected != Stamp::read(row).map_err(database_error)? {
+    if !receipt.live()
+        || expected != Stamp::read(row, expected.submitted).map_err(database_error)?
+    {
         return Ok(NotFound);
     }
     let email: Option<&str> = row.try_get("email").map_err(database_error)?;
@@ -176,3 +188,15 @@ pub(super) async fn inspect(
         avatar: avatar.into(),
     })
 }
+
+// Preserve the original creation reason, compatibility hint and empty
+// existing_account_email, just as Go merges rather than replaces this page.
+fn submitted_choice(fields: &mut Value, email: &str) {
+    fields["step"] = "choose_account_action_required".into();
+    fields["existing_account_bindable"] = true.into();
+    fields["email"] = email.into();
+    fields["resolved_email"] = email.into();
+}
+
+#[path = "linuxdo_select.rs"]
+mod select;

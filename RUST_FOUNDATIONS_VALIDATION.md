@@ -994,3 +994,25 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 154 passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Pending OAuth verification: existing synthetic account — P3.23g
+
+Parent `96e83e4a4515feaca3e9cd3fd598afa90176065d`. One new partial pattern, `POST /api/v1/auth/oauth/pending/send-verify-code`. Comparing the Axum method/path sets and excluding `/readyz` and the static DELETE email alias of `{provider}` gives 55 -> 56 of 743. No schema, manifest, runtime configuration or Go/Vue changes.
+
+* Go `aa5d53fe81509314f371d53e3b3aa6495ac88b00`, `backend/internal/server/routes/auth.go:127-131`, `backend/internal/handler/auth_oauth_pending_flow.go:81-88,299-316,369-384,565-617,695-721,760-781,1447-1476,1533-1612`. `GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local go run target/p323g.go`: 36 assertions on extracted registration guards, completion merging, normalization, suggestions, raw status and token eligibility, with in-memory session and error substitutes. Both creation reasons, with/without compatibility hint. Not the Go server. `frontend/src/api/auth.ts:247,480-488` types the response, but a form expecting `countdown` is not evidence that a browser handles raw status correctly. No browser run.
+* Five requests/minute per direct peer per process. Body limited to 16 KiB/2 seconds; common ASCII email subset, ignored token fields still type-checked, CAPTCHA providers fail closed. Pending continuations do not use the ordinary password registration gate. Only browser cookies identify the pending session. A submitted address must match a unique active synthetic user. Repeated or competing selection cannot retarget a winner; a matching address never proves control. New addresses still stop at 501.
+* The disposable fixture locks the original pending row and rechecks the choice, candidate and policies. It changes only the target, resolved address, completion fields and update time. The cached successor pins the new pending row and candidate versions without extending the original lifetime. No mail, verification flags, identity, decision, grant, login, token or consumption. An uncertain commit cannot authorize the original receipt against an updated row. Tests include lock timeout, retry, competing requests, normalized ambiguity, mismatched browser, foreign instance, logout, expiry, stale candidate, unsafe avatar and policy size.
+* `SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`. Before and after: PostgreSQL 16.16 `127.0.0.1:55432/sub2api_rust_panel_test`, 306 migrations, 15 prior synthetic users, zero pending sessions, adoption decisions or matching LinuxDo identities. Counts overlap.
+
+```text
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 unlinked::pending_verify::
+# RED: 6 failures (unmounted 404, no pending cookies); GREEN: 6 passed.
+# Expanded RED: 9 passed, 1 failed (oversized policy 404 instead of 503); GREEN: 10 passed.
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 linuxdo_exchange::userinfo::tests email_binding:: first_bind refresh::  # 219 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 269 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 154 passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

@@ -171,6 +171,10 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
             post(auth_http::pending_exchange::exchange),
         )
         .route(
+            "/api/v1/auth/oauth/pending/send-verify-code",
+            post(auth_http::pending_verify::send),
+        )
+        .route(
             "/api/v1/auth/oauth/linuxdo/start",
             get(panel::linuxdo_start::login).post(panel::linuxdo_start::login),
         )

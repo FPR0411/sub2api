@@ -2,6 +2,7 @@
 //! This transport is experimental: auth state is process-local.
 pub(super) mod email_binding;
 pub(super) mod pending_exchange;
+pub(super) mod pending_verify;
 
 use crate::{
     AppState,

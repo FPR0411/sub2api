@@ -95,6 +95,23 @@ impl MockExchange {
             .map(|(r, _)| *r)
             .filter(|r| r.live())
     }
+    // A committed choice replaces exactly the issuing receipt, never its
+    // capacity permit or deadline. No cache lock is held over a database await.
+    pub(crate) fn advance_choice(
+        &self,
+        token: &str,
+        previous: LinuxDoFixtureReceipt,
+        next: LinuxDoFixtureReceipt,
+    ) -> Option<()> {
+        let key: [u8; 32] = Sha256::digest(token).into();
+        let mut receipts = self.receipts.lock().ok()?;
+        let (current, _) = receipts.get_mut(&key)?;
+        if *current != previous || !next.live() {
+            return None;
+        }
+        *current = next;
+        Some(())
+    }
     pub(crate) fn forget(&self, token: &str) {
         let key: [u8; 32] = Sha256::digest(token).into();
         if let Ok(mut receipts) = self.receipts.lock() {

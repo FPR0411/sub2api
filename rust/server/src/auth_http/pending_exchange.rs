@@ -65,7 +65,11 @@ fn suggestion(redirect: &str, display_name: &str, avatar: &str) -> Option<Respon
     payload["adoption_required"] = true.into();
     Some(super::success(payload))
 }
-fn projection(redirect: &str, display_name: &str, avatar: &str) -> Option<serde_json::Value> {
+pub(super) fn projection(
+    redirect: &str,
+    display_name: &str,
+    avatar: &str,
+) -> Option<serde_json::Value> {
     if !crate::profile::local_return_path(redirect)
         || redirect.contains("://")
         || redirect.chars().any(char::is_control)
@@ -91,7 +95,7 @@ fn projection(redirect: &str, display_name: &str, avatar: &str) -> Option<serde_
     Some(payload)
 }
 
-fn unsupported() -> Response {
+pub(super) fn unsupported() -> Response {
     failure(
         StatusCode::NOT_IMPLEMENTED,
         "PENDING_AUTH_COMPLETION_UNSUPPORTED",
@@ -99,7 +103,7 @@ fn unsupported() -> Response {
     )
 }
 
-fn outcome(status: PendingExchange) -> Response {
+pub(super) fn outcome(status: PendingExchange) -> Response {
     use PendingExchange::*;
     let (code, reason, message) = match status {
         NotFound => (
@@ -121,6 +125,11 @@ fn outcome(status: PendingExchange) -> Response {
             StatusCode::UNAUTHORIZED,
             "PENDING_AUTH_SESSION_EXPIRED",
             "pending auth session has expired",
+        ),
+        InvalidRegistration => (
+            StatusCode::BAD_REQUEST,
+            "PENDING_AUTH_SESSION_INVALID",
+            "pending auth registration context is invalid",
         ),
         InvalidCompletion => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -164,7 +173,7 @@ fn outcome(status: PendingExchange) -> Response {
             "Backend mode is active. Only admin login is allowed.",
         ),
         Unavailable => return unavailable(),
-        LoginEligible | Unsupported => return unsupported(),
+        RegistrationContext | LoginEligible | Unsupported => return unsupported(),
     };
     failure(code, reason, message)
 }

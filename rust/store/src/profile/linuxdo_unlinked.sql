@@ -9,18 +9,19 @@ WITH checked AS MATERIALIZED (
         WHEN s.xmin::text::bigint <> $4 OR s.intent <> 'login'
           OR s.provider_type <> 'linuxdo' OR s.provider_key <> 'linuxdo' THEN 'changed'
         ELSE 'check'
-    END AS state, s.provider_subject, s.upstream_identity_claims, s.redirect_to
+    END AS state, s.provider_subject, s.upstream_identity_claims, s.redirect_to, s.resolved_email
     FROM public.pending_auth_sessions s WHERE s.id=$1 AND s.session_token=$2
 ), source AS MATERIALIZED (
     SELECT 'check' AS state, $5::text AS subject, $6::text AS compat,
-           NULL::text AS redirect, NULL::text AS display_name, NULL::text AS avatar
+           NULL::text AS redirect, NULL::text AS display_name, NULL::text AS avatar, NULL::text AS submitted
     WHERE $1::bigint IS NULL
     UNION ALL
     SELECT state, provider_subject,
            CASE WHEN state='check' THEN upstream_identity_claims->>'compat_email' END,
            CASE WHEN state='check' THEN redirect_to END,
            CASE WHEN state='check' THEN upstream_identity_claims->>'suggested_display_name' END,
-           CASE WHEN state='check' THEN upstream_identity_claims->>'suggested_avatar_url' END
+           CASE WHEN state='check' THEN upstream_identity_claims->>'suggested_avatar_url' END,
+           CASE WHEN state='check' AND $7::boolean THEN resolved_email END
     FROM checked
 )
 SELECT CASE
@@ -44,8 +45,7 @@ LEFT JOIN LATERAL (
     SELECT id, xmin::text::bigint AS version,
            CASE WHEN email ~ '^rust-panel-[0-9]+-[0-9]+-[0-9]+@example[.]invalid$'
                      AND status='active' THEN email END AS email
-    FROM public.users WHERE deleted_at IS NULL AND src.compat IS NOT NULL
-        AND lower(trim(email))=lower(src.compat)
+    FROM public.users WHERE deleted_at IS NULL AND lower(trim(email))=lower(coalesce(src.submitted,src.compat))
     LIMIT 2
 ) candidate ON true
 WHERE current_database()='sub2api_rust_panel_test' AND current_user='postgres'
