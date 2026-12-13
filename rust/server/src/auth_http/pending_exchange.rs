@@ -8,7 +8,9 @@ use axum::{
     response::Response,
 };
 use std::sync::Arc;
-use sub2api_store::profile::{LinuxDoFixtureChoice, PendingExchange, linuxdo_avatar_allowed};
+use sub2api_store::profile::{
+    LinuxDoFixtureChoice, LinuxDoFixtureReceipt, PendingExchange, linuxdo_avatar_allowed,
+};
 
 // Go checks the type of *every* occurrence of a recognized field. Parsing
 // through Value first could hide an invalid value behind a later valid one.
@@ -125,7 +127,19 @@ fn outcome(status: PendingExchange) -> Response {
         } => {
             return suggestion(&redirect, &display_name, &avatar).unwrap_or_else(unsupported);
         }
-        Unsupported => return unsupported(),
+        LoginUserNotFound => (StatusCode::NOT_FOUND, "USER_NOT_FOUND", "user not found"),
+        LoginInactive => (
+            StatusCode::FORBIDDEN,
+            "USER_NOT_ACTIVE",
+            "user is not active",
+        ),
+        LoginAdminOnly => (
+            StatusCode::FORBIDDEN,
+            "BACKEND_MODE_ADMIN_ONLY",
+            "Backend mode is active. Only admin login is allowed.",
+        ),
+        Unavailable => return unavailable(),
+        LoginEligible | Unsupported => return unsupported(),
     };
     failure(code, reason, message)
 }
@@ -137,10 +151,10 @@ async fn confirm(
     token: &str,
     browser: &str,
     mock: &MockExchange,
+    receipt: LinuxDoFixtureReceipt,
     choice: LinuxDoFixtureChoice,
     secure: bool,
 ) -> Option<Response> {
-    let receipt = mock.receipt(token)?;
     let checked = panel
         .store
         .inspect_pending_exchange(token, browser, true)
@@ -188,41 +202,51 @@ async fn preflight(
     let secure = bind_cookie::secure(&request);
     let (parts, body) = request.into_parts();
     let choice = decision(&bounded_body(body).await?)?;
-    let request_suggestion = choice.avatar.is_none() && choice.display_name.is_none();
-    let status = match oauth_logout::pending_session(&parts.headers) {
-        None => Ok(PendingExchange::NotFound),
-        Some(token) => match oauth_logout::pending_browser(&parts.headers) {
-            None => Ok(PendingExchange::BrowserMismatch),
-            Some(browser) => {
-                if let (Some(adopt_name), Some(adopt_avatar), Some(mock)) =
-                    (choice.display_name, choice.avatar, fixture)
-                {
-                    let edits = LinuxDoFixtureChoice {
-                        adopt_name,
-                        adopt_avatar,
-                    };
-                    if let Some(result) =
-                        confirm(panel, &token, &browser, mock, edits, secure).await
-                    {
-                        return Ok(result);
-                    }
-                }
-                panel
-                    .store
-                    .inspect_pending_exchange(&token, &browser, request_suggestion)
-                    .await
+    let deny = |status| {
+        let mut response = outcome(status);
+        oauth_logout::clear_pending(&mut response, secure);
+        response
+    };
+    let Some(token) = oauth_logout::pending_session(&parts.headers) else {
+        return Ok(deny(PendingExchange::NotFound));
+    };
+    let Some(browser) = oauth_logout::pending_browser(&parts.headers) else {
+        return Ok(deny(PendingExchange::BrowserMismatch));
+    };
+    let issued = fixture.and_then(|mock| mock.receipt(&token).map(|r| (mock, r)));
+    // Dispatch by the original receipt before handling any adoption choices.
+    // A login must never fall back to binding after a persisted intent change.
+    let status = if let Some((_, receipt)) = issued.filter(|(_, r)| r.is_login()) {
+        panel
+            .store
+            .inspect_linuxdo_login(receipt, &token, &browser)
+            .await
+    } else {
+        if let (Some(adopt_name), Some(adopt_avatar), Some((mock, receipt))) =
+            (choice.display_name, choice.avatar, issued)
+        {
+            let edits = LinuxDoFixtureChoice {
+                adopt_name,
+                adopt_avatar,
+            };
+            if let Some(result) =
+                confirm(panel, &token, &browser, mock, receipt, edits, secure).await
+            {
+                return Ok(result);
             }
-        },
-    };
-    let mut response = match status {
-        Ok(status @ (PendingExchange::Unsupported | PendingExchange::Suggestion { .. })) => {
-            return Ok(outcome(status));
         }
-        Ok(status) => outcome(status),
-        Err(_) => unavailable(),
+        let request_suggestion = choice.avatar.is_none() && choice.display_name.is_none();
+        panel
+            .store
+            .inspect_pending_exchange(&token, &browser, request_suggestion)
+            .await
     };
-    oauth_logout::clear_pending(&mut response, secure);
-    Ok(response)
+    Ok(match status.unwrap_or(PendingExchange::Unavailable) {
+        status @ (PendingExchange::Unsupported
+        | PendingExchange::LoginEligible
+        | PendingExchange::Suggestion { .. }) => outcome(status),
+        other => deny(other),
+    })
 }
 
 pub(crate) async fn exchange(State(state): State<Arc<AppState>>, request: Request) -> Response {

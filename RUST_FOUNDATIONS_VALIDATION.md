@@ -907,3 +907,24 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 150 passed outside opt-in suites
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Existing LinuxDo login: read-only eligibility and denials — P3.23c
+
+Parent `6db33f9e535bdc0006bc1c1ec626efbe42dc5b23`. No route or schema changes. Still 55/743 mounted (three focused matches, 52 partial). The following applies only to live existing-owner login receipts on the issuing in-process fixture. Completing a login, granting privileges or issuing credentials is not part of the read.
+
+* Go baseline `aa5d53fe81509314f371d53e3b3aa6495ac88b00`: `backend/internal/handler/auth_oauth_pending_flow.go:318-367,1392-1445,1896-2066`, `auth_handler.go:102-110,149-157`, `backend/internal/service/user.go:74-80`, `backend/internal/server/middleware/backend_mode_guard.go:73`. The pending route is allowed through backend-mode middleware; the handler rechecks the actual user. `frontend/src/views/auth/LinuxDoCallbackView.vue:784-821` requests exchange before adoption or finalization. No browser run. `GO111MODULE=off GOPROXY=off go run target/p323c.go` ran 27 checks using extracted Go helpers with in-memory settings and identity-query adapters, not a full Go service.
+* A single PostgreSQL read-only statement returns one status, not a profile, secret or raw JSON. Consumed, expired and mismatched sessions retain their 401 outcomes. The receipt pins the original redirect-only login row. The current account must exist (404), be exactly active (403), and be an admin if backend mode is enabled (403). A mode setting over 16 KiB fails closed (503). Stale original session, user or identity versions, removal, replacement or reassignment are intentionally stricter than Go: return `404 PENDING_AUTH_SESSION_NOT_FOUND` rather than falling back to another flow. Denials clear only the two pending cookies. A different router has no receipt and performs only the generic checks. Even a positive eligibility result returns `501 PENDING_AUTH_COMPLETION_UNSUPPORTED` and preserves the cookies pending a separate completion transaction.
+* Real HTTP router tests with synthetic loopback data include simultaneous choices, backend-mode changes, demotion, padded or disabled status, deletion, identity changes, session edits, completion-code and session expiry, held row locks and concurrent logout. Direct store checks distinguish eligible from unsupported, wrong token and wrong browser. No session consumption by preflight, profile adoption, grants, token issuance or external provider request.
+* Opt-in `SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`. Before and after serial PostgreSQL 16.16 suites: `sub2api_rust_panel_test`, `127.0.0.1:55432`, 306 migrations, 15 prior synthetic users and zero pending rows, decisions or matching LinuxDo fixture identities. No deployment.
+
+```text
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 existing_login::eligibility::  # RED: 8 failed (seven 501s, one 200 binding prompt); GREEN: 8 passed
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 linuxdo_start::  # 93 passed after refactor, including 10 new eligibility tests
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 linuxdo_exchange::userinfo::tests email_binding:: first_bind  # 170 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 230 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 150 passed outside opt-in suites
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

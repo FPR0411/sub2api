@@ -15,6 +15,13 @@ pub enum PendingExchange {
         display_name: String,
         avatar: String,
     },
+    // The issuing mock alone may inspect an existing-identity login. Even the
+    // eligible outcome is advisory; never issue credentials from a snapshot.
+    LoginEligible,
+    LoginUserNotFound,
+    LoginInactive,
+    LoginAdminOnly,
+    Unavailable,
     Unsupported,
 }
 

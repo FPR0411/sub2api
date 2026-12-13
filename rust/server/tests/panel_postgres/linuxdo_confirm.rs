@@ -35,7 +35,7 @@ pub(super) async fn post(app: &axum::Router, raw: &str, body: &str) -> Reply {
 async fn confirm(b: &Binding, raw: &str) -> Reply {
     post(&b.app, raw, DECLINE).await
 }
-fn cleared(r: &Reply) {
+pub(super) fn cleared(r: &Reply) {
     let values = r.headers.get_all(SET_COOKIE);
     assert_eq!(values.iter().count(), 2);
     for (header, key) in values.iter().zip([SESSION, BROWSER]) {

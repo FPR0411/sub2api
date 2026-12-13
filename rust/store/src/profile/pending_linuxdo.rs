@@ -251,5 +251,8 @@ async fn lock_user(
     }))
 }
 
+#[path = "linuxdo_login_check.rs"]
+mod login_check;
+
 #[path = "linuxdo_confirm.rs"]
 mod confirm;

@@ -413,3 +413,6 @@ async fn login_matches_go_status_trim_and_case_without_changing_the_stored_value
     issued(&result, true);
     assert_eq!(after, (before.0, before.1 + 1, before.2));
 }
+
+#[path = "linuxdo_login_check.rs"]
+mod eligibility;

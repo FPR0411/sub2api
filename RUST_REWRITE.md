@@ -290,9 +290,13 @@ The original mock accepts all four explicit name/avatar choices for eligible sug
 
 With the in-process fixture, an explicit login can now reach the loopback token and userinfo endpoints. The store finds an existing active synthetic owner by the complete provider key, locks the user, then locks and rechecks the identity. A login handoff records the local address, preserves the separate upstream claims and returns the pending cookie only after commit. Its receipt cannot authorize a binding. Tests cover concurrent callbacks, unbinding while waiting, changed ownership, browser checks and logout. No signup, grant or token issuance. Ordinary JSON still returns 501 before login exchange. No router changes: 55/743 mounted, three focused matches and 52 partial.
 
-### Next slice — P3.23c Existing LinuxDo login: completion eligibility and denial paths
+### Closed slice — P3.23c Existing LinuxDo login: eligibility and denials (isolated fixture)
 
-Compare `backend/internal/handler/auth_oauth_pending_flow.go:1428-1445,1896-2066` and Vue handling. For a pending login issued by the same isolated fixture, recheck the user, identity, session and browser before any completion. Test backend mode and status changes, changed ownership, expiry, logout and competing requests. An existing link should not enter the binding/adoption prompt. Keep success with token issuance a separate transaction and resource review; do not treat a passed eligibility check as a logged-in user. No real provider, unlinked identity registration or distributed session changes in that slice.
+The issuing mock dispatches by its live receipt before considering profile choices. A single read-only snapshot checks pending state and both deadlines, the browser, the current user and backend-mode policy, and the original session, user and identity versions. Login completion uses exact `active` and `admin`, unlike callback status normalization. The check returns only a status. No adoption prompt, decisions, consumption or login token. A valid check still returns 501 with the pending cookies intact. The protected router has not changed: 55/743 mounted, three focused matches and 52 partial.
+
+### Next slice — P3.23d Existing-owner LinuxDo login completion (isolated fixture)
+
+Compare `backend/internal/handler/auth_oauth_pending_flow.go:2016-2065` and the Vue `finalizeCompletion` path. Implement the default, no-profile-change completion for a verified existing owner on the disposable fixture only. Recheck authority, account policy and deadlines under lock. Coordinate one-time consumption with bounded local session capacity. Test cancellation, concurrent completion/logout, rollback and uncertain commit before exposing a success response. Preserve the original binding path and do not use preflight as proof. Ordinary runtime, live provider trust, registration, real captcha and distributed sessions remain separate gates.
 
 ## Delivery gates
 
