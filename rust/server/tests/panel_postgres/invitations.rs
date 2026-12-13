@@ -491,3 +491,71 @@ async fn one_invitation_can_create_only_one_user_across_instances() {
         json!({"valid":false,"error_code":"INVITATION_CODE_USED"})
     );
 }
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn registration_closed_during_invitation_wait_rolls_back_user_and_claim() {
+    let mut fixture = Invitations::new().await;
+    let router = application(panel_config()).unwrap();
+    let email = format!("{}-late-policy@example.invalid", fixture.f.prefix);
+    let code = &fixture.codes[0];
+    let db = &fixture.f.db;
+    db.batch_execute("BEGIN; SET LOCAL lock_timeout='500ms'")
+        .await
+        .unwrap();
+    db.query_one(
+        "SELECT id FROM public.redeem_codes WHERE code=$1 FOR UPDATE",
+        &[code],
+    )
+    .await
+    .unwrap();
+    // Reads still see open registration until the blocked claim resumes.
+    fixture.set("registration_enabled", "false").await;
+    let (response, blocked) = {
+        let request = register(&router, &email, code);
+        tokio::pin!(request);
+        let wait = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                let waiting: bool = db
+                    .query_one(
+                        "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted
+                       AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+                        &[],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                if waiting {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+        let (early, blocked) = tokio::select! {
+            reply=&mut request=>(Some(reply),false),
+            result=wait=>(None,result.is_ok()),
+        };
+        db.batch_execute("COMMIT").await.unwrap();
+        (
+            match early {
+                Some(r) => r,
+                None => request.await,
+            },
+            blocked,
+        )
+    };
+    let rows = db
+        .query("SELECT id FROM public.users WHERE email=$1", &[&email])
+        .await
+        .unwrap();
+    fixture
+        .f
+        .users
+        .extend(rows.iter().map(|row| row.get::<_, i64>(0)));
+    let unclaimed = fixture.unclaimed().await;
+    fixture.finish().await;
+    assert!(blocked, "request must have reached the claim lock");
+    assert_eq!(response.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(rows.is_empty() && unclaimed);
+    assert!(response.1.get("data").is_none_or(Value::is_null));
+}

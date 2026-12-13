@@ -1103,3 +1103,24 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 158 passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Shared registration transaction step and late policy changes — P3.23l.1
+
+Parent `d853418f4dfc8385a36cff95cdc720bba11f8577`. No new routes, provider authorization, schema or Go/Vue changes. LinuxDo pending creation still stops at 501 after preflight.
+
+* `POST /api/v1/auth/register`: a separate connection held the invitation row and an uncommitted registration switch change. The test observed the actual blocked writer via `pg_blocking_pids` before committing the switch. RED: 200 instead of 503. GREEN: the additional READ COMMITTED statement after the claim detects the changed settings, returns 503 with no credentials, and leaves no user or spent invitation. This narrows the policy race; it does not freeze future settings changes or restore an already consumed ordinary mailbox code.
+* The shared store operation stages the mailbox user and invitation; its caller owns commit and rollback. Three savepoint tests inside rollback-only fixture transactions exercised an actual duplicate identity SQL error and second-connection invisibility, stale invitation ID and late application rejection, and cancellation after staging. The provider write in these tests is direct SQL, not a completed LinuxDo flow. The password path retains post-commit work outside this helper.
+* Go baseline `aa5d53fe81509314f371d53e3b3aa6495ac88b00`, `backend/internal/service/auth_oauth_email_flow.go:274-351,390-410` and `backend/internal/handler/auth_oauth_pending_flow.go:1796-1893`. `GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local go run target/p323l.go` passed 20 checks on extracted finalization, invitation validation, ownership-sensitive restoration and compensation with stub repositories and grant functions. Corrected the harness expectation for a nonpositive user ID: the outer rollback returns `ErrServiceUnavailable`, unlike the inner restoration helper. Go compensates a separately created account; the Rust staging boundary avoids that early commit. Not an assertion that Go has the same late policy check.
+* PostgreSQL 16.16, `127.0.0.1:55432`, `sub2api_rust_panel_test`, 306 migrations, `SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`. No remaining staged users, fixture identities, redeem codes, pending sessions or decisions, and the initial 15 panel users remained. Test suites overlap.
+
+```text
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 registration_closed_during_invitation_wait  # RED 1 failed, GREEN 1 passed
+cargo test -p sub2api-store --offline --locked --lib -- --ignored --test-threads=1 registration::staging_tests::  # 2 passed, expanded 3 passed
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 linuxdo_exchange::userinfo::tests email_binding:: invitations:: first_bind refresh:: email_verification:: password_registration  # 277 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 297 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 158 passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

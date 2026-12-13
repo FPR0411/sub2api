@@ -326,11 +326,15 @@ With the LinuxDo mail fixture pinned, creation requires open registration and ex
 
 The pinned LinuxDo fixture validates invitations only after proof. A duplicate inbox triggers an exact normalized lookup, not an alias-based account suggestion. The tests cover policy changes since delivery, the owner changing during invitation lookup and cancellation while waiting. Neither a rejected request nor the final 501 spends either code. Coverage stays 57/743 (3 focused matches, 54 partial, 686 unregistered).
 
-### Next slice — P3.23l Pending creation: atomic store boundary
+### Closed slice — P3.23l.1 Shared registration transaction step
 
-Compare `backend/internal/service/auth_oauth_email_flow.go:148-183`, `FinalizeOAuthEmailAccount` and `backend/internal/handler/auth_oauth_pending_flow.go:1796-1893`. Start with disposable PostgreSQL transaction tests, not a successful HTTP response. Reuse registration locks and guards, but do not call the password signup entry point: it commits before the provider identity and browser session can be checked. Require exact mock issuer, browser, live unlinked receipt and source-specific signup policy. Prove rollback on stale ownership, invitation conflict, failed identity write and duplicate completion, without publishing tokens or losing proof. Keep ordinary registration and live OAuth unchanged.
+`CheckedAccount` keeps the bounded input and domain validation ahead of admission. `stage_account` applies the same advisory locks, duplicate checks, user insert and conditional invitation claim inside the caller's READ COMMITTED transaction. It returns an uncommitted user ID, not a token. The password path rolls back on error and rechecks the expected settings after a claim wait. Store tests exercise identity uniqueness failure, stale invitation, explicit rejection, cancellation and visibility from a second connection. This step still inserts the email source, not a LinuxDo signup. There is no pending HTTP creation yet. Coverage stays 57/743 (3 focused matches, 54 partial, 686 unregistered).
 
-Subsequent gates: signup and adoption effects, transactional session consumption, bounded password hashing, reserved refresh and proof finalization, response after confirmed commit, then pending bind-login. Reconcile uncertain commit outcomes explicitly; never replay writes automatically.
+### Next slice — P3.23l.2 Guard the LinuxDo transaction with a live pending receipt
+
+Use `profile/linuxdo_select.rs` and `linuxdo_unlinked.rs` to share the locked original-receipt check, not a target supplied by the browser. Test the real mock issuer, original session version, browser, expiry, unlinked identity, policy and concurrent completion in the opted-in database. Only a validated LinuxDo path may set the provider signup source and defaults. Compose `registration::stage_account` inside the same transaction, never call `create_password_account` from it. Errors after writes must roll back, not return `Ok(None)`.
+
+Compare `backend/internal/service/auth_oauth_email_flow.go:148-183,274-351` and `backend/internal/handler/auth_oauth_pending_flow.go:1796-1893`. Later gates: adoption, provider identity and signup effects, transactional browser session consumption, bounded password hashing, reserved refresh and proof finalization, response after confirmed commit, then pending bind-login. Do not expose success early or replay uncertain writes.
 
 ## Delivery gates
 

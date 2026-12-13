@@ -94,7 +94,7 @@ Vue 实际调用的 `POST /api/v1/auth/oauth/bind-token` 已接入。通过鉴�
 
 `POST /api/v1/auth/register` 在现有 PostgreSQL 表创建普通用户，写入默认余额、并发数和 RPM，并返回访问与刷新令牌。同一收件箱的不同别名并发注册时，只创建一个账号。开启注册邮箱验证时，先调用 `POST /api/v1/auth/send-verify-code`，再用邮件中的一次性验证码注册。验证码按发信地址绑定，有效期 15 分钟，重发间隔 60 秒，最多尝试五次。邮件使用本地回环 SMTP，接口在 SMTP 接收邮件后返回，验证码随进程重启清空。
 
-`POST /api/v1/auth/validate-invitation-code` 按 Go 的规则预检邀请码类型和状态，不占用邀请码。即使预检通过，注册时仍会检查有效期。邀请码无效时不会消耗邮箱验证码。账号创建和邀请码核销共用一个 PostgreSQL 事务，两个实例同时使用同一个码也只能创建一个账号。预检限流按进程计算，每个来源 IP 每分钟最多 10 次。
+`POST /api/v1/auth/validate-invitation-code` 按 Go 的规则预检邀请码类型和状态，不占用邀请码。即使预检通过，注册时仍会检查有效期。邀请码无效时不会消耗邮箱验证码。账号创建和邀请码核销共用一个 PostgreSQL 事务，两个实例同时使用同一个码也只能创建一个账号。如果在等待邀请码行锁期间关闭注册，密码注册接口会返回 `503`，撤销新账号和邀请码核销，不签发登录凭据。预检限流按进程计算，每个来源 IP 每分钟最多 10 次。
 
 配置了非空邮箱后缀白名单时，`registration_email_domain_quota_enabled=true` 允许白名单外的每个可注册主域保留一个未删除账号。例如 `a.example.co.uk` 与 `b.example.co.uk` 共用名额。发送验证码前先检查额度，创建账号时在 PostgreSQL 事务内加锁复查，超额会返回 `EMAIL_DOMAIN_REGISTRATION_LIMIT`，邀请码仍可用。
 

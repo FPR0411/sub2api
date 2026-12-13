@@ -3,6 +3,8 @@ mod affiliate;
 mod domain;
 mod platform_quotas;
 mod promo;
+#[cfg(test)]
+mod staging_tests;
 mod subscriptions;
 
 pub use promo::PromoStatus;
@@ -299,37 +301,20 @@ impl LocalStore {
         &self,
         input: PasswordRegistration<'_>,
     ) -> Result<Identity, RegistrationError> {
-        if let Some(quota) = &input.domain_quota
-            && quota.0 != registration_domain(input.email)?
-        {
-            return Err(RegistrationError::InvalidInput);
-        }
-        if input.email.is_empty()
-            || input.email.len() > 1020
-            || input.email.contains('\0')
-            || input.password_hash.len() != 60
-            || input.balance.len() > 48
-            || input.concurrency <= 0
-            || input.rpm_limit < 0
-            || input.settings.len() > 32
-            || input.settings.iter().any(|(key, value)| {
-                key.len() > 100 || value.is_some_and(|value| value.len() > 65536)
-            })
-        {
-            return Err(RegistrationError::InvalidInput);
-        }
+        let checked = CheckedAccount::new(input)?;
         let _admitted = self.admission.try_acquire().map_err(|_| StoreError::Busy)?;
         let mut lease = self.registration_lease().await?;
-        let settings = input.settings;
-        let affiliate_code = input.affiliate_code.and_then(affiliate::normalize);
-        let promo_code = input
+        let settings = checked.input.settings;
+        let affiliate_code = checked.input.affiliate_code.and_then(affiliate::normalize);
+        let promo_code = checked
+            .input
             .promo_code
             .map(str::trim)
             .filter(|code| !code.is_empty());
         let client = lease.object.as_mut().expect("owned until drop");
         let result = tokio::time::timeout(
             self.limits.operation_timeout,
-            create_account(client, input, self.limits.statement_timeout),
+            create_account(client, checked, self.limits.statement_timeout),
         )
         .await
         .map_err(|_| RegistrationError::OutcomeUnknown)?;
@@ -453,9 +438,39 @@ pub(crate) async fn lock_email_keys(
     Ok(())
 }
 
+/// Validate before admission. A caller composing a larger transaction must
+/// pass the same bounded input and domain capability as password signup.
+pub(crate) struct CheckedAccount<'a> {
+    input: PasswordRegistration<'a>,
+}
+impl<'a> CheckedAccount<'a> {
+    pub(crate) fn new(input: PasswordRegistration<'a>) -> Result<Self, RegistrationError> {
+        if let Some(quota) = &input.domain_quota
+            && quota.0 != registration_domain(input.email)?
+        {
+            return Err(RegistrationError::InvalidInput);
+        }
+        if input.email.is_empty()
+            || input.email.len() > 1020
+            || input.email.contains('\0')
+            || input.password_hash.len() != 60
+            || input.balance.len() > 48
+            || input.concurrency <= 0
+            || input.rpm_limit < 0
+            || input.settings.len() > 32
+            || input.settings.iter().any(|(key, value)| {
+                key.len() > 100 || value.is_some_and(|value| value.len() > 65536)
+            })
+        {
+            return Err(RegistrationError::InvalidInput);
+        }
+        Ok(Self { input })
+    }
+}
+
 async fn create_account(
     client: &mut deadpool_postgres::Object,
-    input: PasswordRegistration<'_>,
+    checked: CheckedAccount<'_>,
     statement_timeout: Duration,
 ) -> Result<Identity, RegistrationError> {
     let tx = client
@@ -465,20 +480,41 @@ async fn create_account(
         .await
         .map_err(database_error)?;
     configure_transaction(&tx, statement_timeout).await?;
+    let user_id = match stage_account(&tx, checked).await {
+        Ok(id) => id,
+        Err(error) => {
+            tx.rollback().await.map_err(database_error)?;
+            return Err(error);
+        }
+    };
+    let user = read_identity_row(&tx, user_id).await?;
+    tx.commit()
+        .await
+        .map_err(|_| RegistrationError::OutcomeUnknown)?;
+    Ok(user)
+}
+
+/// Stage the mailbox account and optional invitation under the caller's
+/// READ COMMITTED transaction. Never commit here. Every error, including a
+/// later provider binding failure, requires rollback of the whole unit.
+/// No profile, token or post-commit signup effects are published here.
+pub(crate) async fn stage_account(
+    tx: &deadpool_postgres::Transaction<'_>,
+    checked: CheckedAccount<'_>,
+) -> Result<i64, RegistrationError> {
+    let input = checked.input;
     let normalized = normalize_email(input.email);
     let inbox = registration_inbox(input.email);
     let domain = input.domain_quota.as_ref().map(|quota| quota.0.as_str());
-    lock_email_keys(&tx, &normalized, &inbox, domain).await?;
+    lock_email_keys(tx, &normalized, &inbox, domain).await?;
     // A separate statement under READ COMMITTED sees the previous lock
     // holder's committed signup. No invitation is consumed on rejection.
     if let Some(domain) = domain
-        && domain_in_use(&tx, domain).await?
+        && domain_in_use(tx, domain).await?
     {
-        tx.rollback().await.map_err(database_error)?;
         return Err(RegistrationError::DomainLimit);
     }
-    if existing_inbox(&tx, &normalized, &inbox, None).await? {
-        tx.rollback().await.map_err(database_error)?;
+    if existing_inbox(tx, &normalized, &inbox, None).await? {
         return Err(RegistrationError::ExistingEmail);
     }
     let (keys, values): (Vec<_>, Vec<_>) = input.settings.iter().copied().unzip();
@@ -495,8 +531,7 @@ async fn create_account(
         &[&input.email, &input.password_hash, &input.balance, &input.concurrency, &input.rpm_limit, &keys, &values],
     ).await.map_err(database_error)?;
     let Some(row) = row else {
-        let exists = existing_inbox(&tx, &normalized, &inbox, None).await?;
-        tx.rollback().await.map_err(database_error)?;
+        let exists = existing_inbox(tx, &normalized, &inbox, None).await?;
         return Err(if exists {
             RegistrationError::ExistingEmail
         } else {
@@ -517,15 +552,32 @@ async fn create_account(
             .await
             .map_err(database_error)?;
         if affected != 1 {
-            tx.rollback().await.map_err(database_error)?;
             return Err(RegistrationError::InvalidInvitation);
         }
+        check_staged_settings(tx, &keys, &values).await?;
     }
-    let user = read_identity_row(&tx, user_id).await?;
-    tx.commit()
+    Ok(user_id)
+}
+
+// READ COMMITTED needs a fresh statement after the invitation lock wait.
+async fn check_staged_settings(
+    tx: &deadpool_postgres::Transaction<'_>,
+    keys: &[&str],
+    values: &[Option<&str>],
+) -> Result<(), RegistrationError> {
+    let changed = tx
+        .query_opt(
+            "SELECT 1 FROM unnest($1::text[],$2::text[]) AS expected(key,value)
+         LEFT JOIN public.settings actual ON actual.key=expected.key
+         WHERE actual.value IS DISTINCT FROM expected.value LIMIT 1",
+            &[&keys, &values],
+        )
         .await
-        .map_err(|_| RegistrationError::OutcomeUnknown)?;
-    Ok(user)
+        .map_err(database_error)?;
+    if changed.is_some() {
+        return Err(RegistrationError::SettingsChanged);
+    }
+    Ok(())
 }
 
 pub(crate) async fn existing_inbox(
