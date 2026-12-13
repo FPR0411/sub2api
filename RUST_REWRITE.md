@@ -264,11 +264,15 @@ Only the in-process Rust fixture can opt into this write. The store confirms the
 
 ### Closed slice — P3.22o pending exchange validation
 
-The new POST route validates optional decisions, cookies and session state without loading credentials or writing to PostgreSQL. It distinguishes consumed, expired, mismatched and malformed sessions. The first valid completion object still produces an explicit 501 with no cookie changes. The isolated callback-to-exchange test confirms that even an explicit decision does not yet mutate the account. 53/743 baseline patterns mounted; three focused matches and 50 partial.
+The new POST route validates optional decisions, cookies and session state without loading credentials or writing to PostgreSQL. It distinguishes consumed, expired, mismatched and malformed sessions. At this checkpoint all valid completion objects stopped at 501 with no cookie changes. The isolated callback-to-exchange test confirms that even an explicit decision does not yet mutate the account. 53/743 baseline patterns mounted; three focused matches and 50 partial.
 
-### Next slice — P3.22p read-only LinuxDo profile suggestion
+### Closed slice — P3.22p read-only LinuxDo profile suggestion
 
-Compare `backend/internal/handler/auth_oauth_pending_flow.go:333-373,1369-1390,1428-1445,1549-1575,1937-2022` and the LinuxDo callback view. For a matching current-user binding with suggestions and no decision, return only the bounded, allowlisted adoption prompt and a safe local redirect. Preserve browser cookies and session; never return provider credentials or take a target from user input. Treat ambiguous, terminal and login flows separately. Before any later mutation lock and revalidate the row, browser, target and identity ownership; a successful preflight is not authorization.
+Before any decision is supplied, a matching, active LinuxDo binding session with a safe suggestion now returns the Vue adoption prompt. The callback fixture exercises this branch through the HTTP router. An explicit boolean, even false, is a decision and still stops at 501. No new session, identity, adoption decision or entitlement. 53/743 mounted, no new route.
+
+### Next slice — P3.22q isolated binding completion and ownership checks
+
+Start with the explicit decline-both path. Under disposable database and mock-only guards, require a fixture-issued pair and synthetic target. Never trust client-supplied identity or user IDs. Compare `backend/internal/handler/auth_oauth_pending_flow.go:620-693,836-920,1112-1273,1347-1367,2001-2066` and provider first-bind defaults. Declining a profile is not declining a binding. Serialize with logout, revalidate all credentials and ownership inside the write transaction, prove conflict rollback and one-time consumption before returning a successful bind response. Avoid partially persisted decisions or completing unsupported grants. Keep real provider trust, login, profile edits and avatar adoption separate.
 
 ## Delivery gates
 

@@ -766,3 +766,28 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 150 passed outside opt-in suites
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## LinuxDo binding suggestion without consumption — P3.22p
+
+Same route as P3.22o (53/743). `rust/server/src/lib.rs` unchanged from `46e5747b03c97ec27c9450f0630118ef5094b76c`. Baseline: `backend/internal/handler/auth_linuxdo_oauth.go:247-298`, `auth_oauth_pending_flow.go:318-367,458-460,1369-1390,1428-1445,1549-1569,1937-2022`; Vue `frontend/src/views/auth/LinuxDoCallbackView.vue:382-431,784-817`. The earlier all-501 boundary now has one read-only success case.
+
+* An empty decision (including nulls) can return `code:0` with `adoption_required:true`, `redirect` and one or both of `suggested_display_name`, `suggested_avatar_url`. Omit empty fields. Prefer the completion redirect, falling back to the stored path if absent. Request fields cannot set the target or redirect. False is an explicit choice. Both accepting and declining require unimplemented state changes and still return 501. Responses keep both cookies and are not cacheable.
+* One read-only SQL statement validates session state and projects only bounded candidate strings. No raw metadata, browser key, target id, provider address, promo code or credentials are returned. The four Go token fields are excluded from shape checks and output, not deleted from storage. Mismatched browsers and expired/consumed sessions retain the earlier error order and cookie cleanup. A loopback mock start and callback followed by a first exchange and a decision left the user version, identity count and unconsumed session intact with no adoption decision.
+* Narrower than Go: require a nonblank matching stored browser, active undeleted target, canonical LinuxDo provider key, subject and synthetic email consistent with claims. Reject registration/verification state and unrecognized completion keys, including other steps. The PostgreSQL 16 query uses materialized CTEs; size checks on stored JSONB and text representations cap each candidate document at 65536 bytes. Redirect and avatar are limited to 2048 bytes each and display name to 512 bytes before trimming. Reject control characters inside names, nonlocal redirects, encoded paths and dot segments. Vue renders an image, so this subset accepts only simple HTTPS `/user_avatar/` paths on `linux.do` or `cdn.linux.do`, no query, fragments, credentials or ports. No avatar download or browser was run. Nonmatching shapes remain unsupported, not authenticated. Read-only snapshots never authorize later writes.
+* `GO111MODULE=off GOPROXY=off go run target/p322p.go` used extracted baseline normalization, suggestion and decision helpers plus the redirect snippet on an in-memory record. Eight suggestion/redirect combinations, token stripping and six decision cases passed. This does not exercise Gin, real OAuth or Vue. The disposable database had zero pending records after regression, with the same 15 older fixture users. No migration or deployment.
+
+Local commands (`SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`):
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 pending_exchange::suggestion:: issuance::issued_pair_reaches  # RED: five 501 instead of 200
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 pending_exchange:: issuance::issued_pair_reaches  # GREEN: 12 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 suggestion::mixed_registration suggestion::suggestion_is_never_cached  # RED: mixed verification state returned 200 instead of 501; expiry/logout passed
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 bind_cookie::pending_exchange:: issuance::issued_pair_reaches  # GREEN: 14 passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo fmt --all --check  # passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 linuxdo_exchange::userinfo::tests email_binding::linuxdo_start:: email_binding::bind_cookie:: email_binding::identity_start::  # 80 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 174 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 150 passed outside opt-in suites
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

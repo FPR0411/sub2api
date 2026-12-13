@@ -1,4 +1,4 @@
-//! Read-only preflight. No credential, target id or stored JSON crosses this boundary.
+//! Read-only preflight. No credential, target id or raw JSON crosses this boundary.
 use super::{LocalStore, pending_logout::GO_SPACE};
 use crate::{database_error, registration::RegistrationError};
 
@@ -10,6 +10,11 @@ pub enum PendingExchange {
     Expired,
     BrowserMismatch,
     InvalidCompletion,
+    Suggestion {
+        redirect: String,
+        display_name: String,
+        avatar: String,
+    },
     Unsupported,
 }
 
@@ -18,6 +23,7 @@ impl LocalStore {
         &self,
         token: &str,
         browser: &str,
+        request_suggestion: bool,
     ) -> Result<PendingExchange, RegistrationError> {
         let token = token.trim();
         let browser = browser.trim();
@@ -28,21 +34,13 @@ impl LocalStore {
             return Ok(PendingExchange::BrowserMismatch);
         }
         self.registration_read(async |tx| {
-            // Evaluate in Go order. Older rows may have a blank stored key;
-            // still require a browser cookie and never complete those rows here.
-            let row = tx.query_opt(
-                "SELECT CASE
-                   WHEN consumed_at IS NOT NULL THEN 'consumed'
-                   WHEN expires_at < statement_timestamp()
-                     OR completion_code_expires_at < statement_timestamp() THEN 'expired'
-                   WHEN octet_length(browser_session_key)>4096 THEN 'mismatch'
-                   WHEN btrim(browser_session_key,$3) NOT IN ('',$2) THEN 'mismatch'
-                   WHEN jsonb_typeof(local_flow_state->'completion_response') IS DISTINCT FROM 'object'
-                     THEN 'invalid'
-                   ELSE 'unsupported' END
-                 FROM public.pending_auth_sessions WHERE session_token=$1",
-                &[&token, &browser, &GO_SPACE],
-            ).await.map_err(database_error)?;
+            let row = tx
+                .query_opt(
+                    include_str!("pending_exchange.sql"),
+                    &[&token, &browser, &GO_SPACE, &request_suggestion],
+                )
+                .await
+                .map_err(database_error)?;
             let Some(row) = row else {
                 return Ok(PendingExchange::NotFound);
             };
@@ -51,6 +49,21 @@ impl LocalStore {
                 "expired" => PendingExchange::Expired,
                 "mismatch" => PendingExchange::BrowserMismatch,
                 "invalid" => PendingExchange::InvalidCompletion,
+                "candidate" => {
+                    let redirect: Option<String> = row.try_get(1).map_err(database_error)?;
+                    let display_name: Option<String> = row.try_get(2).map_err(database_error)?;
+                    let avatar: Option<String> = row.try_get(3).map_err(database_error)?;
+                    match (redirect, display_name, avatar) {
+                        (Some(redirect), Some(display_name), Some(avatar)) => {
+                            PendingExchange::Suggestion {
+                                redirect,
+                                display_name,
+                                avatar,
+                            }
+                        }
+                        _ => PendingExchange::Unsupported,
+                    }
+                }
                 _ => PendingExchange::Unsupported,
             })
         })

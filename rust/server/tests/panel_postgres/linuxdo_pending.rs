@@ -359,13 +359,22 @@ async fn issued_pair_reaches_the_exchange_boundary_without_consumption_or_adopti
     assert_eq!(decisions, 0);
     assert_eq!(pending.len(), 1);
     assert!(pending[0].get::<_, bool>(7));
+    let first = &replies[0];
+    assert_eq!(first.status, StatusCode::OK);
+    let value: Value = serde_json::from_slice(&first.body).unwrap();
+    assert!(
+        value
+            == json!({"code":0,"message":"success","data":{"adoption_required":true,"suggested_display_name":"linuxdo_A-1_x","redirect":"/profile"}})
+    );
+    rejected(
+        &replies[1],
+        501,
+        Some("PENDING_AUTH_COMPLETION_UNSUPPORTED"),
+        "pending OAuth completion is not yet supported",
+    );
     for r in replies {
-        rejected(
-            &r,
-            501,
-            Some("PENDING_AUTH_COMPLETION_UNSUPPORTED"),
-            "pending OAuth completion is not yet supported",
-        );
+        assert_eq!(r.headers["cache-control"], "no-store");
         assert!(!r.headers.contains_key(SET_COOKIE));
+        assert!(!r.headers.contains_key(LOCATION));
     }
 }

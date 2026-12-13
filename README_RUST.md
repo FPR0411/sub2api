@@ -54,7 +54,7 @@ Vue 实际调用的 `POST /api/v1/auth/oauth/bind-token` 已接入。通过鉴�
 
 隔离测试已验证待授权会话写入：仅 Rust 测试程序可在进程内为指定测试库的合成用户开启，普通 JSON 配置不能开启。会话有效期 15 分钟，事务提交成功后才发送 10 分钟有效的 Cookie。这不代表已完成身份绑定或登录。
 
-`POST /api/v1/auth/oauth/pending/exchange` 已接入只读校验。每个直连 IP 在单进程内每分钟最多请求 20 次。会话不存在、已使用、已过期或浏览器不匹配时，仅清除两枚待授权 Cookie。校验通过后仍返回 `501 PENDING_AUTH_COMPLETION_UNSUPPORTED`，保留会话，不返回凭据，不修改账号。
+`POST /api/v1/auth/oauth/pending/exchange` 已接入只读校验。每个直连 IP 在单进程内每分钟最多请求 20 次。会话不存在、已使用、已过期或浏览器不匹配时，仅清除两枚待授权 Cookie。符合条件的 LinuxDo 当前用户绑定会话在尚未做出选择时，可返回 `200` 和 Vue 所需的昵称或头像建议，不会修改账号。提交采纳或拒绝的选择、登录等尚未实现的流程仍返回 `501 PENDING_AUTH_COMPLETION_UNSUPPORTED`，保留会话和 Cookie。
 
 `POST /api/v1/auth/logout` 会撤销提交的本地刷新令牌，并按 Go 原路径清除 23 个 Cookie。仅当请求同时携带匹配的待授权会话和浏览器凭据时，才会尝试将有效记录标记为已使用，并清除暂存的登录令牌。退出成功不代表数据库中的待授权记录一定已更新。若携带 Go 清理清单外的钉钉、邮箱 OAuth 或优惠码 Cookie，本地清理后仍返回 501。
 

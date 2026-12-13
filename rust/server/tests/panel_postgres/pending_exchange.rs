@@ -325,3 +325,6 @@ async fn preflight_does_not_wait_for_a_row_lock_or_reuse_state_after_logout() {
     assert_eq!(logout.status, StatusCode::OK);
     problem(&after, CONSUMED, true, false);
 }
+
+#[path = "pending_suggestion.rs"]
+mod suggestion;

@@ -53,7 +53,63 @@ fn decision(bytes: &[u8]) -> Result<Decision, Response> {
         .map_err(|_| bad_request("Invalid request: malformed JSON body"))
 }
 
-fn problem(status: PendingExchange) -> Response {
+// Vue renders the avatar as an image. Never pass arbitrary schemes, credentials,
+// ports, query parameters or off-site tracking URLs through this projection.
+fn safe_avatar(url: &str) -> bool {
+    [
+        "https://linux.do/user_avatar/",
+        "https://cdn.linux.do/user_avatar/",
+    ]
+    .iter()
+    .any(|prefix| {
+        url.strip_prefix(prefix).is_some_and(|tail| {
+            tail.split('/').all(|part| {
+                !matches!(part, "" | "." | "..")
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            })
+        })
+    })
+}
+fn suggestion(redirect: &str, display_name: &str, avatar: &str) -> Option<Response> {
+    if !crate::profile::local_return_path(redirect)
+        || redirect.contains("://")
+        || redirect.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let path = redirect.split(['?', '#']).next()?;
+    if path.contains('%') || path.split('/').any(|part| matches!(part, "." | "..")) {
+        return None;
+    }
+    let name = display_name.trim();
+    let url = avatar.trim();
+    if (name.is_empty() && url.is_empty())
+        || name.chars().any(char::is_control)
+        || (!url.is_empty() && !safe_avatar(url))
+    {
+        return None;
+    }
+    let mut payload = serde_json::json!({"adoption_required":true,"redirect":redirect});
+    if !name.is_empty() {
+        payload["suggested_display_name"] = name.into();
+    }
+    if !url.is_empty() {
+        payload["suggested_avatar_url"] = url.into();
+    }
+    Some(super::success(payload))
+}
+
+fn unsupported() -> Response {
+    failure(
+        StatusCode::NOT_IMPLEMENTED,
+        "PENDING_AUTH_COMPLETION_UNSUPPORTED",
+        "pending OAuth completion is not yet supported",
+    )
+}
+
+fn outcome(status: PendingExchange) -> Response {
     use PendingExchange::*;
     let (code, reason, message) = match status {
         NotFound => (
@@ -81,11 +137,14 @@ fn problem(status: PendingExchange) -> Response {
             "PENDING_AUTH_COMPLETION_INVALID",
             "pending auth completion payload is invalid",
         ),
-        Unsupported => (
-            StatusCode::NOT_IMPLEMENTED,
-            "PENDING_AUTH_COMPLETION_UNSUPPORTED",
-            "pending OAuth completion is not yet supported",
-        ),
+        Suggestion {
+            redirect,
+            display_name,
+            avatar,
+        } => {
+            return suggestion(&redirect, &display_name, &avatar).unwrap_or_else(unsupported);
+        }
+        Unsupported => return unsupported(),
     };
     failure(code, reason, message)
 }
@@ -100,17 +159,25 @@ async fn preflight(panel: &Panel, request: Request) -> Result<Response, Response
     )?;
     let secure = bind_cookie::secure(&request);
     let (parts, body) = request.into_parts();
-    let _decision = decision(&bounded_body(body).await?)?;
+    let choice = decision(&bounded_body(body).await?)?;
+    let request_suggestion = choice.avatar.is_none() && choice.display_name.is_none();
     let status = match oauth_logout::pending_session(&parts.headers) {
         None => Ok(PendingExchange::NotFound),
         Some(token) => match oauth_logout::pending_browser(&parts.headers) {
             None => Ok(PendingExchange::BrowserMismatch),
-            Some(browser) => panel.store.inspect_pending_exchange(&token, &browser).await,
+            Some(browser) => {
+                panel
+                    .store
+                    .inspect_pending_exchange(&token, &browser, request_suggestion)
+                    .await
+            }
         },
     };
     let mut response = match status {
-        Ok(PendingExchange::Unsupported) => return Ok(problem(PendingExchange::Unsupported)),
-        Ok(status) => problem(status),
+        Ok(status @ (PendingExchange::Unsupported | PendingExchange::Suggestion { .. })) => {
+            return Ok(outcome(status));
+        }
+        Ok(status) => outcome(status),
         Err(_) => unavailable(),
     };
     oauth_logout::clear_pending(&mut response, secure);
