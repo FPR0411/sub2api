@@ -1062,3 +1062,25 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 155 passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Pending OAuth registration policy and mailbox proof — P3.23j
+
+Parent `a34a8045ea64aa7b5cbd088f62725d16b76e952e`. `POST /api/v1/auth/oauth/pending/create-account` remains partial. No route, schema, frontend or Go changes.
+
+* Baseline `aa5d53fe81509314f371d53e3b3aa6495ac88b00`: `backend/internal/service/auth_oauth_email_flow.go:87-128`, `auth_service.go:678-687,1428-1434` and `email_service.go:387-433`. `GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local go run target/p323j.go` passed 35 checks on extracted registration prefix, provider exception, reserved domains, verification and attempt handling with stub settings, cache and success callback. Not Go HTTP, Redis, SMTP or a browser test.
+* The LinuxDo fixture needs the explicit capture pin to reach verification. Unlike send-code, creation requires registration enabled. Reserved addresses stop before proof. For a new synthetic address, repeat the session and normalized candidate lookup after policy reads. A missing code is required even for forced third-party email when ordinary verification is off. Only a delivered exact-mailbox code can be held. Five failed guesses exhaust the shared entry, including concurrent requests. A valid final attempt still works.
+* Go deletes a correct code on verification; Rust ordinary email consumers also consume once. Pending creation deliberately releases the hold on 501 rather than charging for unimplemented registration. A reservation blocks replacement and competing verification without keeping the cache mutex locked. A cancelled task restores availability, not the original attempt budget or a fresh TTL. No persisted verification, grant, login or account creation. Test transport is numeric loopback only.
+* After local reboot, the existing PostgreSQL 16.16 cluster recovered on `127.0.0.1:55432`; confirmed `sub2api_rust_panel_test`, 306 migrations, 15 prior synthetic users and zero pending sessions, decisions or matching LinuxDo identities both before and after. `SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`. Eight new tests (three cache, five opted-in HTTP). Suites overlap.
+
+```text
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 pending_verify::mail::proof::  # RED 4 failures (501 vs 400/403), GREEN 4 passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 email_verification::mailbox_tests pending_verify::mail::proof::  # 8 passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 email_verification:: pending_verify::  # 38 passed after refactor
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 linuxdo_exchange::userinfo::tests email_binding:: first_bind refresh:: email_verification:: password_registration  # 249 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 291 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 158 passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

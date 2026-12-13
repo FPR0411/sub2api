@@ -23,15 +23,20 @@ use zeroize::Zeroizing;
 // Validate every known field, including ignored legacy tokens. Like Go,
 // strings accept null without changing their previous value. No proof from
 // the body can replace either HttpOnly cookie.
+struct Submission {
+    email: String,
+    code: Zeroizing<String>,
+}
 struct Recipient(Action);
 impl<'de> serde::de::Visitor<'de> for Recipient {
-    type Value = String;
+    type Value = Submission;
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("a pending account request")
     }
-    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<String, M::Error> {
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Submission, M::Error> {
         let mut email = String::new();
-        // Discard credential values here. A choice is never a password check.
+        let mut code = Zeroizing::new(String::new());
+        // A choice is never a password check.
         let create = self.0 == Action::CreateAccount;
         let mut password_len = 0;
         while let Some(key) = map.next_key::<String>()? {
@@ -49,7 +54,12 @@ impl<'de> serde::de::Visitor<'de> for Recipient {
                 "adopt_display_name" | "adopt_avatar" if create => {
                     map.next_value::<Option<bool>>()?;
                 }
-                "verify_code" | "invitation_code" | "aff_code" if create => {
+                "verify_code" if create => {
+                    if let Some(value) = map.next_value::<Option<String>>()? {
+                        code = Zeroizing::new(value);
+                    }
+                }
+                "invitation_code" | "aff_code" if create => {
                     drop(Zeroizing::new(map.next_value::<Option<String>>()?));
                 }
                 "pending_auth_token" | "pending_oauth_token" if !create => {
@@ -66,12 +76,12 @@ impl<'de> serde::de::Visitor<'de> for Recipient {
         if create && password_len < 6 {
             return Err(serde::de::Error::custom("password requires six characters"));
         }
-        Ok(email)
+        Ok(Submission { email, code })
     }
 }
-fn recipient(bytes: &[u8], action: Action) -> Result<String, Response> {
+fn recipient(bytes: &[u8], action: Action) -> Result<Submission, Response> {
     let mut json = serde_json::Deserializer::from_slice(bytes);
-    let email = serde::Deserializer::deserialize_map(&mut json, Recipient(action))
+    let mut input = serde::Deserializer::deserialize_map(&mut json, Recipient(action))
         .and_then(|value| json.end().map(|_| value))
         .map_err(|_| {
             bad_request(match action {
@@ -79,10 +89,11 @@ fn recipient(bytes: &[u8], action: Action) -> Result<String, Response> {
                 Action::CreateAccount => "Invalid request: invalid pending account fields",
             })
         })?;
-    if !valid_email(&email) || !valid_address(&email) {
+    if !valid_email(&input.email) || !valid_address(&input.email) {
         return Err(bad_request("Invalid request: a valid email is required"));
     }
-    Ok(email.to_ascii_lowercase())
+    input.email.make_ascii_lowercase();
+    Ok(input)
 }
 
 async fn check_captcha(panel: &Panel) -> Result<(), Response> {
@@ -118,7 +129,11 @@ async fn capture_transport(
     Smtp::for_capture(&smtp, capture).map_err(email_error)
 }
 
-async fn new_account(panel: &Panel) -> Result<Response, Response> {
+async fn check_new_account(
+    panel: &Panel,
+    email: &str,
+    capture: Option<SocketAddr>,
+) -> Result<(), Response> {
     // Only a new mailbox reaches these gates. Do not consume a code or
     // report success before the registration transaction is implemented.
     let settings = registration_settings(panel)?
@@ -133,6 +148,30 @@ async fn new_account(panel: &Panel) -> Result<Response, Response> {
         ));
     }
     check_captcha(panel).await?;
+    // Only an explicitly pinned test listener enables proof preflight. A
+    // normal pending fixture must not touch the shared mailbox cache.
+    capture.ok_or_else(unsupported)?;
+    let policy = registration_settings(panel)?
+        .get_many(&["registration_enabled"])
+        .await
+        .map_err(|_| unavailable())?;
+    super::check_registration_open(&policy, email)
+}
+
+fn check_proof(panel: &Panel, email: &str, code: &str) -> Result<Response, Response> {
+    let code = code.trim();
+    if code.is_empty() {
+        return Err(failure(
+            StatusCode::BAD_REQUEST,
+            "EMAIL_VERIFY_REQUIRED",
+            "email verification is required",
+        ));
+    }
+    // No registration transaction yet. Never consume on this 501.
+    let _proof = panel
+        .email_verification
+        .reserve_mailbox(email, code, clock()?)
+        .map_err(email_error)?;
     Err(unsupported())
 }
 
@@ -150,7 +189,7 @@ async fn handle(
     rate(&panel.auth_state, key, &peer(&request), limit, clock()?)?;
     let secure = bind_cookie::secure(&request);
     let (parts, body) = request.into_parts();
-    let email = recipient(&bounded_body(body).await?, action)?;
+    let Submission { email, code } = recipient(&bounded_body(body).await?, action)?;
     if action == Action::SendCode {
         check_captcha(panel).await?;
     }
@@ -178,8 +217,15 @@ async fn handle(
     }
     let mock = mock.ok_or_else(unsupported)?;
     let receipt = mock.receipt(&token).ok_or_else(unsupported)?;
-    if action == Action::SendCode && capture.is_some() {
-        check_reserved_email(&email)?;
+    if capture.is_some()
+        && let Err(reserved) = check_reserved_email(&email)
+    {
+        // Reserved domains are never looked up in users or the proof cache.
+        // Creation rejects disabled registration first; sending does not.
+        if action == Action::CreateAccount {
+            check_new_account(panel, &email, capture).await?;
+        }
+        return Err(reserved);
     }
     let resolve = async || {
         let result = panel
@@ -233,15 +279,22 @@ async fn handle(
         return Ok(choice);
     }
     if action == Action::CreateAccount {
-        return new_account(panel).await;
+        check_new_account(panel, &email, capture).await?;
+        // Do not charge a failed attempt against a stale browser or an
+        // address that gained an owner during the policy reads.
+        if let Some(choice) = resolve().await? {
+            return Ok(choice);
+        }
+        if !receipt.live() {
+            return Err(deny(PendingExchange::NotFound));
+        }
+        return check_proof(panel, &email, &code);
     }
-    // Recheck the receipt and candidate after reading mail settings.
     let smtp = capture_transport(panel, &email, capture.ok_or_else(unsupported)?).await?;
+    // Settings reads could have raced another choice or CAPTCHA change.
     if let Some(choice) = resolve().await? {
         return Ok(choice);
     }
-    // Either lookup could have waited for the pending row while an operator
-    // enabled CAPTCHA. Neither the settings read nor SMTP holds a row lock.
     check_captcha(panel).await?;
     if !receipt.live() {
         return Err(deny(PendingExchange::NotFound));

@@ -10,6 +10,9 @@ const BLOCK: &str = "registration_email_blacklist";
 const COOL: &str = "VERIFY_CODE_TOO_FREQUENT";
 
 async fn ready(mock: &Mock) -> (Binding, Jar, String, String) {
+    ready_with_policy(mock, VERIFY).await
+}
+async fn ready_with_policy(mock: &Mock, setting: &str) -> (Binding, Jar, String, String) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mut cfg = config(mock);
@@ -17,7 +20,7 @@ async fn ready(mock: &Mock) -> (Binding, Jar, String, String) {
     let (mut b, jar, q) = configured_login(cfg).await;
     b.listener = listener;
     b.set("smtp_port", &addr.port().to_string()).await;
-    b.set(VERIFY, "true").await;
+    b.set(setting, "true").await;
     b.set("turnstile_enabled", "false").await;
     let (b, token, raw) = handoff(b, &jar, &q).await;
     (b, jar, token, raw)
@@ -329,3 +332,6 @@ async fn captcha_change_cannot_clear_a_live_choice_or_weaken_send_code() {
     preserved(&reply, 503, "TURNSTILE_NOT_CONFIGURED");
     raw_status(&retry, &email);
 }
+
+#[path = "pending_proof.rs"]
+mod proof;

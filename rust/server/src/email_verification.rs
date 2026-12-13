@@ -34,6 +34,7 @@ struct Entry {
     issued_at: u64,
     attempts: u8,
     delivered: bool,
+    reserved: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -52,6 +53,40 @@ fn mailbox_key(email: &str) -> CodeKey {
 pub(super) struct EmailVerification {
     codes: Mutex<HashMap<CodeKey, Entry>>,
     sends: Semaphore,
+}
+
+/// A checked code remains in its original bounded slot. While reserved it
+/// cannot be consumed, expired out of the map, or replaced by a resend.
+/// No mutex is held during caller work. Dropping an uncommitted reservation
+/// restores availability, not the TTL or the failed-attempt budget.
+#[must_use]
+pub(super) struct MailboxProof<'a> {
+    cache: &'a EmailVerification,
+    key: Option<CodeKey>,
+}
+impl MailboxProof<'_> {
+    pub(super) fn consume(mut self) -> Result<(), EmailError> {
+        let mut entries = self
+            .cache
+            .codes
+            .lock()
+            .map_err(|_| EmailError::Unavailable)?;
+        // Disarm Drop before releasing the mutex. A subsequent issuance for
+        // this mailbox must never be unlocked by the previous consumer.
+        let key = self.key.take().ok_or(EmailError::Unavailable)?;
+        entries.remove(&key).ok_or(EmailError::Unavailable)?;
+        Ok(())
+    }
+}
+impl Drop for MailboxProof<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = &self.key
+            && let Ok(mut entries) = self.cache.codes.lock()
+            && let Some(entry) = entries.get_mut(key)
+        {
+            entry.reserved = false;
+        }
+    }
 }
 
 impl Default for EmailVerification {
@@ -121,10 +156,10 @@ impl EmailVerification {
         now: u64,
     ) -> Result<Zeroizing<[u8; 6]>, EmailError> {
         let mut codes = self.codes.lock().map_err(|_| EmailError::Unavailable)?;
-        codes.retain(|_, entry| now.saturating_sub(entry.issued_at) < CODE_TTL);
+        codes.retain(|_, entry| entry.reserved || now.saturating_sub(entry.issued_at) < CODE_TTL);
         if codes
             .get(key)
-            .is_some_and(|entry| now.saturating_sub(entry.issued_at) < COOLDOWN)
+            .is_some_and(|entry| entry.reserved || now.saturating_sub(entry.issued_at) < COOLDOWN)
         {
             return Err(EmailError::Cooldown);
         }
@@ -154,6 +189,7 @@ impl EmailVerification {
                 issued_at: now,
                 attempts: 0,
                 delivered: false,
+                reserved: false,
             },
         );
         Ok(code)
@@ -170,7 +206,22 @@ impl EmailVerification {
     }
 
     pub fn verify_mailbox(&self, recipient: &str, code: &str, now: u64) -> Result<(), EmailError> {
-        self.verify_code(&mailbox_key(recipient), 0, code, now)
+        self.reserve_mailbox(recipient, code, now)?.consume()
+    }
+
+    pub fn reserve_mailbox(
+        &self,
+        recipient: &str,
+        code: &str,
+        now: u64,
+    ) -> Result<MailboxProof<'_>, EmailError> {
+        let key = mailbox_key(recipient);
+        let mut codes = self.codes.lock().map_err(|_| EmailError::Unavailable)?;
+        Self::check(&mut codes, &key, 0, code, now)?.reserved = true;
+        Ok(MailboxProof {
+            cache: self,
+            key: Some(key),
+        })
     }
 
     fn verify_code(
@@ -181,10 +232,23 @@ impl EmailVerification {
         now: u64,
     ) -> Result<(), EmailError> {
         let mut codes = self.codes.lock().map_err(|_| EmailError::Unavailable)?;
+        Self::check(&mut codes, key, version, code, now)?;
+        codes.remove(key);
+        Ok(())
+    }
+
+    fn check<'a>(
+        codes: &'a mut HashMap<CodeKey, Entry>,
+        key: &CodeKey,
+        version: i64,
+        code: &str,
+        now: u64,
+    ) -> Result<&'a mut Entry, EmailError> {
         let entry = codes
             .get_mut(key)
             .filter(|entry| {
                 entry.delivered
+                    && !entry.reserved
                     && entry.version == version
                     && now.saturating_sub(entry.issued_at) < CODE_TTL
             })
@@ -192,11 +256,12 @@ impl EmailVerification {
         if entry.attempts >= MAX_ATTEMPTS {
             return Err(EmailError::TooManyAttempts);
         }
-        entry.attempts += 1;
+        // The lock serializes the attempt check and comparison. An accepted
+        // proof can be rolled back without granting extra *wrong* attempts.
         if bool::from(entry.code.as_slice().ct_eq(code.as_bytes())) {
-            codes.remove(key);
-            return Ok(());
+            return Ok(entry);
         }
+        entry.attempts += 1;
         if entry.attempts == MAX_ATTEMPTS {
             return Err(EmailError::TooManyAttempts);
         }
@@ -465,3 +530,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "mailbox_proof_tests.rs"]
+mod mailbox_tests;

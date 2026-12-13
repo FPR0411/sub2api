@@ -318,9 +318,13 @@ The issuing fixture can now deliver a verification code for an unclaimed `@examp
 
 `POST /api/v1/auth/oauth/pending/create-account` validates bounded input, then checks the browser and session. It shares the locked existing-account transition with send-code. A choice is not authentication. Only new synthetic mailboxes reach the backend-mode and CAPTCHA checks; actual creation remains unsupported. If CAPTCHA is enabled during an existing-account send-code lock wait, the browser keeps its valid session. Coverage: 57/743 mounted, 3 focused matches, 54 partial, 686 unregistered.
 
-### Next slice — P3.23j Pending creation: registration policy and mailbox proof lifecycle
+### Closed slice — P3.23j Pending creation: registration policy and mailbox proof lifecycle
 
-Follow `backend/internal/service/auth_oauth_email_flow.go:87-151`, `auth_service.go:676-692` and the existing Rust code cache. LinuxDo creation checks registration availability before proof, unlike sending a code. Test missing, expired, failed-delivery and wrong codes; preserve the exact mailbox and finite attempt budget. Design single-use proof handling for concurrent requests and cancellation without returning a successful registration or spending a valid code on a 501. Keep normal completion disabled. Then integrate invitations, alias/domain checks, account and identity writes, grants and token publication with rollback and retry tests. Browser and provider acceptance remain separate gates.
+With the LinuxDo mail fixture pinned, creation requires open registration and exact-mailbox proof even if only forced third-party email is enabled. Failed attempts are shared across consumers. A valid code can have only one holder. Cancellation and the current 501 release it without resetting its age or failures; normal mailbox consumers still spend it once. No account, pending-session proof or token is written. Router coverage remains 57/743 (3 focused matches, 54 partial, 686 unregistered).
+
+### Next slice — P3.23k Pending creation: invitation and address eligibility
+
+Compare `backend/internal/service/auth_oauth_email_flow.go:61-82,129-151` with the existing Rust invitation lookup, alias duplicate and domain quota checks. Unlike password signup, validate invitations only after mailbox proof. Exercise missing, invalid, used and available synthetic invitations, disabled policy, alias collisions and an owner appearing during preflight. Keep the hold bounded and release it on cancellation or unsupported completion. Do not spend invitations, create users or publish credentials during preflight. Plan the subsequent atomic creation, identity, grants, adoption, session consumption and token publication tests separately.
 
 ## Delivery gates
 
