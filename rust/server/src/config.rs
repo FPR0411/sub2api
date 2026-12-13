@@ -15,14 +15,22 @@ pub struct RuntimeConfig {
     pub timezone: String,
 }
 
-/// Authorization response only. Do not accept arbitrary provider hosts or
-/// credentials here. Enablement, client values and callback come from the DB.
+/// No outbound OAuth requests unless a local simulation is explicitly chosen.
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MockTokenAuth {
+    ClientSecretPost,
+    ClientSecretBasic,
+    None,
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LinuxDoConnect {
     pub authorize_url: String,
     pub scopes: String,
     pub use_pkce: bool,
+    pub local_token_mock: Option<MockTokenAuth>,
 }
 const LINUXDO_AUTHORIZE: &str = "https://connect.linux.do/oauth2/authorize";
 impl Default for LinuxDoConnect {
@@ -31,6 +39,7 @@ impl Default for LinuxDoConnect {
             authorize_url: LINUXDO_AUTHORIZE.into(),
             scopes: "user".into(),
             use_pkce: false,
+            local_token_mock: None,
         }
     }
 }
@@ -39,6 +48,21 @@ impl LinuxDoConnect {
         let invalid = ConfigError("invalid LinuxDo authorization settings");
         if self.scopes.len() > 512 || self.scopes.chars().any(char::is_control) {
             return Err(invalid);
+        }
+        if self.local_token_mock.is_some() {
+            let Some(url) = oauth_url(&self.authorize_url) else {
+                return Err(invalid);
+            };
+            if url.scheme() != "http"
+                || !numeric_loopback(&url)
+                || !url.port().is_some_and(|port| port >= 1024)
+                || url.query().is_some()
+                || !matches!(url.path(), "/authorize" | "/oauth2/authorize")
+                || url.as_str() != self.authorize_url
+            {
+                return Err(invalid);
+            }
+            return Ok(());
         }
         if self.authorize_url == LINUXDO_AUTHORIZE {
             return Ok(());

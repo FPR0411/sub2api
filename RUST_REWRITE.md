@@ -250,9 +250,13 @@ The LinuxDo binding GET revalidates the browser handoff against the active user 
 
 The binding start now feeds the callback in local HTTP tests. A provider error or incomplete request redirects to the Vue error fragment before cleanup. Once both parameters are present, the callback checks the state, browser key format, optional PKCE verifier syntax, intent and signed binding target. It attaches six cookie deletions before sending the response. A valid envelope still returns 501, not a successful grant, login or account link.
 
-### Next slice — P3.22l bounded LinuxDo token exchange
+### Closed slice — P3.22l bounded LinuxDo token exchange (local mock only)
 
-Compare `backend/internal/handler/auth_linuxdo_oauth.go:632-690` and its response parsers using a local mock with synthetic credentials only. Keep outbound requests disabled by default. Require explicit numeric loopback configuration, disable proxies and redirect following, cap bytes and concurrency, enforce deadlines and redact error details. Exercise authorization-code form fields, optional verifier, supported client authentication, JSON/form replies and rejection paths. Do not forward secrets from existing deployments to a mock. Keep userinfo, synthetic subject mapping, pending session creation and final account linking separate.
+Default callbacks still make no request. An explicit local mock can exercise the authorization-code POST, optional PKCE and three client authentication methods with reserved fixtures. The application shares a no-proxy, no-redirect client with two slots, a total deadline and a bounded response. A mock access token is dropped before userinfo; no pending state or account is created. Real authorization codes and existing installation credentials are not supported by this simulation.
+
+### Next slice — P3.22m LinuxDo mock userinfo and subject mapping
+
+Compare `backend/internal/handler/auth_linuxdo_oauth.go:247-275,692-785,1102-1145`. Add a bounded GET to the same explicitly selected mock origin, with only the mock access token as Bearer. Test nested and missing fields, safe subject grammar and length, synthetic email and fallback username, and denial of redirects or oversized replies. Never link an account by provider email. Fail explicitly before persistence. Keep durable pending sessions, replay protection, grants and final linking separate.
 
 ## Delivery gates
 

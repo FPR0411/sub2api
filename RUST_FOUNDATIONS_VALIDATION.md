@@ -660,3 +660,29 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 141 passed outside the opt-in suites
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Bounded LinuxDo token exchange, local mock only — P3.22l
+
+No route change: the routing block is byte-identical to `77f5a5a1b43ff236ea285928b618b903b6c76666` (52/743 mounted). Go reference `backend/internal/handler/auth_linuxdo_oauth.go:226-245,632-690,909-951,1102-1119`. Tests: `rust/server/tests/panel_postgres/linuxdo_exchange.rs`. All provider requests here are synthetic and local. This does not test the real provider, a browser or a completed binding.
+
+* Without `linuxdo_connect.local_token_mock` even a loopback authorization URL results in zero HTTP requests and 501 before exchange. Explicit `client_secret_post`, `client_secret_basic` or `none` requires canonical numeric loopback HTTP, explicit port >=1024, `/authorize` or `/oauth2/authorize`, no query, fragment or userinfo. `/oauth2/token` uses that same origin. Start and callback both require reserved synthetic settings, not deployment credentials. The configured callback must be the numeric loopback HTTP LinuxDo callback path without a query. The client authentication fields use public fixture constants defined in the transport, never database secret bytes. `none` also accepts an empty secret. Codes require a `mock-` prefix. These are testing conventions, not authentication of a real provider.
+* The reusable client disables proxying, retries and redirects. Two immediately acquired slots cover request and response processing (503 on saturation); a 500 ms connect bound and 2 s deadline replace the Go 30 s timeout. Cancellation drops the permit. Tests observe both stalled requests at the listener before checking overload, dropping them and completing two new exchanges. Other cases cover stalled headers, a partial body, error statuses, redirect traps, malformed and ambiguous credentials, declared and streaming size limits. The accepted boundary was a 65536-byte response with an 8192-byte token. Provider failures give a fixed Vue fragment, not provider text, credentials or a raw error log.
+* A real HTTP listener checked the POST path, client authentication placement, form decoding of special characters, PKCE presence and absence, and lack of forwarded browser cookies. JSON and form replies supply only a validated Bearer token; omitted type defaults to Bearer. Rust rejects duplicate token fields, an error alongside a token, non-Bearer types and unsafe token characters. The collected body and accepted token use zeroizing buffers. No upstream refresh credentials or scope data are persisted. Success stops at `501 LINUXDO_USERINFO_UNSUPPORTED`, leaving user row version, identity count and pending-session count unchanged.
+* Offline `GO111MODULE=off GOPROXY=off go run target/p322l-form.go` extracted form construction and the client-auth switch from the baseline, using `http.Request` for Basic auth, plus its `buildBearerAuthorization` helper. Six synthetic form/method/PKCE combinations and four Bearer checks passed. This was a standard-library comparison, not a Go server run. During implementation a non-Send request borrow across await was fixed by consuming the request and dropping its body. The exact-boundary fixture uses explicit padding rather than an out-of-range format width. Neither compilation issue counted as RED.
+
+Local commands (`SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`):
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked exchange::mock_requires  # RED: valid loopback config rejected
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- linuxdo_start::callback::exchange::mock_requires linuxdo_start::loopback_config  # 2 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked callback::exchange:: -- --ignored --test-threads=1  # RED: 3 behavioral failures, no token POST
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 exchange::deadline_bounds exchange::two_stalled  # RED: 2 behavioral failures
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --include-ignored --test-threads=1 callback::exchange::  # 6 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --include-ignored --test-threads=1 email_binding::linuxdo_start:: email_binding::bind_cookie:: email_binding::identity_start::  # 46 passed including 8 exchange cases
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo fmt --all --check  # passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 148 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 142 passed outside opt-in suites
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

@@ -32,6 +32,7 @@ use sub2api_store::{
 mod admin_key;
 pub(super) mod bind_cookie;
 mod identity_start;
+pub(super) mod linuxdo_exchange;
 pub(super) mod linuxdo_start;
 pub(super) mod oauth_logout;
 pub(super) use identity_start::start_identity_binding;

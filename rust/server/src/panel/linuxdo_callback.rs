@@ -1,6 +1,7 @@
-//! No token request until the exchange is implemented. A valid envelope is
+//! Only a configured loopback fixture may exchange codes. A valid envelope is
 //! neither evidence of an upstream identity nor a completed account link.
 use super::{Entry, PATH, client};
+use crate::panel::linuxdo_exchange::{ExchangeError, MockExchange};
 use crate::{
     AppState,
     auth_http::failure,
@@ -107,7 +108,14 @@ fn signed_id(signed: &str, secret: &str) -> Option<i64> {
     hmac::verify(&key, payload.as_bytes(), &B64.decode(mac).ok()?).ok()?;
     Some(id)
 }
-fn validate(headers: &HeaderMap, state: &str, pkce: bool, secret: &str) -> Response {
+async fn validate(
+    headers: &HeaderMap,
+    state: &str,
+    pkce: bool,
+    secret: &str,
+    mock: Option<(&MockExchange, &str)>,
+    code: &str,
+) -> Response {
     if !cookie(headers, STATE)
         .is_some_and(|v| nonce(&v) && bool::from(v.as_bytes().ct_eq(state.as_bytes())))
     {
@@ -120,7 +128,12 @@ fn validate(headers: &HeaderMap, state: &str, pkce: bool, secret: &str) -> Respo
             "",
         );
     }
-    if pkce && !cookie(headers, VERIFIER).is_some_and(|v| valid_verifier(&v)) {
+    let verifier = if pkce {
+        cookie(headers, VERIFIER)
+    } else {
+        None
+    };
+    if pkce && !verifier.as_ref().is_some_and(|v| valid_verifier(v)) {
         return redirect("missing_verifier", "missing pkce verifier", "");
     }
     let intent = cookie(headers, INTENT);
@@ -143,11 +156,31 @@ fn validate(headers: &HeaderMap, state: &str, pkce: bool, secret: &str) -> Respo
     {
         return redirect("invalid_state", "invalid oauth bind target", "");
     }
-    failure(
-        StatusCode::NOT_IMPLEMENTED,
-        "LINUXDO_EXCHANGE_UNSUPPORTED",
-        "LinuxDo token exchange is not yet supported",
-    )
+    let Some((mock, callback)) = mock else {
+        return failure(
+            StatusCode::NOT_IMPLEMENTED,
+            "LINUXDO_EXCHANGE_UNSUPPORTED",
+            "LinuxDo token exchange is not yet supported",
+        );
+    };
+    match mock
+        .exchange(code, verifier.as_ref().map(|v| v.as_str()), callback)
+        .await
+    {
+        Ok(_access) => failure(
+            StatusCode::NOT_IMPLEMENTED,
+            "LINUXDO_USERINFO_UNSUPPORTED",
+            "LinuxDo user information is not yet supported",
+        ),
+        Err(ExchangeError::Busy) => failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "service temporarily unavailable",
+        ),
+        Err(ExchangeError::Failed) => {
+            redirect("token_exchange_failed", "failed to exchange oauth code", "")
+        }
+    }
 }
 // Keep standard authorization errors recognizable to Vue. Never promote
 // arbitrary callback parameters into a user-facing error code. Provider text
@@ -194,8 +227,15 @@ fn provider_error(error: &str, description: &str, code: &str, state: &str) -> Re
     )
 }
 
-fn handle(request: &Request, pkce: bool, secret: &str) -> Response {
-    let query = request.uri().query().unwrap_or_default();
+async fn handle(
+    request: Request,
+    pkce: bool,
+    secret: &str,
+    mock: Option<(&MockExchange, &str)>,
+) -> Response {
+    let secure = bind_cookie::secure(&request);
+    let (parts, _) = request.into_parts();
+    let query = parts.uri.query().unwrap_or_default();
     if query.len() > 16384 {
         return failure(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -224,10 +264,9 @@ fn handle(request: &Request, pkce: bool, secret: &str) -> Response {
     {
         return redirect("missing_params", "missing code/state", "");
     }
-    let mut response = validate(request.headers(), state, pkce, secret);
+    let mut response = validate(&parts.headers, state, pkce, secret, mock, code).await;
     // Go schedules these six deletions after code/state are present. Attach
     // them before committing the response, including on validation failure.
-    let secure = bind_cookie::secure(request);
     for name in [STATE, VERIFIER, "linuxdo_oauth_redirect", INTENT, TARGET] {
         response
             .headers_mut()
@@ -250,14 +289,18 @@ pub(crate) async fn callback(State(state): State<Arc<AppState>>, request: Reques
             "config not loaded",
         );
     };
-    if let Err(error) = client(panel, Entry::Callback).await {
-        return error;
-    }
+    let mock = state.linuxdo_mock.as_ref();
+    let client = match client(panel, Entry::Callback, mock).await {
+        Ok(client) => client,
+        Err(error) => return error,
+    };
     let mut response = handle(
-        &request,
+        request,
         state.config.linuxdo_connect.use_pkce,
         config.jwt_secret.trim(),
-    );
+        mock.map(|m| (m, client.callback.as_str())),
+    )
+    .await;
     let headers = response.headers_mut();
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));

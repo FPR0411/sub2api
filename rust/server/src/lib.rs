@@ -32,6 +32,7 @@ struct AppState {
     key_hashes: Vec<[u8; 32]>,
     transport: Option<gateway::Transport>,
     panel: Option<panel::Panel>,
+    linuxdo_mock: Option<panel::linuxdo_exchange::MockExchange>,
 }
 
 pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::ConfigError> {
@@ -46,7 +47,9 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
         .drain(..)
         .map(|key| Sha256::digest(key.as_bytes()).into())
         .collect();
+    let linuxdo_mock = panel::linuxdo_exchange::MockExchange::open(&config.linuxdo_connect)?;
     let state = Arc::new(AppState {
+        linuxdo_mock,
         config,
         key_hashes,
         transport,
@@ -345,6 +348,7 @@ mod send_diagnostics {
             config: config::RuntimeConfig::default(),
             key_hashes: Vec::new(),
             transport: None,
+            linuxdo_mock: None,
             panel: None,
         });
         let request = axum::extract::Request::new(axum::body::Body::empty());

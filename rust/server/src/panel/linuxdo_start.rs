@@ -44,7 +44,11 @@ struct Client {
     id: String,
     callback: String,
 }
-async fn client(panel: &Panel, entry: Entry) -> Result<Client, Response> {
+async fn client(
+    panel: &Panel,
+    entry: Entry,
+    mock: Option<&super::linuxdo_exchange::MockExchange>,
+) -> Result<Client, Response> {
     let error = || {
         failure(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -101,10 +105,15 @@ async fn client(panel: &Panel, entry: Entry) -> Result<Client, Response> {
     if oauth_url(callback).is_none() {
         return Err(invalid("oauth redirect url invalid"));
     }
-    if values
+    let secret = values
         .get("linuxdo_connect_client_secret")
-        .is_none_or(|s| s.trim().is_empty())
-    {
+        .unwrap_or_default()
+        .trim();
+    if let Some(mock) = mock {
+        if !mock.accepts(id, secret, callback) {
+            return Err(invalid("oauth local mock requires synthetic settings"));
+        }
+    } else if secret.is_empty() {
         return Err(invalid("oauth client secret not configured"));
     }
     Ok(Client {
@@ -280,7 +289,7 @@ pub(crate) async fn bind(State(state): State<Arc<AppState>>, request: Request) -
             "config not loaded",
         );
     };
-    let client = match client(panel, Entry::Bind).await {
+    let client = match client(panel, Entry::Bind, state.linuxdo_mock.as_ref()).await {
         Ok(client) => client,
         Err(e) => return e,
     };

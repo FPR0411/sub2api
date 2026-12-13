@@ -1,6 +1,9 @@
 //! Drive the actual GET callback with cookies issued by the Rust binding GET.
 //! Neither redirect is followed by an HTTP client.
 use super::*;
+#[path = "linuxdo_exchange.rs"]
+mod exchange;
+
 const API: &str = "/api/v1/auth/oauth/linuxdo/callback";
 const STATE: &str = "linuxdo_oauth_state";
 const BROWSER: &str = "oauth_pending_browser_session";
@@ -16,6 +19,9 @@ async fn started(pkce: bool) -> (Binding, Jar, String) {
     config.linuxdo_connect.use_pkce = pkce;
     config.linuxdo_connect.authorize_url = "http://127.0.0.1:4321/authorize".into();
     b.app = crate::application(config).unwrap();
+    context(b).await
+}
+async fn context(b: Binding) -> (Binding, Jar, String) {
     let start = request(
         &b,
         "?redirect=%2Fprofile&promo_code=fixture",
