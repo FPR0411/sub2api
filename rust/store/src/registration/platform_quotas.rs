@@ -52,7 +52,7 @@ fn decode(raw: &str) -> Option<Layer> {
     Some(layer)
 }
 
-fn snapshot(settings: &[(&str, Option<&str>)]) -> Vec<Value> {
+fn snapshot(settings: &[(&str, Option<&str>)], provider_key: Option<&str>) -> Vec<Value> {
     let get = |key: &str| super::signup_setting(settings, key);
     let read = |key| {
         let raw = get(key);
@@ -65,11 +65,7 @@ fn snapshot(settings: &[(&str, Option<&str>)]) -> Vec<Value> {
         })
     };
     let global = read("default_platform_quotas");
-    let source = if get("auth_source_default_email_grant_on_signup") == "true" {
-        read("auth_source_default_email_platform_quotas")
-    } else {
-        Layer::default()
-    };
+    let source = provider_key.map(read).unwrap_or_default();
     let mut rows = Vec::new();
     for (i, platform) in PLATFORMS.iter().enumerate() {
         let [daily, weekly, monthly] = std::array::from_fn(|j| source[i][j].or(global[i][j]));
@@ -86,9 +82,10 @@ pub(super) async fn persist(
     client: &mut deadpool_postgres::Object,
     user_id: i64,
     settings: &[(&str, Option<&str>)],
+    provider_key: Option<&str>,
     statement_timeout: Duration,
 ) -> Result<(), RegistrationError> {
-    let rows = snapshot(settings);
+    let rows = snapshot(settings, provider_key);
     if rows.is_empty() {
         return Ok(());
     }

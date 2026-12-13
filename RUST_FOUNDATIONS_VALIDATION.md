@@ -1216,3 +1216,26 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 162 passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## P3.23m.2 — Source-specific signup subscriptions and quota snapshots
+
+Parent `9c1f9070175bb14169f3e78644e61533928625dc`. Opted-in fixture store only. The normal password path shares the executor with its own email keys. No HTTP, schema, frontend or Go change.
+
+* RED: absent terms for enabled/disabled LinuxDo, absent global quotas on a malformed override and no final lock on the quota setting. A separate one-slot case observed no post-commit subscription write. GREEN: carry the locked signup snapshot into the two bounded stages, without releasing admission or acquiring a second connection. An independent client held a group row and observed a committed user, invitation, adoption and consumed pending session while the subscription FK check waited. Updating quota settings after that commit did not replace the accepted snapshot. Updating them during pre-commit validation instead rejected the whole signup and allowed a clean retry.
+* Seven cases exercise concurrent submissions and replay, repeated group renewal (2 + 3 days), missing group, unrelated email defaults, explicit zero, null inheritance, source-only platform, invalid override layer, disabled switch and empty terms. With a one-slot pool and 1.5 s operation limit, a blocked subscription timed out, the original client was discarded and the quota stage succeeded. Dropping the future during the post-commit wait released the private hold, permit and client. The committed account remained, no grants were replayed. These are best-effort stages, not guaranteed eventual delivery.
+* Baseline `aa5d53fe81509314f371d53e3b3aa6495ac88b00`. `GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local`, `go run target/p323m2.go`: 80 assertions across eight enabled/empty/malformed combinations. Extracted `auth_service.go:909-982`, `setting_features.go:410-436,1117-1137,1203-1231`, `setting_parse.go:1288-1312`, key function and Go data types; stub settings repository, three representative platforms and no Go server. Unlike the Go handler's finalization inside the pending transaction, Rust performs optional grants only after account commit to avoid granting before session consumption is confirmed.
+* `SUB2API_LOCAL_DB_TESTS=1 CARGO_BUILD_JOBS=2`, serial PostgreSQL 16.16 on `127.0.0.1:55432`, `sub2api_rust_panel_test`, 306 migrations. Cleanup check: four existing groups, 15 panel users by count, no synthetic grant groups, matching identities, pending sessions, decisions, invitations, subscriptions or quota rows. The full panel run changed the settings fingerprint including IDs. Isolated rerun of the seven grant tests preserved IDs, keys, values and timestamps. Running just the existing `invitations::validation_is_read_only_and_uses_the_go_status_contract` (1 passed) reproduced changed IDs with unchanged keys, values and timestamps: `invitations.rs::finish` deletes/reinserts the email settings. No manual ID reset. Suites overlap.
+
+```text
+cargo test -p sub2api-store --lib --offline --locked -- --ignored --test-threads=1 completion_tests::grants::  # RED 4 failed; GREEN 5 passed; expanded 7 passed; isolated cleanup 7 passed
+cargo test -p sub2api-store --lib --offline --locked -- --ignored --test-threads=1 completion_tests::grants::one_slot  # RED 1 failed
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-store --offline --locked --lib -- --ignored --test-threads=1 creation_tests:: registration::staging_tests::  # 30 passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 pending_verify::signup:: linuxdo_exchange::userinfo::tests email_binding:: invitations:: first_bind refresh:: email_verification:: password_registration  # 293 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 304 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 invitations::validation_is_read_only_and_uses_the_go_status_contract  # 1 passed; cleanup comparison
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 162 passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

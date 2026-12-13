@@ -129,7 +129,18 @@ impl LocalStore {
         &self,
         write: impl AsyncFnOnce(&deadpool_postgres::Transaction<'_>) -> Result<T, ProfileError>,
     ) -> Result<T, ProfileError> {
-        let _slot = self
+        self.identity_write_retained(write)
+            .await
+            .map(|(value, _, _)| value)
+    }
+
+    // Post-commit signup stages can continue on the same admission and clean
+    // lease. Neither is handed back on rollback or unconfirmed commit.
+    async fn identity_write_retained<T>(
+        &self,
+        write: impl AsyncFnOnce(&deadpool_postgres::Transaction<'_>) -> Result<T, ProfileError>,
+    ) -> Result<(T, QuarantinedClient, tokio::sync::OwnedSemaphorePermit), ProfileError> {
+        let slot = self
             .admission
             .clone()
             .try_acquire_owned()
@@ -164,7 +175,7 @@ impl LocalStore {
         .await
         .map_err(|_| ProfileError::OutcomeUnknown)??;
         lease.clean = true;
-        result
+        Ok((result?, lease, slot))
     }
 
     pub async fn update_profile(

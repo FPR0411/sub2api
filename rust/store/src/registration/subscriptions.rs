@@ -52,16 +52,13 @@ pub(super) async fn assign(
     client: &mut deadpool_postgres::Object,
     user_id: i64,
     settings: &[(&str, Option<&str>)],
+    provider_key: Option<&str>,
     timezone: &str,
     statement_timeout: Duration,
 ) -> Result<(), RegistrationError> {
     // The caller bounds both settings bytes and total elapsed time. Never retry
     // an uncertain commit: a repeated group extends the previous subscription.
-    let email = signup_setting(settings, "auth_source_default_email_grant_on_signup") == "true";
-    for term in selected(
-        settings,
-        email.then_some("auth_source_default_email_subscriptions"),
-    ) {
+    for term in selected(settings, provider_key) {
         let tx = client.transaction().await.map_err(database_error)?;
         configure_transaction(&tx, statement_timeout).await?;
         tx.query_one("SELECT set_config('TimeZone',$1,true)", &[&timezone])

@@ -18,6 +18,24 @@ use crate::{
 };
 use std::time::Duration;
 
+// These keys are selected by the trusted signup path, never from the request.
+// First-bind grants have a different switch and transaction contract.
+pub(crate) struct SignupKeys {
+    pub(crate) enabled: &'static str,
+    pub(crate) subscriptions: &'static str,
+    pub(crate) quotas: &'static str,
+}
+const EMAIL: SignupKeys = SignupKeys {
+    enabled: "auth_source_default_email_grant_on_signup",
+    subscriptions: "auth_source_default_email_subscriptions",
+    quotas: "auth_source_default_email_platform_quotas",
+};
+pub(crate) const LINUXDO: SignupKeys = SignupKeys {
+    enabled: "auth_source_default_linuxdo_grant_on_signup",
+    subscriptions: "auth_source_default_linuxdo_subscriptions",
+    quotas: "auth_source_default_linuxdo_platform_quotas",
+};
+
 fn signup_setting<'a>(settings: &[(&str, Option<&'a str>)], key: &str) -> &'a str {
     settings
         .iter()
@@ -338,14 +356,8 @@ impl LocalStore {
         let mut slot = Some(lease);
         let id = user.id;
         let statement = self.limits.statement_timeout;
-        self.signup_stage(&mut slot, "subscriptions", async |client| {
-            subscriptions::assign(client, id, settings, self.server_timezone(), statement).await
-        })
-        .await;
-        self.signup_stage(&mut slot, "platform quota snapshot", async |client| {
-            platform_quotas::persist(client, id, settings, statement).await
-        })
-        .await;
+        self.apply_signup_defaults(&mut slot, id, settings, &EMAIL)
+            .await;
         let profile = self
             .signup_stage(&mut slot, "affiliate profile", async |client| {
                 affiliate::initialize(client, id, statement).await
@@ -367,6 +379,43 @@ impl LocalStore {
             user = updated;
         }
         Ok(user)
+    }
+
+    /// Only for a confirmed, newly committed user. Keep the caller's admission
+    /// permit and reuse its clean connection. Each optional stage is bounded
+    /// and attempted once; never turn a failed grant into a registration retry.
+    pub(crate) async fn apply_signup_defaults(
+        &self,
+        slot: &mut Option<QuarantinedClient>,
+        id: i64,
+        settings: &[(&str, Option<&str>)],
+        source: &SignupKeys,
+    ) {
+        let enabled = signup_setting(settings, source.enabled) == "true";
+        let statement = self.limits.statement_timeout;
+        self.signup_stage(slot, "subscriptions", async |client| {
+            subscriptions::assign(
+                client,
+                id,
+                settings,
+                enabled.then_some(source.subscriptions),
+                self.server_timezone(),
+                statement,
+            )
+            .await
+        })
+        .await;
+        self.signup_stage(slot, "platform quota snapshot", async |client| {
+            platform_quotas::persist(
+                client,
+                id,
+                settings,
+                enabled.then_some(source.quotas),
+                statement,
+            )
+            .await
+        })
+        .await;
     }
 
     // Only a confirmed commit or rollback permits reuse. Dropping a failed

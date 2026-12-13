@@ -454,3 +454,6 @@ async fn commit_error_drops_private_hold_without_replaying_the_operation() {
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     assert_eq!(state, EMPTY);
 }
+
+#[path = "linuxdo_grant_tests.rs"]
+mod grants;

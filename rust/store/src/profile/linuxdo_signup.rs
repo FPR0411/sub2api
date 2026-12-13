@@ -6,13 +6,13 @@ use crate::{
     identity::{Identity, read_identity_row},
     profile::{LinuxDoFixtureChoice, LinuxDoFixtureSignup, first_bind, pending_logout},
     registration::{
-        CheckedAccount, DomainQuota, Invitation, PasswordRegistration, RegistrationError,
+        CheckedAccount, DomainQuota, Invitation, LINUXDO, PasswordRegistration, RegistrationError,
         check_staged_settings, stage_account, unmet_suffix_allowlist,
     },
     settings::{Setting, SettingsError, SettingsLimits, read_rows},
 };
 
-const SWITCH: &str = "auth_source_default_linuxdo_grant_on_signup";
+const SWITCH: &str = LINUXDO.enabled;
 const BALANCE: &str = "auth_source_default_linuxdo_balance";
 const CONCURRENCY: &str = "auth_source_default_linuxdo_concurrency";
 const KEYS: &[&str] = &[
@@ -30,6 +30,10 @@ const KEYS: &[&str] = &[
     "invitation_code_enabled",
     "default_balance",
     "default_concurrency",
+    "default_subscriptions",
+    "default_platform_quotas",
+    LINUXDO.subscriptions,
+    LINUXDO.quotas,
     SWITCH,
     BALANCE,
     CONCURRENCY,
@@ -195,36 +199,44 @@ impl LocalStore {
         if password_hash.len() != 60 || password_hash.contains('\0') {
             return Err(RegistrationError::InvalidInput.into());
         }
-        self.identity_write(async move |tx| {
-            let locked = request.lock(tx, safe).await?;
-            let staged = locked
-                .stage_signup(password_hash, invitation, quota, choice, address_policy)
-                .await?;
-            // Only commit an owner the existing mock login can actually resolve.
-            super::super::super::lock_user(tx, Some(staged.user_id), "")
-                .await?
-                .ok_or(ProfileError::Missing)?;
-            let user = read_identity_row(tx, staged.user_id).await?;
-            if user.role != "user"
-                || user.status != "active"
-                || user.totp_enabled
-                || user.signup_source != "linuxdo"
-                || user.email != email
-            {
-                return Err(ProfileError::CredentialsChanged);
-            }
-            let bound = staged.get("session_binding_enabled") == Some("true");
-            let held = prepare(&user, bound).ok_or(ProfileError::Store(StoreError::Busy))?;
-            staged.recheck(tx).await?;
-            if !pending_logout::consume_locked(tx, receipt.session).await?
-                || !receipt.live()
-                || !ready(&held)
-            {
-                // Returning Ok(None) here would commit the user and the claim.
-                return Err(ProfileError::CredentialsChanged);
-            }
-            Ok((held, user))
-        })
-        .await
+        let ((held, user, staged), lease, _admitted) = self
+            .identity_write_retained(async move |tx| {
+                let locked = request.lock(tx, safe).await?;
+                let staged = locked
+                    .stage_signup(password_hash, invitation, quota, choice, address_policy)
+                    .await?;
+                // Only commit an owner the existing mock login can actually resolve.
+                super::super::super::lock_user(tx, Some(staged.user_id), "")
+                    .await?
+                    .ok_or(ProfileError::Missing)?;
+                let user = read_identity_row(tx, staged.user_id).await?;
+                if user.role != "user"
+                    || user.status != "active"
+                    || user.totp_enabled
+                    || user.signup_source != "linuxdo"
+                    || user.email != email
+                {
+                    return Err(ProfileError::CredentialsChanged);
+                }
+                let bound = staged.get("session_binding_enabled") == Some("true");
+                let held = prepare(&user, bound).ok_or(ProfileError::Store(StoreError::Busy))?;
+                staged.recheck(tx).await?;
+                if !pending_logout::consume_locked(tx, receipt.session).await?
+                    || !receipt.live()
+                    || !ready(&held)
+                {
+                    // Returning Ok(None) here would commit the user and the claim.
+                    return Err(ProfileError::CredentialsChanged);
+                }
+                Ok((held, user, staged))
+            })
+            .await?;
+        // Use the exact settings snapshot accepted by the final row check.
+        // Keep credentials private while optional stages run outside the tx.
+        let settings: Vec<_> = KEYS.iter().map(|&key| (key, staged.get(key))).collect();
+        let mut slot = Some(lease);
+        self.apply_signup_defaults(&mut slot, user.id, &settings, &LINUXDO)
+            .await;
+        Ok((held, user))
     }
 }
