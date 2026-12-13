@@ -1,7 +1,10 @@
-//! Bind with an optional display name edit. Only an unmodified fixture
+//! Bind with optional name and URL adoption. Only an unmodified fixture
 //! issued by this process may enter this transaction. No login or tokens.
-use super::{LinuxDoFixtureReceipt, LocalStore, ProfileError, lock_target, read_error};
-use crate::profile::{first_bind, pending_logout};
+use super::{
+    LinuxDoFixtureChoice, LinuxDoFixtureReceipt, LocalStore, ProfileError, linuxdo_avatar_allowed,
+    lock_target, read_error,
+};
+use crate::profile::{StoredAvatar, first_bind, pending_logout, upsert_avatar};
 use deadpool_postgres::Transaction;
 use std::time::Duration;
 
@@ -19,7 +22,7 @@ impl LocalStore {
         receipt: LinuxDoFixtureReceipt,
         token: &str,
         browser: &str,
-        adopt_name: bool,
+        choice: LinuxDoFixtureChoice,
     ) -> Result<bool, ProfileError> {
         if std::env::var("SUB2API_LOCAL_DB_TESTS").as_deref() != Ok("1")
             || !receipt.live()
@@ -44,7 +47,10 @@ impl LocalStore {
                     .query_opt(
                         "SELECT CASE WHEN $6::boolean AND
                                    octet_length(upstream_identity_claims->>'suggested_display_name') <= 512
-                                THEN upstream_identity_claims->>'suggested_display_name' END
+                                THEN upstream_identity_claims->>'suggested_display_name' END,
+                                CASE WHEN $7::boolean AND
+                                   octet_length(upstream_identity_claims->>'suggested_avatar_url') <= 2048
+                                THEN upstream_identity_claims->>'suggested_avatar_url' END
                            FROM public.pending_auth_sessions
                          WHERE id=$1 AND session_token=$2 AND browser_session_key=$3 AND target_user_id=$4
                            AND xmin::text::bigint=$5 AND intent='bind_current_user'
@@ -60,7 +66,8 @@ impl LocalStore {
                             &browser,
                             &target,
                             &receipt.session_version,
-                            &adopt_name,
+                            &choice.adopt_name,
+                            &choice.adopt_avatar,
                         ],
                     )
                     .await
@@ -69,7 +76,7 @@ impl LocalStore {
                     return Ok(false);
                 };
                 // Never accept a name from the request or the earlier HTTP snapshot.
-                let name = if adopt_name {
+                let name = if choice.adopt_name {
                     let raw: Option<&str> = row.try_get(0).map_err(read_error)?;
                     let Some(value) = raw.and_then(adopted_name) else {
                         return Ok(false);
@@ -78,7 +85,18 @@ impl LocalStore {
                 } else {
                     None
                 };
-                bind(tx, session, target, name.as_deref()).await?;
+                // Applying a missing or disallowed URL must never delete the old
+                // avatar. Recheck the locked value with the same rule as the prompt.
+                let avatar = if choice.adopt_avatar {
+                    let raw: Option<&str> = row.try_get(1).map_err(read_error)?;
+                    let Some(url) = raw.map(str::trim).filter(|v| linuxdo_avatar_allowed(v)) else {
+                        return Ok(false);
+                    };
+                    Some(url)
+                } else {
+                    None
+                };
+                bind(tx, session, target, name.as_deref(), avatar).await?;
                 first_bind::apply(
                     tx,
                     target,
@@ -86,6 +104,10 @@ impl LocalStore {
                     first_bind::Source::LinuxDo,
                 )
                 .await?;
+                if let Some(url) = avatar {
+                    // Match Go: the avatar write follows the grant, still in this transaction.
+                    upsert_avatar(tx, target, &StoredAvatar::remote_url(url)).await?;
+                }
                 if !receipt.live() || !pending_logout::consume_locked(tx, session).await? {
                     // An Ok(false) here would commit the preceding writes.
                     return Err(ProfileError::CredentialsChanged);
@@ -115,7 +137,17 @@ async fn bind(
     session: i64,
     target: i64,
     name: Option<&str>,
+    avatar: Option<&str>,
 ) -> Result<(), ProfileError> {
+    // Overlay only fields explicitly selected from the locked provider claims.
+    let mut edits = serde_json::Map::new();
+    if let Some(value) = name {
+        edits.insert("display_name".into(), value.into());
+    }
+    if let Some(url) = avatar {
+        edits.insert("avatar_url".into(), url.into());
+    }
+    let edits = serde_json::Value::Object(edits).to_string();
     // The provider triple is unique. Resolve concurrent claims through that
     // index; never transfer a foreign identity (including a soft-deleted owner).
     let row = tx
@@ -123,8 +155,7 @@ async fn bind(
             "INSERT INTO public.auth_identities AS i
                 (user_id,provider_type,provider_key,provider_subject,metadata)
              SELECT target_user_id,provider_type,provider_key,provider_subject,
-                    upstream_identity_claims || CASE WHEN $3::text IS NULL THEN '{}'::jsonb
-                      ELSE jsonb_build_object('display_name',$3::text) END
+                    upstream_identity_claims || $3::text::jsonb
                FROM public.pending_auth_sessions WHERE id=$1 AND target_user_id=$2
                 AND octet_length(upstream_identity_claims::text)<=65536
              ON CONFLICT (provider_type,provider_key,provider_subject) DO UPDATE
@@ -132,13 +163,13 @@ async fn bind(
               WHERE i.user_id=excluded.user_id AND jsonb_typeof(i.metadata)='object'
                 AND octet_length((i.metadata || excluded.metadata)::text)<=65536
              RETURNING i.id,octet_length(i.metadata::text)<=65536",
-            &[&session, &target, &name],
+            &[&session, &target, &edits],
         )
         .await
         .map_err(read_error)?
         .ok_or(ProfileError::IdentityConflict)?;
     let identity: i64 = row.try_get(0).map_err(read_error)?;
-    // The new display_name can put even a fresh identity over the cap.
+    // The selected fields can put even a fresh identity over the cap.
     if !row.try_get::<_, bool>(1).map_err(read_error)? {
         return Err(ProfileError::DataLimit);
     }
@@ -165,10 +196,10 @@ async fn bind(
         .execute(
             "INSERT INTO public.identity_adoption_decisions
                (pending_auth_session_id,identity_id,adopt_display_name,adopt_avatar)
-             SELECT $1::bigint,$2::bigint,$3::boolean,false WHERE NOT EXISTS
+             SELECT $1::bigint,$2::bigint,$3::boolean,$4::boolean WHERE NOT EXISTS
                (SELECT 1 FROM public.identity_adoption_decisions WHERE identity_id=$2)
              ON CONFLICT (pending_auth_session_id) DO NOTHING",
-            &[&session, &identity, &name.is_some()],
+            &[&session, &identity, &name.is_some(), &avatar.is_some()],
         )
         .await
         .map_err(read_error)?;

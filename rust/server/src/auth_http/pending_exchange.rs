@@ -1,4 +1,4 @@
-//! Only a local LinuxDo fixture may confirm a binding, with optional name adoption.
+//! Only a local LinuxDo fixture may confirm a binding, with optional name and avatar adoption.
 //! Never issue a login or accept client-supplied identity or target fields.
 use super::{AppState, Panel, bad_request, bounded_body, clock, failure, peer, rate, unavailable};
 use crate::panel::{bind_cookie, linuxdo_exchange::MockExchange, oauth_logout};
@@ -8,7 +8,7 @@ use axum::{
     response::Response,
 };
 use std::sync::Arc;
-use sub2api_store::profile::PendingExchange;
+use sub2api_store::profile::{LinuxDoFixtureChoice, PendingExchange, linuxdo_avatar_allowed};
 
 // Go checks the type of *every* occurrence of a recognized field. Parsing
 // through Value first could hide an invalid value behind a later valid one.
@@ -53,25 +53,6 @@ fn decision(bytes: &[u8]) -> Result<Decision, Response> {
         .map_err(|_| bad_request("Invalid request: malformed JSON body"))
 }
 
-// Vue renders the avatar as an image. Never pass arbitrary schemes, credentials,
-// ports, query parameters or off-site tracking URLs through this projection.
-fn safe_avatar(url: &str) -> bool {
-    [
-        "https://linux.do/user_avatar/",
-        "https://cdn.linux.do/user_avatar/",
-    ]
-    .iter()
-    .any(|prefix| {
-        url.strip_prefix(prefix).is_some_and(|tail| {
-            tail.split('/').all(|part| {
-                !matches!(part, "" | "." | "..")
-                    && part
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-            })
-        })
-    })
-}
 fn suggestion(redirect: &str, display_name: &str, avatar: &str) -> Option<Response> {
     if !crate::profile::local_return_path(redirect)
         || redirect.contains("://")
@@ -87,7 +68,7 @@ fn suggestion(redirect: &str, display_name: &str, avatar: &str) -> Option<Respon
     let url = avatar.trim();
     if (name.is_empty() && url.is_empty())
         || name.chars().any(char::is_control)
-        || (!url.is_empty() && !safe_avatar(url))
+        || (!url.is_empty() && !linuxdo_avatar_allowed(url))
     {
         return None;
     }
@@ -156,7 +137,7 @@ async fn confirm(
     token: &str,
     browser: &str,
     mock: &MockExchange,
-    adopt_name: bool,
+    choice: LinuxDoFixtureChoice,
     secure: bool,
 ) -> Option<Response> {
     let receipt = mock.receipt(token)?;
@@ -175,7 +156,7 @@ async fn confirm(
     let mut reply = suggestion(&redirect, &display_name, &avatar)?;
     match panel
         .store
-        .confirm_linuxdo_fixture(receipt, token, browser, adopt_name)
+        .confirm_linuxdo_fixture(receipt, token, browser, choice)
         .await
     {
         Ok(true) => {
@@ -213,13 +194,18 @@ async fn preflight(
         Some(token) => match oauth_logout::pending_browser(&parts.headers) {
             None => Ok(PendingExchange::BrowserMismatch),
             Some(browser) => {
-                if let Some(adopt_name) = choice.display_name
-                    && choice.avatar == Some(false)
-                    && let Some(mock) = fixture
-                    && let Some(result) =
-                        confirm(panel, &token, &browser, mock, adopt_name, secure).await
+                if let (Some(adopt_name), Some(adopt_avatar), Some(mock)) =
+                    (choice.display_name, choice.avatar, fixture)
                 {
-                    return Ok(result);
+                    let edits = LinuxDoFixtureChoice {
+                        adopt_name,
+                        adopt_avatar,
+                    };
+                    if let Some(result) =
+                        confirm(panel, &token, &browser, mock, edits, secure).await
+                    {
+                        return Ok(result);
+                    }
                 }
                 panel
                     .store

@@ -348,3 +348,6 @@ async fn confirmation_lock_timeout_does_not_burn_the_pair() {
 
 #[path = "linuxdo_name.rs"]
 mod name;
+
+#[path = "linuxdo_avatar.rs"]
+mod avatar;

@@ -278,9 +278,13 @@ Two explicit false values confirm a LinuxDo binding without changing the profile
 
 The issuing mock now accepts `adopt_display_name=true, adopt_avatar=false` as well as two false values. The same transaction re-reads the bounded suggestion from the locked session, trims it, keeps the first 100 Unicode scalars and updates the username and identity display name. It preserves the original suggestion and avatar. Seven new tests cover profile readback, metadata limits, ownership, retry, concurrent decisions and rollback. No new route or production write path (53/743 mounted).
 
-### Next slice — P3.22s isolated avatar adoption
+### Closed slice — P3.22s isolated avatar adoption
 
-Compare `backend/internal/handler/auth_oauth_pending_flow.go:1198-1233,1266-1269` with `backend/internal/service/user_service.go:560-579,601-630`. For an eligible mock with a safe avatar, test explicit avatar-only and combined choices. Reuse the profile upsert in the existing binding transaction, store the selected URL as `remote_url` without fetching it, keep the current HTTPS allowlist and verify profile readback, metadata limits, stale receipts and rollback. Do not treat missing or unsafe suggestions as authorization to clear an avatar. Real provider verification and login remain separate.
+The original mock accepts all four explicit name/avatar choices for eligible suggestions. The prompt and locked session use the same LinuxDo URL policy. The normal profile and binding paths share the `remote_url` record constructor and database upsert. The binding transaction writes the avatar after the first-bind grant, without fetching a picture. Eight focused cases cover profile readback, failed writes, races and the stricter missing/unsafe avatar rule. This closes the synthetic profile selection cases, not live provider binding. No route added (53/743).
+
+### Next slice — P3.23a LinuxDo login start (GET and POST)
+
+Implement the public login initiation methods on `/api/v1/auth/oauth/linuxdo/start` against `backend/internal/server/routes/auth.go:75-78` and `backend/internal/handler/auth_linuxdo_oauth.go:82-154`. Share authorization URL, browser cookie, redirect and PKCE handling with the binding start. Check Go and Vue for the method-specific response, backend mode, action captcha, POST rate limit, promo and explicit binding intent. Fail closed when a required control is unavailable. Do not follow redirects or treat a successful start as proof of provider login. Keep trusted exchange, login completion and non-fixture binding open.
 
 ## Delivery gates
 

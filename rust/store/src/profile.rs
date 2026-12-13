@@ -5,7 +5,9 @@ mod pending_exchange;
 pub use pending_exchange::PendingExchange;
 mod pending_linuxdo;
 mod pending_logout;
-pub use pending_linuxdo::{LinuxDoFixtureReceipt, PendingLinuxDoFixture};
+pub use pending_linuxdo::{
+    LinuxDoFixtureChoice, LinuxDoFixtureReceipt, PendingLinuxDoFixture, linuxdo_avatar_allowed,
+};
 mod sessions;
 pub use sessions::{SessionAudit, SessionEvent};
 mod unbind;
@@ -40,6 +42,21 @@ pub struct StoredAvatar {
     pub content_type: String,
     pub byte_size: i64,
     pub sha256: String,
+}
+
+impl StoredAvatar {
+    /// Build a remote reference without fetching content. Callers first validate
+    /// the URL according to the profile or provider-specific rules.
+    pub fn remote_url(url: &str) -> Self {
+        Self {
+            storage_provider: "remote_url".into(),
+            storage_key: String::new(),
+            url: url.into(),
+            content_type: String::new(),
+            byte_size: 0,
+            sha256: String::new(),
+        }
+    }
 }
 #[derive(Clone, Eq, PartialEq)]
 pub struct StoredAuthIdentity {
@@ -394,6 +411,34 @@ fn read_error(error: tokio_postgres::Error) -> ProfileError {
     ProfileError::Store(database_error(error))
 }
 
+// Shared by the regular profile update and the local OAuth binding. The
+// caller owns the transaction and must already hold the user row lock.
+async fn upsert_avatar(
+    tx: &deadpool_postgres::Transaction<'_>,
+    user_id: i64,
+    avatar: &StoredAvatar,
+) -> Result<(), ProfileError> {
+    let size = i32::try_from(avatar.byte_size).map_err(|_| ProfileError::DataLimit)?;
+    if avatar.url.len() > MAX_AVATAR_URL_BYTES {
+        return Err(ProfileError::DataLimit);
+    }
+    let changed = tx.execute(
+        "INSERT INTO public.user_avatars(user_id,storage_provider,storage_key,url,content_type,byte_size,sha256)
+         VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(user_id) DO UPDATE SET
+           storage_provider=EXCLUDED.storage_provider,storage_key=EXCLUDED.storage_key,
+           url=EXCLUDED.url,content_type=EXCLUDED.content_type,byte_size=EXCLUDED.byte_size,
+           sha256=EXCLUDED.sha256,updated_at=statement_timestamp()",
+        &[
+            &user_id, &avatar.storage_provider, &avatar.storage_key, &avatar.url,
+            &avatar.content_type, &size, &avatar.sha256,
+        ],
+    ).await.map_err(read_error)?;
+    if changed != 1 {
+        return Err(ProfileError::Missing);
+    }
+    Ok(())
+}
+
 async fn update_transaction(
     client: &mut deadpool_postgres::Object,
     user_id: i64,
@@ -434,20 +479,7 @@ async fn update_transaction(
     }
     let user = read_identity_row(&tx, user_id).await?;
     match patch.avatar {
-        Some(Some(avatar)) => {
-            let size = i32::try_from(avatar.byte_size).map_err(|_| ProfileError::DataLimit)?;
-            if avatar.url.len() > MAX_AVATAR_URL_BYTES {
-                return Err(ProfileError::DataLimit);
-            }
-            tx.execute(
-                "INSERT INTO public.user_avatars(user_id,storage_provider,storage_key,url,content_type,byte_size,sha256)
-                 VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(user_id) DO UPDATE SET
-                   storage_provider=EXCLUDED.storage_provider,storage_key=EXCLUDED.storage_key,
-                   url=EXCLUDED.url,content_type=EXCLUDED.content_type,byte_size=EXCLUDED.byte_size,
-                   sha256=EXCLUDED.sha256,updated_at=statement_timestamp()",
-                &[&user_id,&avatar.storage_provider,&avatar.storage_key,&avatar.url,&avatar.content_type,&size,&avatar.sha256],
-            ).await.map_err(read_error)?;
-        }
+        Some(Some(avatar)) => upsert_avatar(&tx, user_id, avatar).await?,
         Some(None) => {
             tx.execute(
                 "DELETE FROM public.user_avatars WHERE user_id=$1",

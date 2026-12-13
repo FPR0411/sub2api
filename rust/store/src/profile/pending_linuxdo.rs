@@ -2,6 +2,35 @@
 use super::{LocalStore, ProfileError, read_error};
 use serde_json::{Value, json};
 
+// Both choices must be explicit. Do not accept a caller-supplied URL or name.
+pub struct LinuxDoFixtureChoice {
+    pub adopt_name: bool,
+    pub adopt_avatar: bool,
+}
+
+// Vue renders the avatar as an image. Never pass arbitrary schemes, credentials,
+// ports, query parameters or off-site tracking URLs through this projection.
+pub fn linuxdo_avatar_allowed(url: &str) -> bool {
+    if url.len() > 2048 {
+        return false;
+    }
+    [
+        "https://linux.do/user_avatar/",
+        "https://cdn.linux.do/user_avatar/",
+    ]
+    .iter()
+    .any(|prefix| {
+        url.strip_prefix(prefix).is_some_and(|tail| {
+            tail.split('/').all(|part| {
+                !matches!(part, "" | "." | "..")
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            })
+        })
+    })
+}
+
 pub struct PendingLinuxDoFixture<'a> {
     pub target: i64,
     pub browser: &'a str,

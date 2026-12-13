@@ -840,3 +840,25 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 150 passed outside opt-in suites
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## LinuxDo fixture avatar adoption — P3.22s
+
+The parent was `975ff39a2b1a377a7dc6665d45dea3433dc416da`. Route coverage is unchanged at 53/743 (three focused matches and 50 partial). The P3.22r requirement that `adopt_avatar` be false is lifted **only** for a valid stored suggestion issued by the same in-process mock on the disposable panel database. Both booleans are required. Ordinary JSON configuration, non-fixture completion, live exchange and login are unchanged.
+
+* Baseline `aa5d53fe81509314f371d53e3b3aa6495ac88b00`: `backend/internal/handler/auth_oauth_pending_flow.go:1124-1128,1194-1269`, `backend/internal/service/user_service.go:272-279,560-579,601-630` and `backend/internal/repository/user_profile_identity_repo.go:766-802`. Vue shows a suggested image and submits two choices (`frontend/src/views/auth/LinuxDoCallbackView.vue:55-69,391-424,657-679`). No browser run. `GO111MODULE=off GOPROXY=off go run target/p322s.go` used extracted Go helpers and selection/metadata statements with minimal adapters (inline branch unused). Four remote references, four invalid/skip cases and 16 choice overlays passed. Not a full Go or Ent run.
+* Deliberate differences: Go's general remote validator accepts HTTP and other hosts, and the pending handler can skip a missing or invalid image while continuing. The isolated Rust flow only projects and adopts a bounded HTTPS `user_avatar` path on `linux.do` or `cdn.linux.do` (2048 bytes, ASCII path segments, no query, fragment, port, credentials or dot segments). An explicit request to adopt a missing or unsafe image returns 501 without clearing the existing avatar or consuming the pair. This narrower rule does not change the normal profile URL policy.
+* The request cannot supply a URL or target. After the existing user and session locks, the store validates the selected suggestion again. It overlays only chosen metadata keys, checks the 65536-byte merged limit, records both booleans and applies first-bind defaults. The shared avatar upsert then sets `remote_url` with empty key, content type and hash and zero size, before consumption and commit. No image is downloaded. Both `/api/v1/auth/me` and `/api/v1/user/profile` report the URL and LinuxDo source in their respective tests. A lock timeout at the avatar write rolls back the preceding name, identity, decision and grant, including balance and concurrency. Missing subscription rollback, retry, replay, competing choices, foreign ownership, changed rows and exact-limit retry were also exercised.
+* Local PostgreSQL 16.16, `SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`. Post-test counts: 306 migrations, 15 pre-existing fixture users and two pre-existing avatars, no pending sessions, adoption decisions or matching synthetic LinuxDo identities. No provider calls, migration, deployment or browser acceptance.
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 confirmation::avatar::  # RED: four 501 vs 200/500 failures, two rejection cases passed; GREEN: six passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 issuance::confirmation:: issuance::issued_pair_reaches pending_exchange::suggestion::  # 32 passed after adding metadata and ownership cases
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 avatar issuance::confirmation:: pending_exchange::suggestion:: issuance::issued_pair_reaches  # 35 passed after sharing remote fields and aligning grant order
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 linuxdo_exchange::userinfo::tests email_binding:: first_bind  # 139 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 199 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 150 passed outside opt-in suites
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

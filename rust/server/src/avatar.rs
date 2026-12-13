@@ -48,14 +48,7 @@ pub(super) fn normalize(raw: &str) -> Result<Option<StoredAvatar>, AvatarError> 
     {
         return Err(AvatarError::Invalid);
     }
-    Ok(Some(StoredAvatar {
-        storage_provider: "remote_url".into(),
-        storage_key: String::new(),
-        url: raw.into(),
-        content_type: String::new(),
-        byte_size: 0,
-        sha256: String::new(),
-    }))
+    Ok(Some(StoredAvatar::remote_url(raw)))
 }
 
 fn normalize_inline(raw: &str, inline: &str) -> Result<StoredAvatar, AvatarError> {
