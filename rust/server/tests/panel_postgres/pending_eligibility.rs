@@ -256,3 +256,6 @@ async fn cancelling_waiting_request_releases_proof_and_allows_retry() {
     preserved(&retry, 501, UNSUPPORTED);
     assert!(same && clean_codes);
 }
+
+#[path = "pending_creation_guard.rs"]
+mod guard;

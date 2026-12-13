@@ -330,11 +330,15 @@ The pinned LinuxDo fixture validates invitations only after proof. A duplicate i
 
 `CheckedAccount` keeps the bounded input and domain validation ahead of admission. `stage_account` applies the same advisory locks, duplicate checks, user insert and conditional invitation claim inside the caller's READ COMMITTED transaction. It returns an uncommitted user ID, not a token. The password path rolls back on error and rechecks the expected settings after a claim wait. Store tests exercise identity uniqueness failure, stale invitation, explicit rejection, cancellation and visibility from a second connection. This step still inserts the email source, not a LinuxDo signup. There is no pending HTTP creation yet. Coverage stays 57/743 (3 focused matches, 54 partial, 686 unregistered).
 
-### Next slice — P3.23l.2 Guard the LinuxDo transaction with a live pending receipt
+### Closed slice — P3.23l.2 Locked pending creation receipt
 
-Use `profile/linuxdo_select.rs` and `linuxdo_unlinked.rs` to share the locked original-receipt check, not a target supplied by the browser. Test the real mock issuer, original session version, browser, expiry, unlinked identity, policy and concurrent completion in the opted-in database. Only a validated LinuxDo path may set the provider signup source and defaults. Compose `registration::stage_account` inside the same transaction, never call `create_password_account` from it. Errors after writes must roll back, not return `Ok(None)`.
+`PreparedSession` separates the validated fixture input from issuance on a caller-owned transaction. `CreationRequest::lock` validates the original unlinked receipt, browser, row version, policy stamp, ownership and projection under the session lock. The pending endpoint repeats this check after successful invitation and address preflight, then rechecks backend mode, CAPTCHA and registration before 501. The issuer, locked receipt, staged email account and once-only session consumption ran together in a rollback-only store test. This is not an HTTP account creation or provider binding. Coverage remains 57/743 (3 focused matches, 54 partial, 686 unregistered).
 
-Compare `backend/internal/service/auth_oauth_email_flow.go:148-183,274-351` and `backend/internal/handler/auth_oauth_pending_flow.go:1796-1893`. Later gates: adoption, provider identity and signup effects, transactional browser session consumption, bounded password hashing, reserved refresh and proof finalization, response after confirmed commit, then pending bind-login. Do not expose success early or replay uncertain writes.
+### Next slice — P3.23l.3 LinuxDo-specific signup source and identity write
+
+Implement the provider-specific store step under the same locked transaction, with rollback tests before exposing success. Use `rust/store/src/profile/linuxdo_select.rs`, `linuxdo_creation_tests.rs`, `linuxdo_confirm.rs` and `registration::stage_account`. The existing bind helper requires a target; signup starts without one. Never accept a target, provider, grant or profile from untrusted fields. Check the original exact provider subject and deadlines again after waits. Reject conflicts without transferring identity, spending an invitation or leaving a user. Do not run a first-bind grant as a second signup grant.
+
+Compare `backend/internal/service/auth_oauth_email_flow.go:148-183,274-351` and `backend/internal/handler/auth_oauth_pending_flow.go:1796-1893`. Remaining gates: source defaults and adoption, signup effects, session consumption, bounded password hashing, reserved refresh and proof finalization, response after confirmed commit, then pending bind-login. Do not replay uncertain writes.
 
 ## Delivery gates
 

@@ -1124,3 +1124,26 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 158 passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## Locked pending creation receipt — P3.23l.2
+
+Parent `324127cabbc43582263b31116c5dcbf15b7c60e7`. No live provider, browser, new route, schema or Go/Vue change. Completion remains unsupported.
+
+* A disposable connection blocked invitation reads. An initial test setup mutated the session too early and blocked four requests on the wrong row. After moving all mutations behind the observed invitation wait, seven assertions failed for the intended reason (501). Now expiry and consumption return 401, a replaced row or newly linked identity returns 404, a competing target returns 400, registration closure returns 403 and enabled but unconfigured CAPTCHA returns 503. The tests check cookies, no grant of credentials or adoption, unspent invitations and reuse of the same proof where appropriate. Preflight is not authorization for a future write.
+* The store extracts a validated mock issuer and transaction-borrowing creation guard. Rollback-only tests compose actual fixture issuance, original receipt and browser checks, mailbox staging and single consumption, then verify the user is gone and the session usable again. Additional tests reject foreign browser/token, unsafe projection, policy drift and malformed synthetic addresses at the storage boundary. The staged account still uses the email source. No live LinuxDo signup or HTTP success was attempted.
+* `GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local go run target/p323l2.go` passed 20 checks on `consumePendingOAuthBrowserSessionTx` extracted from `aa5d53fe81509314f371d53e3b3aa6495ac88b00`, `backend/internal/handler/auth_oauth_pending_flow.go:1275-1313`, using stub Ent rows and update operations. Compared error precedence, failed writes, successful scrubbing and replay. Rust also requires the pinned mock receipt and exact browser. Not a Go server test.
+* `SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`, PostgreSQL 16.16, `127.0.0.1:55432`, `sub2api_rust_panel_test`, 306 migrations. No remaining test sessions, matching identities, staged accounts, decisions or redeem codes; 15 pre-existing synthetic users unchanged in count. Suites overlap.
+
+```text
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 pending_verify::mail::proof::eligibility::guard::  # confirmed RED 7 failed, GREEN 7 passed
+cargo test -p sub2api-server --offline --locked --test panel_postgres -- --ignored --test-threads=1 pending_verify::  # 44 passed after refactor
+cargo test -p sub2api-store --offline --locked --lib -- --ignored --test-threads=1 creation_tests::  # RED 2 passed, 1 failed (malformed address)
+cargo test -p sub2api-store --offline --locked --lib -- --ignored --test-threads=1 creation_tests:: registration::staging_tests::  # GREEN 6 passed
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 linuxdo_exchange::userinfo::tests email_binding:: invitations:: first_bind refresh:: email_verification:: password_registration  # 284 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 304 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 158 passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

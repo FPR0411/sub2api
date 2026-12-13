@@ -333,6 +333,13 @@ async fn handle(
             .await
             .map_err(|_| unavailable())?;
         check_registration_quota(panel, &policy, &email).await?;
+        // A verified mailbox does not extend the original pending receipt.
+        // Recheck after invitation and quota waits, without retaining a DB
+        // transaction across those reads. An exact owner still takes priority.
+        if let Some(choice) = resolve().await? {
+            return Ok(choice);
+        }
+        check_new_account(panel, &email, capture).await?;
         return Err(unsupported());
     }
     let smtp = capture_transport(panel, &email, capture.ok_or_else(unsupported)?).await?;

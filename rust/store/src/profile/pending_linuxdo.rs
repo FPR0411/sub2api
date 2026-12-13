@@ -78,6 +78,25 @@ impl LocalStore {
         &self,
         input: PendingLinuxDoFixture<'_>,
     ) -> Result<LinuxDoFixtureReceipt, ProfileError> {
+        let prepared = PreparedSession::new(input)?;
+        self.identity_write(async move |tx| prepared.issue(tx).await)
+            .await
+    }
+}
+
+// Keep validation before admission, and issue on exactly one transaction.
+struct PreparedSession<'a> {
+    intent: LinuxDoFixtureIntent,
+    browser: &'a str,
+    token: &'a str,
+    redirect: &'a str,
+    promo: Option<&'a str>,
+    subject: &'a str,
+    compat: Option<&'a str>,
+    claims: String,
+}
+impl<'a> PreparedSession<'a> {
+    fn new(input: PendingLinuxDoFixture<'a>) -> Result<Self, ProfileError> {
         let PendingLinuxDoFixture {
             intent,
             browser,
@@ -129,68 +148,102 @@ impl LocalStore {
         if claims.len() > super::MAX_PROFILE_METADATA_BYTES {
             return Err(ProfileError::DataLimit);
         }
+        Ok(Self {
+            intent,
+            browser,
+            token,
+            redirect,
+            promo,
+            subject,
+            compat,
+            claims,
+        })
+    }
+    async fn issue(
+        self,
+        tx: &deadpool_postgres::Transaction<'_>,
+    ) -> Result<LinuxDoFixtureReceipt, ProfileError> {
+        let Self {
+            intent,
+            browser,
+            token,
+            redirect,
+            promo,
+            subject,
+            compat,
+            claims,
+        } = self;
         let mut flow = json!({"completion_response":{"redirect":redirect}});
         if let Some(code) = promo.map(str::trim).filter(|s| !s.is_empty()) {
             flow["promo_code"] = code.into();
         }
-        self.identity_write(async |tx| {
-            tx.batch_execute("SET LOCAL lock_timeout='500ms'")
-                .await
-                .map_err(read_error)?;
-            let (signed_target, intent) = match intent {
-                LinuxDoFixtureIntent::Bind(id) => (Some(id), "bind_current_user"),
-                LinuxDoFixtureIntent::Login => (None, "login"),
-            };
-            // A choice with no target has no user lock. Serialize callbacks
-            // for this browser even across a change of ownership or policy.
-            if signed_target.is_none() {
-                tx.query_one("SELECT pg_advisory_xact_lock(hashtextextended($1, 2316))", &[&browser])
-                    .await.map_err(read_error)?;
+        tx.batch_execute("SET LOCAL lock_timeout='500ms'")
+            .await
+            .map_err(read_error)?;
+        let (signed_target, intent) = match intent {
+            LinuxDoFixtureIntent::Bind(id) => (Some(id), "bind_current_user"),
+            LinuxDoFixtureIntent::Login => (None, "login"),
+        };
+        // A choice with no target has no user lock. Serialize callbacks
+        // for this browser even across a change of ownership or policy.
+        if signed_target.is_none() {
+            tx.query_one(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 2316))",
+                &[&browser],
+            )
+            .await
+            .map_err(read_error)?;
+        }
+        let (authority, target, resolved) = match lock_user(tx, signed_target, subject).await? {
+            Some(user) => {
+                let target = user.id;
+                let user_version = user.version;
+                let authority = if signed_target.is_some() {
+                    Authority::Binding {
+                        target,
+                        user_version,
+                    }
+                } else {
+                    let identity = lock_identity(tx, target, subject).await?;
+                    Authority::Login {
+                        target,
+                        user_version,
+                        identity,
+                    }
+                };
+                (authority, Some(target), user.email)
             }
-            let (authority, target, resolved) = match lock_user(tx, signed_target, subject).await? {
-                Some(user) => {
-                    let target = user.id;
-                    let user_version = user.version;
-                    let authority = if signed_target.is_some() {
-                        Authority::Binding {target, user_version}
-                    } else {
-                        let identity = lock_identity(tx, target, subject).await?;
-                        Authority::Login {target, user_version, identity}
-                    };
-                    (authority, Some(target), user.email)
-                }
-                None if signed_target.is_none() => {
-                    unlinked::suggest(tx, subject, compat, &mut flow).await?
-                }
-                None => return Err(ProfileError::Missing),
-            };
-            let flow = flow.to_string();
-            // After an owner change the original browser must not be handed
-            // a second login for the same subject, even after consumption.
-            let inserted = tx.query_opt(
-                "INSERT INTO public.pending_auth_sessions
-                    (session_token,intent,provider_type,provider_key,provider_subject,target_user_id,
-                     browser_session_key,redirect_to,resolved_email,upstream_identity_claims,local_flow_state,
-                     created_at,updated_at,expires_at)
-                 SELECT $1,$8::text,'linuxdo','linuxdo',$2,$3,$4,$5,
-                         CASE WHEN $8::text='login' THEN $9::text ELSE ($6::text::jsonb)->>'email' END,
-                         $6::text::jsonb,$7::text::jsonb,
-                         statement_timestamp(),statement_timestamp(),statement_timestamp()+interval '15 minutes'
-                 WHERE NOT EXISTS (SELECT 1 FROM public.pending_auth_sessions
-                                   WHERE browser_session_key=$4 AND
-                                     (target_user_id=$3 OR ($8::text='login' AND provider_type='linuxdo'
-                                       AND provider_key='linuxdo' AND provider_subject=$2)))
-                 RETURNING id, xmin::text::bigint",
-                &[&token, &subject, &target, &browser, &redirect, &claims, &flow, &intent, &resolved],
-            ).await.map_err(read_error)?;
-            let row = inserted.ok_or(ProfileError::IdentityConflict)?;
-            Ok(LinuxDoFixtureReceipt {
-                authority,
-                session: row.try_get(0).map_err(read_error)?,
-                session_version: row.try_get(1).map_err(read_error)?,
-                issued: std::time::Instant::now(),
-            })
-        }).await
+            None if signed_target.is_none() => {
+                unlinked::suggest(tx, subject, compat, &mut flow).await?
+            }
+            None => return Err(ProfileError::Missing),
+        };
+        let flow = flow.to_string();
+        // After an owner change the original browser must not be handed
+        // a second login for the same subject, even after consumption.
+        let inserted = tx.query_opt(
+            "INSERT INTO public.pending_auth_sessions
+                (session_token,intent,provider_type,provider_key,provider_subject,target_user_id,
+                 browser_session_key,redirect_to,resolved_email,upstream_identity_claims,local_flow_state,
+                 created_at,updated_at,expires_at)
+             SELECT $1,$8::text,'linuxdo','linuxdo',$2,$3,$4,$5,
+                     CASE WHEN $8::text='login' THEN $9::text ELSE ($6::text::jsonb)->>'email' END,
+                     $6::text::jsonb,$7::text::jsonb,
+                     statement_timestamp(),statement_timestamp(),statement_timestamp()+interval '15 minutes'
+             WHERE NOT EXISTS (SELECT 1 FROM public.pending_auth_sessions
+                               WHERE browser_session_key=$4 AND
+                                 (target_user_id=$3 OR ($8::text='login' AND provider_type='linuxdo'
+                                   AND provider_key='linuxdo' AND provider_subject=$2)))
+             RETURNING id, xmin::text::bigint",
+            &[&token, &subject, &target, &browser, &redirect, &claims, &flow, &intent, &resolved],
+        ).await.map_err(read_error)?;
+        let row = inserted.ok_or(ProfileError::IdentityConflict)?;
+        Ok(LinuxDoFixtureReceipt {
+            authority,
+            session: row.try_get(0).map_err(read_error)?,
+            session_version: row.try_get(1).map_err(read_error)?,
+            issued: std::time::Instant::now(),
+        })
     }
 }
 

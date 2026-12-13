@@ -1,10 +1,120 @@
 //! Resolve a synthetic mailbox without SMTP, credential issuance or binding.
 use super::{
-    Authority, LinuxDoFixtureReceipt, PendingExchange, ProfileError, inspect, read_error,
+    Authority, LinuxDoFixtureReceipt, PendingExchange, ProfileError, Stamp, inspect, read_error,
     submitted_choice,
 };
 use crate::{LocalStore, profile::PendingAccountAction};
+use deadpool_postgres::Transaction;
 use serde_json::Value;
+
+// Never accept a submitted choice, targeted login, or binding receipt as
+// authority to create a new account. Validate before taking a pool slot.
+struct CreationRequest<'a> {
+    receipt: LinuxDoFixtureReceipt,
+    stamp: Stamp,
+    token: &'a str,
+    browser: &'a str,
+    email: &'a str,
+}
+
+// The original pending row is locked for the lifetime of this transaction.
+// A successful preflight in a different transaction is never a substitute.
+struct LockedCreation<'t, 'db> {
+    tx: &'t Transaction<'db>,
+    fields: Value,
+    display_name: String,
+    avatar: String,
+}
+impl<'a> CreationRequest<'a> {
+    fn new(
+        receipt: LinuxDoFixtureReceipt,
+        token: &'a str,
+        browser: &'a str,
+        email: &'a str,
+    ) -> Result<Self, ProfileError> {
+        let Authority::Choice(stamp) = receipt.authority else {
+            return Err(ProfileError::Missing);
+        };
+        if stamp.candidate.is_some()
+            || stamp.submitted
+            || !receipt.live()
+            || std::env::var("SUB2API_LOCAL_DB_TESTS").as_deref() != Ok("1")
+            || token.len() != 48
+            || browser.len() != 43
+            || token.contains('\0')
+            || browser.contains('\0')
+            || email.len() > 254
+            || !email.strip_suffix("@example.invalid").is_some_and(|local| {
+                !local.is_empty()
+                    && local
+                        .bytes()
+                        .all(|b| b.is_ascii_graphic() && !b"@<>(),;:\\\"[]".contains(&b))
+            })
+        {
+            return Err(ProfileError::Missing);
+        }
+        Ok(Self {
+            receipt,
+            stamp,
+            token,
+            browser,
+            email,
+        })
+    }
+    async fn lock<'t, 'db>(
+        &self,
+        tx: &'t Transaction<'db>,
+        safe: impl FnOnce(&str, &str, &str) -> bool,
+    ) -> Result<LockedCreation<'t, 'db>, ProfileError> {
+        let Self {
+            receipt,
+            stamp,
+            token,
+            browser,
+            ..
+        } = *self;
+        tx.batch_execute("SET LOCAL lock_timeout='500ms'")
+            .await
+            .map_err(read_error)?;
+        // Always check the original intent, token, browser and version.
+        // A waiting request must not replace the winner's target.
+        tx.query_opt(
+            "SELECT id FROM public.pending_auth_sessions WHERE id=$1 AND session_token=$2
+               AND browser_session_key=$3 AND xmin::text::bigint=$4 AND target_user_id IS NULL
+               AND consumed_at IS NULL AND intent='login' AND resolved_email=''
+               AND local_flow_state#>>'{completion_response,step}'='create_account_required'
+             FOR UPDATE",
+            &[&receipt.session, &token, &browser, &receipt.session_version],
+        )
+        .await
+        .map_err(read_error)?
+        .ok_or(ProfileError::CredentialsChanged)?;
+        let context = inspect(tx, receipt, stamp, token, browser)
+            .await
+            .map_err(|_| ProfileError::DataLimit)?;
+        if matches!(context, PendingExchange::Unavailable) {
+            return Err(ProfileError::DataLimit);
+        }
+        let PendingExchange::AccountChoice {
+            fields,
+            display_name,
+            avatar,
+        } = context
+        else {
+            return Err(ProfileError::CredentialsChanged);
+        };
+        let redirect = fields["redirect"].as_str().ok_or(ProfileError::Missing)?;
+        if !safe(redirect, &display_name, &avatar) {
+            return Err(ProfileError::Missing);
+        }
+        Ok(LockedCreation {
+            tx,
+            fields,
+            display_name,
+            avatar,
+        })
+    }
+}
 
 impl LocalStore {
     /// Only a valid creation receipt and zero normalized matches return None.
@@ -20,58 +130,17 @@ impl LocalStore {
         action: PendingAccountAction,
         safe: impl FnOnce(&str, &str, &str) -> bool,
     ) -> Result<Option<(LinuxDoFixtureReceipt, Value)>, ProfileError> {
-        let Authority::Choice(mut stamp) = receipt.authority else {
-            return Err(ProfileError::Missing);
-        };
-        if stamp.candidate.is_some()
-            || stamp.submitted
-            || !receipt.live()
-            || std::env::var("SUB2API_LOCAL_DB_TESTS").as_deref() != Ok("1")
-            || token.len() != 48
-            || browser.len() != 43
-            || token.contains('\0')
-            || browser.contains('\0')
-            || !email.ends_with("@example.invalid")
-            || email.len() > 254
-            || email.contains('\0')
-        {
-            return Err(ProfileError::Missing);
-        }
+        let request = CreationRequest::new(receipt, token, browser, email)?;
         self.identity_write(async move |tx| {
-            tx.batch_execute("SET LOCAL lock_timeout='500ms'")
-                .await
-                .map_err(read_error)?;
-            // Always check the original intent, token, browser and version.
-            // A waiting request must not replace the winner's target.
-            tx.query_opt(
-                "SELECT id FROM public.pending_auth_sessions WHERE id=$1 AND session_token=$2
-                   AND browser_session_key=$3 AND xmin::text::bigint=$4 AND target_user_id IS NULL
-                   AND consumed_at IS NULL AND intent='login' AND resolved_email=''
-                   AND local_flow_state#>>'{completion_response,step}'='create_account_required'
-                 FOR UPDATE",
-                &[&receipt.session, &token, &browser, &receipt.session_version],
-            )
-            .await
-            .map_err(read_error)?
-            .ok_or(ProfileError::CredentialsChanged)?;
-            let context = inspect(tx, receipt, stamp, token, browser)
-                .await
-                .map_err(|_| ProfileError::DataLimit)?;
-            if matches!(context, PendingExchange::Unavailable) {
-                return Err(ProfileError::DataLimit);
-            }
-            let PendingExchange::AccountChoice {
+            let LockedCreation {
+                tx,
                 mut fields,
                 display_name,
                 avatar,
-            } = context
-            else {
-                return Err(ProfileError::CredentialsChanged);
-            };
-            let redirect = fields["redirect"].as_str().ok_or(ProfileError::Missing)?;
-            if !safe(redirect, &display_name, &avatar) {
-                return Err(ProfileError::Missing);
-            }
+            } = request.lock(tx, safe).await?;
+            let CreationRequest {
+                mut stamp, email, ..
+            } = request;
             let rows = tx
                 .query(
                     "SELECT id,xmin::text::bigint, status='active' AND email=$1
@@ -134,3 +203,7 @@ impl LocalStore {
         .await
     }
 }
+
+#[cfg(test)]
+#[path = "linuxdo_creation_tests.rs"]
+mod creation_tests;
