@@ -1,4 +1,4 @@
-//! A submitted mailbox can change the next screen, never confirm ownership.
+//! Only the isolated signup fixture may complete a new account after mailbox proof.
 use super::{
     AppState, Panel, bad_request, bounded_body, clock, failure, peer,
     pending_exchange::{outcome, projection, unsupported},
@@ -160,8 +160,7 @@ async fn check_new_account(
     email: &str,
     capture: Option<SocketAddr>,
 ) -> Result<(), Response> {
-    // Only a new mailbox reaches these gates. Do not consume a code or
-    // report success before the registration transaction is implemented.
+    // Only a new mailbox reaches these gates.
     let settings = registration_settings(panel)?
         .get_many(&["backend_mode_enabled"])
         .await
@@ -177,6 +176,10 @@ async fn check_new_account(
     // Only an explicitly pinned test listener enables proof preflight. A
     // normal pending fixture must not touch the shared mailbox cache.
     capture.ok_or_else(unsupported)?;
+    check_signup_open(panel, email).await
+}
+
+async fn check_signup_open(panel: &Panel, email: &str) -> Result<(), Response> {
     let policy = registration_settings(panel)?
         .get_many(&["registration_enabled"])
         .await
@@ -203,10 +206,27 @@ fn reserve_proof<'a>(
         .map_err(email_error)
 }
 
+// Mirror the final store guard before spending a password worker slot.
+fn signup_address(email: &str) -> bool {
+    let Some(local) = email
+        .strip_prefix("rust-panel-")
+        .and_then(|v| v.strip_suffix("@example.invalid"))
+    else {
+        return false;
+    };
+    let mut parts = local.split('-');
+    (0..3).all(|_| {
+        parts
+            .next()
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    }) && parts.next().is_none()
+}
+
 async fn handle(
     panel: &Panel,
     mock: Option<&MockExchange>,
     capture: Option<SocketAddr>,
+    signup_enabled: bool,
     action: Action,
     request: Request,
 ) -> Result<Response, Response> {
@@ -214,7 +234,8 @@ async fn handle(
         Action::SendCode => ("oauth-pending-send-verify-code", 5),
         Action::CreateAccount => ("oauth-pending-create-account", 10),
     };
-    rate(&panel.auth_state, key, &peer(&request), limit, clock()?)?;
+    let addr = peer(&request);
+    rate(&panel.auth_state, key, &addr, limit, clock()?)?;
     let secure = bind_cookie::secure(&request);
     let (parts, body) = request.into_parts();
     let Submission {
@@ -223,8 +244,10 @@ async fn handle(
         code,
         invitation,
     } = recipient(&bounded_body(body).await?, action)?;
-    // HTTP is still preflight-only. Do not retain password bytes across I/O.
-    drop(creation);
+    // Drop password bytes before I/O unless the in-process switch and the
+    // precise address shape accepted by the synthetic login both match.
+    let creation = (signup_enabled && action == Action::CreateAccount && signup_address(&email))
+        .then_some(creation);
     if action == Action::SendCode {
         check_captcha(panel).await?;
     }
@@ -324,15 +347,15 @@ async fn handle(
             return Err(deny(PendingExchange::NotFound));
         }
         // In contrast to password registration, OAuth requires proof before
-        // even reporting whether an invitation is needed. On every exit the
-        // reservation is released; no signup transaction is implemented yet.
-        let _proof = reserve_proof(panel, &email, &code)?;
+        // even reporting whether an invitation is needed. A preflight exit
+        // releases the hold without spending the delivery.
+        let proof = reserve_proof(panel, &email, &code)?;
         let repository = registration_settings(panel)?;
         let settings = repository
             .get_many(&["invitation_code_enabled"])
             .await
             .map_err(|_| unavailable())?;
-        let _invitation =
+        let invitation =
             super::registration_invitation(panel, &settings, Some(invitation.trim())).await?;
         if panel
             .store
@@ -350,7 +373,7 @@ async fn handle(
             .get_many(REGISTRATION_ADDRESS_SETTINGS)
             .await
             .map_err(|_| unavailable())?;
-        check_registration_quota(panel, &policy, &email).await?;
+        let quota = check_registration_quota(panel, &policy, &email).await?;
         // A verified mailbox does not extend the original pending receipt.
         // Recheck after invitation and quota waits, without retaining a DB
         // transaction across those reads. An exact owner still takes priority.
@@ -358,7 +381,30 @@ async fn handle(
             return Ok(choice);
         }
         check_new_account(panel, &email, capture).await?;
-        return Err(unsupported());
+        let creation = creation.ok_or_else(unsupported)?;
+        if !receipt.live() {
+            return Err(deny(PendingExchange::NotFound));
+        }
+        let fingerprint = super::binding(&addr, &parts.headers);
+        let pair = signup::Verified {
+            receipt,
+            token: &token,
+            browser: &browser,
+            email: &email,
+            creation,
+            invitation,
+            quota,
+            proof,
+            policy: &policy,
+            fingerprint: &fingerprint,
+        }
+        .commit(panel)
+        .await?;
+        mock.forget(&token);
+        // Go writeOAuthTokenPairResponse has no data envelope or redirect.
+        let mut reply = Json(pair).into_response();
+        oauth_logout::clear_pending(&mut reply, secure);
+        return Ok(reply);
     }
     let smtp = capture_transport(panel, &email, capture.ok_or_else(unsupported)?).await?;
     // Settings reads could have raced another choice or CAPTCHA change.
@@ -398,6 +444,7 @@ async fn respond(state: &AppState, action: Action, request: Request) -> Response
             panel,
             mock,
             state.config.linuxdo_connect.local_mail_capture,
+            state.config.linuxdo_connect.local_signup_fixture,
             action,
             request,
         )
@@ -411,6 +458,5 @@ async fn respond(state: &AppState, action: Action, request: Request) -> Response
     response
 }
 
-#[cfg(test)]
 #[path = "pending_signup.rs"]
 mod signup;

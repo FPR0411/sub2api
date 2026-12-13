@@ -77,7 +77,6 @@ impl LoginHold<'_> {
         Ok(())
     }
     // Non-publishing check for signup. Publication must check again under lock.
-    #[cfg(test)]
     pub fn ready(&self, now: u64) -> bool {
         self.0
             .state

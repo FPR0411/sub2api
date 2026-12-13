@@ -259,3 +259,6 @@ async fn cancelling_waiting_request_releases_proof_and_allows_retry() {
 
 #[path = "pending_creation_guard.rs"]
 mod guard;
+
+#[path = "pending_signup_http.rs"]
+mod signup_http;

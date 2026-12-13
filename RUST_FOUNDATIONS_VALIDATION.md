@@ -1261,3 +1261,26 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 162 passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## P3.23n — Synthetic pending signup via HTTP
+
+Parent `6e3ecce8ef515a31f1c01a44ad21713ae9abc174`. Axum router requests, existing loopback mock callback, six-digit delivery to a pinned loopback SMTP capture, actual bcrypt, signed access and process-local refresh, disposable PostgreSQL only. No JSON activation, real provider, outbound mail, browser verification or deployment. No new route.
+
+* RED: the route returned 501 instead of a raw 200. With the default-off opt-in declared, the six-case run also exposed missing config dependencies, no concurrent winner and 501 instead of 400 for a 75-byte password. GREEN: six passed. The four-field response had no envelope or redirect, both sensitive pending cookies were expired, replay returned 401 consumed, `/auth/me` identified the new owner and `/auth/refresh` rotated the token. The submitted target ID was not trusted. The disabled path preserved both codes. Parallel submissions yielded one pair, without requiring a specific loser status during a live proof reservation.
+* Second RED: held `registration_enabled` for update, observed the actual blocking PID during final validation, closed registration and released the lock. The transaction rolled back and the original codes worked after reopening, but HTTP reported 503 instead of 403. A confirmed settings/credential rejection now rechecks registration availability without retrying a write. Unknown commit outcomes stay unavailable. A capture-only address with a valid code and overlong password stayed at 501. Expanded GREEN: eight. Pending receipt removal and cookie expiry are on successful delivery; cancellation after commit can still leave an account without a published pair. Proof consumption remains the last synchronous precommit decision, not distributed atomicity.
+* Baseline `aa5d53fe81509314f371d53e3b3aa6495ac88b00`. `GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local`, `go run target/p323n.go` passed 18 status/shape/value assertions on the extracted `writeOAuthTokenPairResponse` with a capture context (`auth_oauth_pending_flow.go:1613-1620`); `go run target/p323l4.go` passed 30 transaction-tail checks. No Go server.
+* `SUB2API_LOCAL_DB_TESTS=1 CARGO_BUILD_JOBS=2`, serial PostgreSQL 16.16 at `127.0.0.1:55432`, `sub2api_rust_panel_test`, 306 migrations. Counts restored: 15 panel users and one existing identity; no pending rows, decisions, invitations, affiliate profiles, promos/usages, subscriptions, quotas or five checked temporary settings. Suites overlap.
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 signup_http::  # initial RED 1 failed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --include-ignored --test-threads=1 signup_http::  # RED 4 failed/2 passed; GREEN 6 passed; expanded GREEN 8 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 signup_http::final_wait signup_http::capture_only  # RED 1 failed/1 passed
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-store --offline --locked --lib -- --ignored --test-threads=1 creation_tests:: registration::staging_tests::  # 30 passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 pending_verify::signup:: linuxdo_exchange::userinfo::tests email_binding:: invitations:: first_bind refresh:: email_verification:: password_registration  # 309 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 311 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 163 passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

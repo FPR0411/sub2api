@@ -1,23 +1,25 @@
-//! Server-side transaction adapter for a preflighted synthetic account. Keep it
-//! test-only until HTTP error/cookie handling and the opt-in are wired.
+//! Only for a preflighted synthetic account on the opted-in test router.
 use super::*;
 use crate::email_verification::MailboxProof;
 use serde_json::Value;
-use sub2api_store::{profile::LinuxDoFixtureReceipt, settings::SettingsValues};
-struct Verified<'a> {
-    receipt: LinuxDoFixtureReceipt,
-    token: &'a str,
-    browser: &'a str,
-    email: &'a str,
-    creation: CreationFields,
-    invitation: Option<super::super::Invitation<'a>>,
-    quota: Option<super::super::DomainQuota>,
-    proof: MailboxProof<'a>,
-    policy: &'a SettingsValues,
-    fingerprint: &'a str,
+use sub2api_store::{
+    profile::LinuxDoFixtureReceipt, registration::RegistrationError, settings::SettingsValues,
+};
+
+pub(super) struct Verified<'a> {
+    pub(super) receipt: LinuxDoFixtureReceipt,
+    pub(super) token: &'a str,
+    pub(super) browser: &'a str,
+    pub(super) email: &'a str,
+    pub(super) creation: CreationFields,
+    pub(super) invitation: Option<super::super::Invitation<'a>>,
+    pub(super) quota: Option<super::super::DomainQuota>,
+    pub(super) proof: MailboxProof<'a>,
+    pub(super) policy: &'a SettingsValues,
+    pub(super) fingerprint: &'a str,
 }
 impl Verified<'_> {
-    async fn commit(self, panel: &Panel) -> Result<Value, Response> {
+    pub(super) async fn commit(self, panel: &Panel) -> Result<Value, Response> {
         use sub2api_auth::password::PasswordError;
         let Self {
             receipt,
@@ -55,7 +57,7 @@ impl Verified<'_> {
             address_policy: policy,
             choice: creation.choice,
         };
-        let ((hold, pair), user) = panel
+        let result = panel
             .store
             .complete_linuxdo_fixture_signup(
                 signup,
@@ -71,11 +73,22 @@ impl Verified<'_> {
                     hold.ready(now) && proof.consume(email, now).is_ok()
                 },
             )
-            .await
-            .map_err(|error| match error {
-                ProfileError::Registration(e) => super::super::registration_error(e),
-                _ => unavailable(),
-            })?;
+            .await;
+        let ((hold, pair), user) = match result {
+            Ok(done) => done,
+            Err(
+                ProfileError::Registration(RegistrationError::SettingsChanged)
+                | ProfileError::CredentialsChanged,
+            ) => {
+                // A policy change can abort after bcrypt or the final row wait.
+                // Report a confirmed closure without replaying the transaction.
+                // Never reinterpret an uncertain commit as a policy denial.
+                check_signup_open(panel, email).await?;
+                return Err(unavailable());
+            }
+            Err(ProfileError::Registration(e)) => return Err(super::super::registration_error(e)),
+            Err(_) => return Err(unavailable()),
+        };
         // The store has returned its admission and connection. Match the
         // existing mock login: optional activity precedes publication.
         if panel.store.record_successful_login(&user).await.is_err() {

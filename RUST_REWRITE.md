@@ -356,9 +356,13 @@ The fixture store now carries the four additional LinuxDo/global settings throug
 
 The store shares post-commit affiliate initialization, gated referral binding and numeric promo credit with password signup. Referral input comes from the form. LinuxDo promo credit comes only from the bounded string on the locked original pending row. The test-only server adapter records successful login and backfills the mailbox identity before publishing the prepared pair. After a committed signup, cancellation during a reward wait can leave a registered user and earlier rewards without later rewards or a published pair. There is no automatic retry. Ordinary HTTP signup remains preflight-only (57/743 mounted patterns).
 
-### Next slice — P3.23n Synthetic HTTP creation
+### Closed slice — P3.23n Synthetic HTTP creation
 
-Connect `auth_http/pending_verify.rs` to `pending_signup.rs` under a separate in-process opt-in requiring the existing local login, pending and pinned SMTP capture fixtures. No JSON switch or provider traffic. Validate the address is synthetic and login-compatible before bcrypt. Keep invitation and quota capabilities, actual proof, binding, choices and affiliate input through the last preflight. Test the complete loopback flow with the router, a synthetic mailbox, the raw four-field Go response, successful cookie and receipt cleanup, actual access and refresh use, simultaneous requests and post-wait error handling. Compare `backend/internal/handler/auth_oauth_pending_flow.go:1613-1621,1796-1893`. Preserve the 501 path for ordinary callers. Bind-login and live providers remain separate work.
+The isolated `create-account` router can now carry a captured proof through signup, return the Go token payload and clear the pending cookies. `local_signup_fixture` is off by default and unavailable in JSON. It requires the existing mock, pending, login, capture and disposable database gates. The address must match the exact synthetic panel format before hashing. Existing account suggestions are not logins. A confirmed policy rollback can report registration closure without spending proof. The route is still partial (57/743 mounted: 3 focused, 54 partial). No live signup or browser acceptance.
+
+### Next slice — P3.23o Pending bind-login
+
+Start with the Go request, cookie, rate, state and rejection contract for `POST /api/v1/auth/oauth/pending/bind-login` (see `backend/internal/handler/auth_oauth_pending_flow.go:1622` onward). Keep this distinct from logging in an already linked identity. Write HTTP rejection tests first, preserve existing pending choices, then add verified synthetic credential handling and an independently guarded transaction. No automatic linking from the provider email, no bypass of TOTP or mode restrictions. Verify both failure and successful completion before marking any additional behavior covered. Direct signup and live providers remain open.
 
 ## Delivery gates
 
