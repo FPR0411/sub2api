@@ -40,6 +40,8 @@ fn mock_requires_explicit_method_and_private_http_origin() {
 }
 
 use super::*;
+#[path = "linuxdo_userinfo.rs"]
+mod userinfo;
 use axum::{
     Router,
     body::Bytes,
@@ -58,6 +60,7 @@ struct Seen {
 }
 async fn response_for(code: &str) -> Response {
     match code {
+        item if item.starts_with("mock-profile-") => format!("access_token={item}").into_response(),
         "mock-form" => {
             "access_token=fixture%2Bonly&refresh_token=unused&token_type=bEaReR".into_response()
         }
@@ -140,7 +143,9 @@ impl Mock {
                 response_for(&code).await
             }
         };
+        let profile = userinfo::endpoint(log.clone(), entered.clone());
         let app = Router::new()
+            .route("/api/user", profile)
             .route("/oauth2/token", post(handler.clone()))
             .fallback(handler);
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });

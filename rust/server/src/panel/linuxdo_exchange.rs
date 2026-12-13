@@ -2,6 +2,8 @@
 //! outbound request from database secrets, request headers or a callback URL.
 use crate::config::{ConfigError, LinuxDoConnect, MockTokenAuth, oauth_url};
 use reqwest::{Client, Url};
+#[path = "linuxdo_userinfo.rs"]
+mod userinfo;
 use serde::Deserialize;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -17,11 +19,13 @@ pub(crate) struct MockExchange {
     client: Client,
     url: Url,
     method: MockTokenAuth,
+    userinfo: bool,
     slots: Semaphore,
 }
 pub(super) enum ExchangeError {
     Busy,
     Failed,
+    UserInfo,
 }
 impl MockExchange {
     pub(crate) fn open(config: &LinuxDoConnect) -> Result<Option<Self>, ConfigError> {
@@ -53,6 +57,7 @@ impl MockExchange {
             client,
             url,
             method,
+            userinfo: config.local_userinfo_mock,
             slots: Semaphore::new(2),
         }))
     }
@@ -66,16 +71,38 @@ impl MockExchange {
         code: &str,
         verifier: Option<&str>,
         callback: &str,
-    ) -> Result<Zeroizing<String>, ExchangeError> {
+    ) -> Result<Option<userinfo::Claims>, ExchangeError> {
         if !code.starts_with("mock-") || callback_url(callback).is_none() {
             return Err(ExchangeError::Failed);
         }
         let _permit = self.slots.try_acquire().map_err(|_| ExchangeError::Busy)?;
-        tokio::time::timeout(DEADLINE, self.request(code, verifier, callback))
+        // Keep one permit and one total time budget across both requests.
+        let deadline = tokio::time::Instant::now() + DEADLINE;
+        let access = tokio::time::timeout_at(deadline, self.request(code, verifier, callback))
             .await
             .ok()
             .flatten()
-            .ok_or(ExchangeError::Failed)
+            .ok_or(ExchangeError::Failed)?;
+        if !self.userinfo {
+            return Ok(None);
+        }
+        tokio::time::timeout_at(deadline, self.profile(&access))
+            .await
+            .ok()
+            .flatten()
+            .map(Some)
+            .ok_or(ExchangeError::UserInfo)
+    }
+    async fn profile(&self, access: &str) -> Option<userinfo::Claims> {
+        let mut url = self.url.clone();
+        url.set_path("/api/user");
+        let request = self
+            .client
+            .get(url)
+            .header("accept", "application/json")
+            .bearer_auth(access);
+        let body = read_body(request).await?;
+        userinfo::parse(&body)
     }
     async fn request(
         &self,
@@ -101,21 +128,25 @@ impl MockExchange {
             MockTokenAuth::ClientSecretBasic => req = req.basic_auth(CLIENT, Some(SECRET)),
             MockTokenAuth::None => {}
         }
-        let mut response = req.form(&fields).send().await.ok()?;
-        if !response.status().is_success()
-            || response.content_length().is_some_and(|n| n > LIMIT as u64)
-        {
-            return None;
-        }
-        let mut body = Zeroizing::new(Vec::new());
-        while let Some(chunk) = response.chunk().await.ok()? {
-            if chunk.len() > LIMIT - body.len() {
-                return None;
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let body = read_body(req.form(&fields)).await?;
         parse(std::str::from_utf8(&body).ok()?.trim())
     }
+}
+async fn read_body(req: reqwest::RequestBuilder) -> Option<Zeroizing<Vec<u8>>> {
+    let mut response = req.send().await.ok()?;
+    if !response.status().is_success()
+        || response.content_length().is_some_and(|n| n > LIMIT as u64)
+    {
+        return None;
+    }
+    let mut body = Zeroizing::new(Vec::new());
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > LIMIT - body.len() {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
 }
 fn callback_url(raw: &str) -> Option<Url> {
     let url = oauth_url(raw)?;

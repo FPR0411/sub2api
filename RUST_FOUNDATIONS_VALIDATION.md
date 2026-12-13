@@ -686,3 +686,30 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 142 passed outside opt-in suites
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## LinuxDo mock userinfo and identity mapping — P3.22m
+
+No new route (`rust/server/src/lib.rs` unchanged from `815553c5b69f800161c4fdaf9fff396292c1db77`, 52/743 mounted). Go baseline: `backend/internal/handler/auth_linuxdo_oauth.go:47,247-274,692-785,868-876,1121-1145`, `backend/internal/service/domain_constants.go:223`, `backend/internal/config/config.go:2282-2290`.
+
+* A separate opt-in, `linuxdo_connect.local_userinfo_mock`, requires a local token mock. There is no independent userinfo URL. The listener saw a POST followed by a GET to `/api/user` with a single Bearer authorization value, JSON accept header and no forwarded cookies, proxy credentials or form fields. Token failure never triggers the GET. Both operations hold one of two permits and share a 2 s deadline. The same reader caps each body at 64 KiB. Declared and streamed oversize, redirect, non-success status, invalid claims and timeouts produce the fixed `userinfo_failed` fragment. Two stalled GETs block a third exchange with 503; after cancellation both slots are reusable.
+* Subject priority: `sub`, `id`, `user_id`, `uid`, `user.id`. The first nonblank value must be 1-56 ASCII letters, digits, hyphens or underscores. The synthetic address is `linuxdo-{subject}@linuxdo-connect.invalid`. A different provider email is optional `compat_email` metadata only. A fixture with the same provider contact and different subjects gave distinct addresses. Missing username falls back to `linuxdo_{subject}`. Display name and avatar are untrusted suggestions only; no avatar request was made. An explicit allowlist excludes extra provider data. Valid profiles stop at `501 LINUXDO_PENDING_UNSUPPORTED`. User row version and the identity and pending counts were unchanged. Token-only and disabled behavior stay unchanged.
+* Only default Go paths are supported. Rust accepts string or unsigned integer identifiers, not arbitrary scalar coercions. It rejects duplicate known fields, positional arrays, error-bearing profiles and U+0000 in mapped fields. Follow-up RED tests exposed that derived struct deserialization accepted arrays and that strings with NUL cannot be stored in PostgreSQL JSONB. The map-only reader and output checks now reject both. No live provider, browser, pending session creation or account adoption was tested.
+* `GO111MODULE=off GOPROXY=off go run target/p322m-profile.go` used baseline `linuxDoParseUserInfo`, `firstNonEmpty`, `isSafeLinuxDoSubject` and `linuxDoSyntheticEmail` with a standard-library JSON dotted-path adapter using `UseNumber` and empty custom paths. Five field mappings, six subject checks and rejection of an invalid higher-priority subject passed. This tests the Go mapping functions, not the full GJSON or HTTP stack.
+
+Local commands (`SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`):
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked userinfo::userinfo_requires  # RED: valid dual opt-in rejected
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --include-ignored --test-threads=1 exchange::userinfo::  # config passed; 3 RED: listener saw 3 instead of 6 requests, errors returned 501 rather than 302
+cargo test -p sub2api-server --lib --offline --locked linuxdo_exchange::userinfo::tests  # 3 RED: missing identity projection; negative case passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked userinfo::slow_profiles -- --ignored --test-threads=1  # RED: no stalled userinfo calls reached listener
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 linuxdo_exchange::userinfo::tests exchange::userinfo::  # 4 unit + 5 HTTP/config passed
+cargo test -p sub2api-server --lib --offline --locked -- userinfo::tests::array_positions userinfo::tests::mapped_strings  # RED: 2 malformed profiles accepted
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 linuxdo_exchange::userinfo::tests email_binding::linuxdo_start:: email_binding::bind_cookie:: email_binding::identity_start::  # 6 unit + 51 HTTP/config passed after fixes and again after Clippy fixture change
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed after using as_chunks in request-pair assertions
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 152 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 149 passed outside opt-in suites
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

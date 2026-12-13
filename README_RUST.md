@@ -48,7 +48,9 @@ Vue 实际调用的 `POST /api/v1/auth/oauth/bind-token` 已接入。通过鉴�
 
 `GET /api/v1/auth/oauth/linuxdo/callback` 已接入回调校验。授权被拒绝、缺少参数或状态不匹配时，会跳转到原 Vue 回调页显示错误。默认配置下，绑定校验通过后仍返回 `501 LINUXDO_EXCHANGE_UNSUPPORTED`，不会请求服务商、创建待授权会话或更改账号绑定。
 
-仅在隔离测试中，可通过 `linuxdo_connect.local_token_mock` 指定 `client_secret_post`、`client_secret_basic` 或 `none`。模拟交换只接受约定的合成凭据和 `mock-` 前缀授权码，请求发到本机模拟授权端点同源的 `/oauth2/token`。不要修改现有部署的密钥来运行测试。模拟交换成功后返回 `501 LINUXDO_USERINFO_UNSUPPORTED`，尚不支持获取用户资料或完成绑定。
+仅在隔离测试中，可通过 `linuxdo_connect.local_token_mock` 指定 `client_secret_post`、`client_secret_basic` 或 `none`。模拟交换只接受约定的合成凭据和 `mock-` 前缀授权码，请求发到本机模拟授权端点同源的 `/oauth2/token`。不要修改现有部署的密钥来运行测试。只开启令牌模拟时，交换成功后返回 `501 LINUXDO_USERINFO_UNSUPPORTED`。
+
+同时设置 `linuxdo_connect.local_userinfo_mock: true` 后，后端会向同一本机模拟服务发送 `GET /api/user`。令牌交换和资料请求共用 2 秒超时，每个响应体上限 64 KiB。账号邮箱由 LinuxDo 用户标识生成，不使用服务商返回的邮箱匹配本地账号。资料校验成功后返回 `501 LINUXDO_PENDING_UNSUPPORTED`，不创建待授权会话或写入账号绑定。
 
 `POST /api/v1/auth/logout` 会撤销提交的本地刷新令牌，并按 Go 原路径清除 23 个 Cookie。仅当请求同时携带匹配的待授权会话和浏览器凭据时，才会尝试将有效记录标记为已使用，并清除暂存的登录令牌。退出成功不代表数据库中的待授权记录一定已更新。若携带 Go 清理清单外的钉钉、邮箱 OAuth 或优惠码 Cookie，本地清理后仍返回 501。
 

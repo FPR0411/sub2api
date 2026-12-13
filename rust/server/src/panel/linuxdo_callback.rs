@@ -167,7 +167,15 @@ async fn validate(
         .exchange(code, verifier.as_ref().map(|v| v.as_str()), callback)
         .await
     {
-        Ok(_access) => failure(
+        Ok(Some(_claims)) => failure(
+            StatusCode::NOT_IMPLEMENTED,
+            "LINUXDO_PENDING_UNSUPPORTED",
+            "LinuxDo pending sessions are not yet supported",
+        ),
+        Err(ExchangeError::UserInfo) => {
+            redirect("userinfo_failed", "failed to fetch user info", "")
+        }
+        Ok(None) => failure(
             StatusCode::NOT_IMPLEMENTED,
             "LINUXDO_USERINFO_UNSUPPORTED",
             "LinuxDo user information is not yet supported",

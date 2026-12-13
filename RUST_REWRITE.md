@@ -252,11 +252,15 @@ The binding start now feeds the callback in local HTTP tests. A provider error o
 
 ### Closed slice — P3.22l bounded LinuxDo token exchange (local mock only)
 
-Default callbacks still make no request. An explicit local mock can exercise the authorization-code POST, optional PKCE and three client authentication methods with reserved fixtures. The application shares a no-proxy, no-redirect client with two slots, a total deadline and a bounded response. A mock access token is dropped before userinfo; no pending state or account is created. Real authorization codes and existing installation credentials are not supported by this simulation.
+Default callbacks still make no request. An explicit local mock can exercise the authorization-code POST, optional PKCE and three client authentication methods with reserved fixtures. The application shares a no-proxy, no-redirect client with two slots, a total deadline and a bounded response. In token-only mode the mock access token is dropped before userinfo; no pending state or account is created. Real authorization codes and existing installation credentials are not supported by this simulation.
 
-### Next slice — P3.22m LinuxDo mock userinfo and subject mapping
+### Closed slice — P3.22m LinuxDo mock userinfo and subject mapping
 
-Compare `backend/internal/handler/auth_linuxdo_oauth.go:247-275,692-785,1102-1145`. Add a bounded GET to the same explicitly selected mock origin, with only the mock access token as Bearer. Test nested and missing fields, safe subject grammar and length, synthetic email and fallback username, and denial of redirects or oversized replies. Never link an account by provider email. Fail explicitly before persistence. Keep durable pending sessions, replay protection, grants and final linking separate.
+An explicit second opt-in permits a same-origin GET after token exchange. Both operations share a single deadline and permit. Default Go subject and profile paths map to an allowlist of claims; only the provider subject supplies the synthetic address. Tests verify that two different subjects with the same provider email remain distinct. No mock identity is authenticated for a real installation. Claims are dropped at the pending-session boundary.
+
+### Next slice — P3.22n isolated LinuxDo pending-session creation
+
+Compare `backend/internal/handler/auth_linuxdo_oauth.go:275-298`, `backend/internal/handler/auth_oauth_pending_flow.go:234-270` and `backend/internal/service/auth_pending_identity_service.go:203-239`. Exercise session creation only against a positively identified disposable PostgreSQL fixture. Do not allow mock credentials to create usable pending identities in existing installations. Verify the signed active target, expiry, browser binding, local return path, claim allowlist, session cookie timing, collision and rollback behavior. Keep issuance separate from adoption, final binding and login.
 
 ## Delivery gates
 

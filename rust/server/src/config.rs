@@ -31,6 +31,7 @@ pub struct LinuxDoConnect {
     pub scopes: String,
     pub use_pkce: bool,
     pub local_token_mock: Option<MockTokenAuth>,
+    pub local_userinfo_mock: bool,
 }
 const LINUXDO_AUTHORIZE: &str = "https://connect.linux.do/oauth2/authorize";
 impl Default for LinuxDoConnect {
@@ -40,6 +41,7 @@ impl Default for LinuxDoConnect {
             scopes: "user".into(),
             use_pkce: false,
             local_token_mock: None,
+            local_userinfo_mock: false,
         }
     }
 }
@@ -47,6 +49,9 @@ impl LinuxDoConnect {
     fn validate(&self) -> Result<(), ConfigError> {
         let invalid = ConfigError("invalid LinuxDo authorization settings");
         if self.scopes.len() > 512 || self.scopes.chars().any(char::is_control) {
+            return Err(invalid);
+        }
+        if self.local_userinfo_mock && self.local_token_mock.is_none() {
             return Err(invalid);
         }
         if self.local_token_mock.is_some() {
