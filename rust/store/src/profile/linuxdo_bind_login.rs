@@ -1,0 +1,140 @@
+//! Lock only an unlinked, issuing choice. The public check is a dry run;
+//! these internal verdicts cannot authorize work in another transaction.
+use super::super::{lock_user, login_complete::policy};
+use super::{Authority, LinuxDoFixtureReceipt, ProfileError, inspect, read_error};
+use crate::{
+    LocalStore,
+    identity::{Identity, read_identity_row},
+    profile::PendingExchange,
+};
+use deadpool_postgres::Transaction;
+
+pub(super) enum Guard {
+    Checked,
+    AdminOnly,
+    SecondFactor,
+}
+
+pub(super) async fn lock(
+    tx: &Transaction<'_>,
+    receipt: LinuxDoFixtureReceipt,
+    token: &str,
+    browser: &str,
+    verified: &Identity,
+) -> Result<Guard, ProfileError> {
+    let Authority::Choice(stamp) = receipt.authority else {
+        return Err(ProfileError::CredentialsChanged);
+    };
+    if std::env::var("SUB2API_LOCAL_DB_TESTS").as_deref() != Ok("1")
+        || !receipt.live()
+        || token.len() != 48
+        || browser.len() != 43
+        || token.contains('\0')
+        || browser.contains('\0')
+        || verified.status != "active"
+        || !receipt.permits_choice_user(verified.id)
+    {
+        return Err(ProfileError::CredentialsChanged);
+    }
+    tx.batch_execute("SET LOCAL lock_timeout='500ms'")
+        .await
+        .map_err(read_error)?;
+    // The same choice may concurrently enter select_linuxdo_fixture_account.
+    // Take pending before user as selection does, never the reverse. Signed
+    // current-user bindings and already-linked login use disjoint receipts.
+    let target = stamp.candidate.map(|(id, _)| id);
+    let resolved = if target.is_some() {
+        verified.email.as_str()
+    } else {
+        ""
+    };
+    tx.query_opt(
+        "SELECT id FROM public.pending_auth_sessions
+        WHERE id=$1 AND session_token=$2 AND browser_session_key=$3 AND xmin::text::bigint=$4
+          AND target_user_id IS NOT DISTINCT FROM $5::bigint AND resolved_email=$6
+          AND intent='login' AND provider_key='linuxdo' AND provider_type='linuxdo'
+          AND consumed_at IS NULL AND registration_password_hash='' AND completion_code_hash=''
+          AND completion_code_expires_at IS NULL AND email_verified_at IS NULL
+          AND password_verified_at IS NULL AND totp_verified_at IS NULL
+          AND current_database()='sub2api_rust_panel_test' AND current_user='postgres'
+          AND host(inet_server_addr())='127.0.0.1' AND inet_server_port()=55432
+          AND NOT pg_is_in_recovery() AND (SELECT count(*) FROM public.schema_migrations)=306
+        FOR UPDATE",
+        &[
+            &receipt.session,
+            &token,
+            &browser,
+            &receipt.session_version,
+            &target,
+            &resolved,
+        ],
+    )
+    .await
+    .map_err(read_error)?
+    .ok_or(ProfileError::CredentialsChanged)?;
+    let owner = lock_user(tx, Some(verified.id), "")
+        .await?
+        .ok_or(ProfileError::CredentialsChanged)?;
+    if owner.email != verified.email || stamp.candidate.is_some_and(|(_, v)| owner.version != v) {
+        return Err(ProfileError::CredentialsChanged);
+    }
+    let user = read_identity_row(tx, owner.id).await?;
+    if user.password_hash.expose_secret() != verified.password_hash.expose_secret()
+        || user.role != verified.role
+        || user.totp_enabled != verified.totp_enabled
+        || !matches!(user.role.as_str(), "admin" | "user")
+    {
+        return Err(ProfileError::CredentialsChanged);
+    }
+    let (admin_only, _binding) = policy(tx).await?;
+    // READ COMMITTED: statements started before a wait can miss a competing
+    // owner or normalized duplicate. Check both again after the last row wait.
+    if tx
+        .query_opt(
+            "SELECT 1 FROM public.users WHERE deleted_at IS NULL
+        AND lower(trim(email))=$1 AND id<>$2 LIMIT 1",
+            &[&user.email, &owner.id],
+        )
+        .await
+        .map_err(read_error)?
+        .is_some()
+    {
+        return Err(ProfileError::AmbiguousEmail);
+    }
+    match inspect(tx, receipt, stamp, token, browser)
+        .await
+        .map_err(|_| ProfileError::DataLimit)?
+    {
+        PendingExchange::AccountChoice { .. } => (),
+        PendingExchange::Unavailable => return Err(ProfileError::DataLimit),
+        _ => return Err(ProfileError::CredentialsChanged),
+    }
+    if admin_only && user.role != "admin" {
+        return Ok(Guard::AdminOnly);
+    }
+    // Never fall through to a one-factor path for an enrolled account.
+    if user.totp_enabled {
+        return Ok(Guard::SecondFactor);
+    }
+    Ok(Guard::Checked)
+}
+
+impl LocalStore {
+    /// No writes or transferable authorization. Any future completion must
+    /// call lock and stage its changes inside the very same transaction.
+    pub async fn check_linuxdo_fixture_bind_login(
+        &self,
+        receipt: LinuxDoFixtureReceipt,
+        token: &str,
+        browser: &str,
+        verified: &Identity,
+    ) -> Result<PendingExchange, ProfileError> {
+        self.identity_write(async |tx| {
+            Ok(match lock(tx, receipt, token, browser, verified).await? {
+                Guard::AdminOnly => PendingExchange::LoginAdminOnly,
+                Guard::SecondFactor | Guard::Checked => PendingExchange::Unsupported,
+            })
+        })
+        .await
+    }
+}

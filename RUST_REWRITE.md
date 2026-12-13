@@ -368,9 +368,13 @@ The isolated `create-account` router can now carry a captured proof through sign
 
 An independent, JSON-inaccessible `local_bind_login_fixture` requires the local login fixture. Only the issuing LinuxDo mock with an unlinked, current, browser-matched choice can check a synthetic panel account. No stored credentials leave the server. Status precedes the password worker; target conflict precedes backend mode. Password work holds no PostgreSQL connection. Recheck the choice after verification and the user on a match. Passing these read-only checks still returns 501, including for admins and TOTP accounts. The baseline route count remains 58/743.
 
-### Next slice — P3.23o.3 Bind-login transaction guards
+### Closed slice — P3.23o.3 Bind-login transaction guards
 
-Before writing any identity, lock the pending choice and user in the established order. Revalidate the original receipt, token, browser, intent, target, subject ownership, account status, credential version, backend policy and second-factor requirement after waits. Test invalidation and rollback on the disposable database. Do not reuse a read-only verdict as authorization. Keep adoption, first-bind grants, TOTP challenge/resumption, consumption and token publication in separate verified steps. Direct signup and live providers remain open.
+After fixture password verification, the choice guard locks pending first (same receipt and order as account selection), then the active user and ordered login settings. It compares the verified credential, role and enrollment and rechecks the unlinked choice and normalized email after the last wait. The dry run never returns an authorization to another transaction. Both checked and second-factor branches remain 501. No added route (58/743), no provider calls or binding writes.
+
+### Next slice — P3.23o.4 Stage bind-login identity and adoption
+
+Exercise non-TOTP synthetic choices under rollback. Call the guard **inside** the staging transaction, not the public dry run. Keep the original subject insert-only, reject a competing owner and prior conflicting decisions, and preserve independent name and avatar flags. Compare `applyPendingOAuthBindingTx` and `ensurePendingOAuthIdentityForUser` with the existing fixture helpers. Test rollback after partial work, then separately cover first-bind grants, final policy and ownership checks, consumption and token publication. TOTP challenge and resumption need a dedicated flow. Ordinary completion stays closed.
 
 ## Delivery gates
 

@@ -201,3 +201,6 @@ mod signup_tests;
 
 #[path = "linuxdo_completion_tests.rs"]
 mod completion_tests;
+
+#[path = "linuxdo_bind_guard_tests.rs"]
+mod guard_tests;

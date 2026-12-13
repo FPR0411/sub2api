@@ -104,7 +104,7 @@ impl LocalStore {
 
 // The opted-in fixture explicitly seeds both keys. A missing or oversized
 // policy is not evidence that a restriction is disabled. Lock through commit.
-async fn policy(tx: &Transaction<'_>) -> Result<(bool, bool), ProfileError> {
+pub(super) async fn policy(tx: &Transaction<'_>) -> Result<(bool, bool), ProfileError> {
     let rows=tx.query("SELECT key,value='true' FROM public.settings
         WHERE key IN ('backend_mode_enabled','session_binding_enabled') AND octet_length(value)<=16384
         ORDER BY key FOR SHARE",&[]).await.map_err(read_error)?;

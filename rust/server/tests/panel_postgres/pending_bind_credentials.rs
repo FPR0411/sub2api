@@ -314,3 +314,6 @@ async fn concurrent_password_rotation_invalidates_the_original_verification() {
 async fn concurrent_binding_revokes_an_unlinked_choice() {
     rejected(&during_read(Change::Linked).await, 404, MISSING);
 }
+
+#[path = "pending_bind_guards.rs"]
+mod guards;

@@ -216,3 +216,6 @@ fn submitted_choice(fields: &mut Value, email: &str) {
 
 #[path = "linuxdo_select.rs"]
 mod select;
+
+#[path = "linuxdo_bind_login.rs"]
+mod bind_login;

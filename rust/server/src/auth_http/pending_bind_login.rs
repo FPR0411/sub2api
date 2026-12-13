@@ -153,11 +153,27 @@ impl Choice<'_> {
                 "pending oauth session must be completed by the targeted user",
             ));
         }
-        let settings = super::settings(panel).await?;
-        self.inspect(panel).await?;
-        super::gates(&current, &settings)?;
-        // Includes TOTP users: do not start a challenge or create a session.
-        Ok(unsupported())
+        // Backend mode is checked under the settings lock, not from an
+        // earlier settings snapshot that could change while waiting.
+        match panel
+            .store
+            .check_linuxdo_fixture_bind_login(self.receipt, self.token, self.browser, &user)
+            .await
+        {
+            Ok(PendingExchange::LoginAdminOnly) => Err(outcome(PendingExchange::LoginAdminOnly)),
+            Ok(PendingExchange::Unsupported) => Ok(unsupported()),
+            Err(sub2api_store::profile::ProfileError::CredentialsChanged) => {
+                // Classify only a confirmed rollback. Never retry a transaction
+                // or reuse a pre-wait password verdict as a successful result.
+                self.inspect(panel).await?;
+                let latest = lookup(panel, &input.email).await?;
+                if latest.id == user.id && latest.status != "active" {
+                    return Err(outcome(PendingExchange::LoginInactive));
+                }
+                Err(super::invalid_credentials())
+            }
+            _ => Err(unavailable()),
+        }
     }
 }
 

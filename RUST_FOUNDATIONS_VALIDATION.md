@@ -1330,3 +1330,26 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 166 passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## P3.23o.3 — Bind-login transaction guards
+
+Parent `00eb71ce4cbaf1cac943868156965066e753db88`. No schema or route change. Password verification finishes before transaction admission. This is a lock-only dry run on an issuing mock's synthetic choice. No transfer of authority, binding, second-factor challenge, consumption, activity or token issuance. Valid requests still stop at 501.
+
+* RED: eight HTTP tests finished without waiting on the protected row. GREEN: eight passed with actual pending, user or settings row waits detected via `pg_blocking_pids`. Replaced password, disabled account, consumption, changed target, admin-only mode, new subject owner and duplicate normalized email all invalidate the earlier result. Holding the settings lock past the 500 ms lock timeout returned 503; a new explicit request reached 501 after release. No automatic retry. A second RED found that an already disabled input snapshot passed after reactivation. Requiring active status in both snapshots fixed it. Transaction tests cover the TOTP and role branches, browser mismatch, missing settings, and rollback of a test-only consumption under a savepoint.
+* Use the account-selection order (pending then user) for choices. Existing-owner login and signed current-user binding use distinct receipt kinds. Lock login settings in key order. A fresh READ COMMITTED statement after the last wait detects changes invisible in pre-wait snapshots. It does not lock absent rows. Any future write must run inside this guard's transaction and enforce uniqueness and final checks there. An enrolled account cannot reach the single-factor branch, even if the global TOTP flag is off; this is intentionally stricter than Go.
+* Compared Go `aa5d53fe81509314f371d53e3b3aa6495ac88b00`, `auth_oauth_pending_flow.go:1130-1192,1640-1699`. Go can reuse a transaction or open one for binding and consumes separately. Re-ran `go run target/p323o1.go` (153 browser/JSON assertions) and `go run target/p323o2.go` (481 credential/target/mode assertions) with `GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local`. Same stub boundaries as above, not evidence of Go locking behavior. No external provider or browser tests.
+* `SUB2API_LOCAL_DB_TESTS=1 CARGO_BUILD_JOBS=2`, PostgreSQL 16.16 `127.0.0.1:55432/sub2api_rust_panel_test`, 306 migrations. Counts returned to 15 panel users, one identity and zero pending sessions, decisions, subscriptions, quotas, redeems, affiliate profiles, promos/usages and five checked temporary settings. Suites overlap.
+
+```text
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 bind_login::credentials::guards::  # RED 8 failed; GREEN 8 passed
+cargo test -p sub2api-store --lib --offline --locked -- --ignored --test-threads=1 creation_tests::guard_tests::  # RED 1 failed, 3 passed; GREEN 4 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --include-ignored --test-threads=1 pending_verify::bind_login::  # 26 passed
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-store --offline --locked --lib -- --ignored --test-threads=1 creation_tests:: registration::staging_tests::  # 34 passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 pending_bind_login:: pending_verify::signup:: linuxdo_exchange::userinfo::tests email_binding:: invitations:: first_bind refresh:: email_verification:: password_registration  # 336 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 335 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 166 passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```
