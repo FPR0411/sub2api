@@ -7,7 +7,7 @@ use super::{Authority, LinuxDoFixtureReceipt, ProfileError, inspect, read_error}
 use crate::{
     LocalStore,
     identity::{Identity, read_identity_row},
-    profile::PendingExchange,
+    profile::{PendingExchange, first_bind},
 };
 use deadpool_postgres::Transaction;
 
@@ -138,6 +138,7 @@ pub(super) async fn stage(
     browser: &str,
     verified: &Identity,
     choice: LinuxDoFixtureChoice,
+    timezone: &str,
 ) -> Result<Guard, ProfileError> {
     let result = lock(tx, receipt, token, browser, verified).await?;
     if let Guard::Checked {
@@ -151,12 +152,52 @@ pub(super) async fn stage(
         edits
             .insert_choice_identity(tx, receipt, NewIdentityOwner::VerifiedExisting(verified.id))
             .await?;
+        // Match applyPendingOAuthBindingTx: claim and apply defaults after
+        // the decision, before the avatar. A failed term aborts the unit.
+        let grants =
+            first_bind::apply_with_snapshot(tx, verified.id, timezone, first_bind::Source::LinuxDo)
+                .await?;
         edits.apply_avatar(tx, verified.id).await?;
-        if !receipt.live() {
-            return Err(ProfileError::CredentialsChanged);
-        }
+        grants.recheck(tx).await?;
+        ensure_staged(tx, receipt, verified).await?;
     }
     Ok(result)
+}
+
+// The earlier choice lookup now MUST fail: the transaction owns the new
+// identity and user xmin may have advanced. Check the actual link instead.
+pub(super) async fn ensure_staged(
+    tx: &Transaction<'_>,
+    receipt: LinuxDoFixtureReceipt,
+    verified: &Identity,
+) -> Result<(), ProfileError> {
+    let Authority::Choice(stamp) = receipt.authority else {
+        return Err(ProfileError::CredentialsChanged);
+    };
+    let target = stamp.candidate.map(|(id, _)| id);
+    let row = tx
+        .query_opt(
+            include_str!("linuxdo_bind_staged.sql"),
+            &[
+                &receipt.session,
+                &receipt.session_version,
+                &verified.id,
+                &verified.email,
+                &target,
+                &stamp.verify,
+                &stamp.force,
+            ],
+        )
+        .await
+        .map_err(read_error)?
+        .ok_or(ProfileError::CredentialsChanged)?;
+    if !receipt.live() {
+        return Err(ProfileError::CredentialsChanged);
+    }
+    if row.try_get::<_, bool>(0).map_err(read_error)? {
+        return Err(ProfileError::AmbiguousEmail);
+    }
+    Ok(())
 }
 
 impl LocalStore {
@@ -175,7 +216,16 @@ impl LocalStore {
             tx.batch_execute("SAVEPOINT bind_preview")
                 .await
                 .map_err(read_error)?;
-            let result = stage(tx, receipt, token, browser, verified, choice).await?;
+            let result = stage(
+                tx,
+                receipt,
+                token,
+                browser,
+                verified,
+                choice,
+                &self.server_timezone,
+            )
+            .await?;
             tx.batch_execute("ROLLBACK TO SAVEPOINT bind_preview; RELEASE SAVEPOINT bind_preview")
                 .await
                 .map_err(read_error)?;

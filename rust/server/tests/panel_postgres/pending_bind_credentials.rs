@@ -396,3 +396,6 @@ async fn preview_wait(expire: bool) {
     preserved(&retry, 501, UNSUPPORTED);
     assert!(same && still_same, "preview persisted changes");
 }
+
+#[path = "pending_bind_rewards.rs"]
+mod reward_waits;

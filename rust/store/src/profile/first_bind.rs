@@ -102,6 +102,49 @@ pub(super) async fn apply(
     timezone: &str,
     source: Source,
 ) -> Result<(), ProfileError> {
+    apply_with_snapshot(tx, user_id, timezone, source)
+        .await
+        .map(drop)
+}
+
+// Keep exactly what the grant used, including absent fallback keys. Do not
+// reread a second, possibly different policy to construct the snapshot.
+pub(super) struct GrantSnapshot {
+    keys: Vec<String>,
+    rows: Vec<crate::settings::Setting>,
+}
+impl GrantSnapshot {
+    pub(super) async fn recheck(
+        &self,
+        tx: &deadpool_postgres::Transaction<'_>,
+    ) -> Result<(), ProfileError> {
+        let keys: Vec<_> = self.keys.iter().map(String::as_str).collect();
+        let values: Vec<_> = keys
+            .iter()
+            .map(|key| {
+                self.rows
+                    .iter()
+                    .find(|r| r.key() == *key)
+                    .map(|r| r.value())
+            })
+            .collect();
+        tx.query(
+            "SELECT key FROM public.settings WHERE key=ANY($1::text[]) ORDER BY key FOR SHARE",
+            &[&keys],
+        )
+        .await
+        .map_err(read_error)?;
+        crate::registration::check_staged_settings(tx, &keys, &values).await?;
+        Ok(())
+    }
+}
+
+pub(super) async fn apply_with_snapshot(
+    tx: &deadpool_postgres::Transaction<'_>,
+    user_id: i64,
+    timezone: &str,
+    source: Source,
+) -> Result<GrantSnapshot, ProfileError> {
     let provider = source.name();
     let key = |suffix: &str| format!("auth_source_default_{provider}_{suffix}");
     let enabled = key("grant_on_first_bind");
@@ -128,13 +171,18 @@ pub(super) async fn apply(
             SettingsError::Store(e) => ProfileError::Store(e),
             _ => ProfileError::DataLimit,
         })?;
+    let snapshot = GrantSnapshot {
+        keys: keys.iter().map(|v| (*v).to_owned()).collect(),
+        rows,
+    };
+    let rows = &snapshot.rows;
     let get = |key: &str| {
         rows.iter()
             .find(|r| r.key() == key)
             .map_or("", |r| r.value())
     };
     if get(&enabled) != "true" {
-        return Ok(());
+        return Ok(snapshot);
     }
     let claimed = tx
         .execute(
@@ -145,7 +193,7 @@ pub(super) async fn apply(
         .await
         .map_err(read_error)?;
     if claimed == 0 {
-        return Ok(());
+        return Ok(snapshot);
     }
     let (balance, concurrency) = amounts(get, &balance_key, &concurrency_key);
     tx.execute(
@@ -159,5 +207,5 @@ pub(super) async fn apply(
     if !assign_first_bind(tx, user_id, &settings, timezone, &subscriptions).await? {
         return Err(ProfileError::GrantUnavailable);
     }
-    Ok(())
+    Ok(snapshot)
 }

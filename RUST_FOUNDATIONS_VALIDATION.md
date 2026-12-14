@@ -1377,3 +1377,27 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 167 passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## P3.23o.5 — Rollback-only first-bind grants and final checks
+
+Parent `3244bcdd8c0178f1f6f86cf7f018ff2da59e6261`. Same mounted routes and opt-in boundary. No committed binding, subscription, grant, challenge, consumption or credential publication. PostgreSQL sequences can advance during preview. No live provider or browser tests.
+
+* RED: enabled and fallback balances, concurrency and subscriptions were unchanged; a missing second group did not fail. GREEN: 4.50 + 2.25, 7 + 3 and a two-day term extended by three days, with a single provider claim. Disabled or previously claimed plans ignore even invalid terms. The failing second group test observes the staged identity, name, decision, claim, amounts and first term **before** avatar application, then verifies their rollback. Global fallback is distinct from email and signup defaults.
+* RED: a changed amount, normalized duplicate and changed email policy went undetected while a real request waited for the claim write. Three further tests caught stale expiry, changed subject and detached decision after staging. GREEN: compare the exact seven grant inputs (including absent keys) under ordered share locks and a fresh statement. Use the staged link, not the pre-insert unlinked query or old user xmin. Verify the pending version, deadline, choice flags, normalized uniqueness and identity-to-decision ownership. Absent keys and absent email rows are not locked against later inserts. A future completion still needs final checks at consumption.
+* Go `aa5d53fe81509314f371d53e3b3aa6495ac88b00`, `auth_oauth_first_bind.go:16-104`, `auth_oauth_pending_flow.go:1260-1270`. Offline `GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local go run target/p323o5.go`: 248 assertions from the extracted internal grant function with a stubbed settings resolver, Ent client, result and subscription assigner. Checked order, additive calls, claim key, prior grants, notes and early exits. Database behavior and rollback were tested separately in Rust.
+* `SUB2API_LOCAL_DB_TESTS=1 CARGO_BUILD_JOBS=2`, PostgreSQL 16.16 `127.0.0.1:55432/sub2api_rust_panel_test`, 306 migrations. Same settings key/value/timestamp digest over 35 rows before and after the full gates. 15 panel users, one identity, zero grants, pending sessions, decisions, subscriptions, quotas, redeems, affiliate profiles, promos/usages and five temporary settings. Suites overlap.
+
+```text
+cargo test -p sub2api-store --lib --offline --locked -- --ignored --test-threads=1 adoption_tests::rewards::  # RED 3 failed, 2 passed; GREEN 5 passed before adding tail cases
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1 credentials::reward_waits::  # RED 3 failed, 2 passed; GREEN 5 passed
+cargo test -p sub2api-store --lib --offline --locked -- --ignored --test-threads=1 after_subscription_invalidates  # RED 3 failed; GREEN 3 passed
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-store --offline --locked --lib -- --ignored --test-threads=1 creation_tests:: registration::staging_tests::  # 48 passed
+cargo test -p sub2api-server --lib --test panel_postgres --offline --locked -- --include-ignored --test-threads=1 pending_verify::bind_login:: pending_bind_login::  # 35 passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 pending_bind_login:: pending_verify::signup:: linuxdo_exchange::userinfo::tests email_binding:: invitations:: first_bind refresh:: email_verification:: password_registration  # 344 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 342 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 167 passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

@@ -376,9 +376,13 @@ After fixture password verification, the choice guard locks pending first (same 
 
 Only the existing in-process bind-login fixture rehearses the mutation. Fresh decisions default each absent or null field to false. The protected choice supplies both suggestions; signup and existing owners now share an insert-only identity path with separate eligibility predicates. The existing-owner preview rolls back all staged data on success or failure. It cannot transfer a provider identity, commit profile changes, consume a pending session or authenticate the browser. PostgreSQL sequences can advance. No new route (58/743 mounted).
 
-### Next slice — P3.23o.5 First-bind grants and final checks
+### Closed slice — P3.23o.5 First-bind grants and final checks
 
-In the same rollback-only fixture transaction, exercise LinuxDo first-bind defaults between identity/decision and avatar, matching `applyPendingOAuthBindingTx` order. Test disabled and already-granted cases, subscription failures, settings and ownership changes after waits, deadline checks and full rollback. A later completion must reserve credentials privately, consume exactly once, and publish only after confirmed commit. Keep ordinary completion closed; TOTP challenge and resumption are separate work.
+The isolated bind-login rehearsal now applies the existing additive LinuxDo first-bind plan after the identity and decision and before the avatar. Disabled or previously claimed plans do nothing. Missing subscription groups abort the entire transaction. Recheck the original grant settings after waits, then verify the decision still links the exact subject to the active user, the pending receipt and deadline are current and the email is unambiguous. Success is still rolled back and returns 501. No change to the 58/743 mounted patterns.
+
+### Next slice — P3.23o.6 Atomic fixture completion and reservation
+
+Keep the existing preview and ordinary runtime closed. Add a separately tested store completion for a non-TOTP synthetic choice: run staging in that transaction, retain the locked binding policy, reread the edited identity, prepare a private reversible credential reservation, recheck validity and consume the original pending row once. Any late failure must roll back the binding and rewards and release the reservation. Test concurrency, cancellation and failed preparation before wiring a separate HTTP opt-in. Do not publish credentials on unconfirmed commit. TOTP challenge and resumption remain separate work.
 
 ## Delivery gates
 

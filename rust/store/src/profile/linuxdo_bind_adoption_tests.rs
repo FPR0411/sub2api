@@ -53,6 +53,7 @@ async fn apply(
             adopt_name: name,
             adopt_avatar: avatar,
         },
+        "UTC",
     )
     .await
 }
@@ -211,3 +212,6 @@ async fn owner_insert_after_guard_never_merges_or_transfers_claims() {
     }
     tx.rollback().await.unwrap();
 }
+
+#[path = "linuxdo_bind_reward_tests.rs"]
+mod rewards;
