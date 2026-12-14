@@ -6,8 +6,8 @@ pub use pending_exchange::PendingExchange;
 mod pending_linuxdo;
 mod pending_logout;
 pub use pending_linuxdo::{
-    LinuxDoFixtureChoice, LinuxDoFixtureIntent, LinuxDoFixtureReceipt, LinuxDoFixtureSignup,
-    PendingLinuxDoFixture, linuxdo_avatar_allowed,
+    LinuxDoFixtureBindLogin, LinuxDoFixtureChoice, LinuxDoFixtureIntent, LinuxDoFixtureReceipt,
+    LinuxDoFixtureSignup, PendingLinuxDoFixture, linuxdo_avatar_allowed,
 };
 mod sessions;
 pub use sessions::{SessionAudit, SessionEvent};

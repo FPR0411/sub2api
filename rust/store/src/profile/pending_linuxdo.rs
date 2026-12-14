@@ -41,6 +41,16 @@ pub enum LinuxDoFixtureIntent {
     Login,
 }
 
+/// For the isolated existing-account fixture only. The trusted caller must
+/// have verified this exact password snapshot before acquiring a DB lease.
+pub struct LinuxDoFixtureBindLogin<'a> {
+    pub receipt: LinuxDoFixtureReceipt,
+    pub token: &'a str,
+    pub browser: &'a str,
+    pub verified: &'a crate::identity::Identity,
+    pub choice: LinuxDoFixtureChoice,
+}
+
 /// Internal input to the disposable fixture only. The caller must preflight
 /// the same address, reserve its proof and hash the password before admission.
 /// The address snapshot covers the blacklist, suffix list and domain switch.

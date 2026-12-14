@@ -70,7 +70,7 @@ async fn enabled_adds_provider_amounts_and_extends_the_same_term_before_rollback
     let unit = tx.transaction().await.unwrap();
     assert!(matches!(
         apply(&unit, &s, &u, true, true).await,
-        Ok(Guard::Checked { .. })
+        Ok(Staged::Checked { .. })
     ));
     let awarded = amounts(&unit, u.id).await;
     let sub = term(&unit, u.id, group).await;
@@ -123,7 +123,7 @@ async fn skip(prior: bool) {
     }
     assert!(matches!(
         apply(&tx, &s, &u, true, true).await,
-        Ok(Guard::Checked { .. })
+        Ok(Staged::Checked { .. })
     ));
     let staged:bool=tx.query_one("SELECT EXISTS(SELECT FROM public.auth_identities i JOIN public.user_avatars a ON a.user_id=i.user_id WHERE i.user_id=$1)",&[&u.id]).await.unwrap().get(0);
     assert!(staged);
@@ -154,7 +154,7 @@ async fn targeted_choice_inherits_global_fallbacks_without_email_or_signup_defau
     let (start, workers, _, _) = amounts(&tx, u.id).await;
     assert!(matches!(
         apply(&tx, &s, &u, false, false).await,
-        Ok(Guard::Checked { .. })
+        Ok(Staged::Checked { .. })
     ));
     let got = amounts(&tx, u.id).await;
     let sub = term(&tx, u.id, group).await;
@@ -172,7 +172,7 @@ async fn invalid_tail(mutation: &str) {
     let unit = tx.transaction().await.unwrap();
     assert!(matches!(
         apply(&unit, &s, &u, true, true).await,
-        Ok(Guard::Checked { .. })
+        Ok(Staged::Checked { .. })
     ));
     assert_eq!(
         unit.execute(mutation, &[&s.receipt.session]).await.unwrap(),

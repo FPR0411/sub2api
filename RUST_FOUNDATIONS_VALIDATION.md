@@ -1401,3 +1401,26 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 167 passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+## P3.23o.6 — Atomic bind-login fixture completion (store only)
+
+Parent `2c3cd140e59f1363cbcb4e2cf2e78c9489b2ab21`. A separate opt-in disposable store operation can commit. Only the test harness invokes it. The HTTP route still uses rollback-only preview. The caller is responsible for password verification before DB admission. Tests use a synthetic identity and a Drop counter, not live credentials. No login activity, provider calls, browser or production acceptance.
+
+* RED 1: forwarding to preview gave neither concurrent submitter a result for either choice shape, never reached preparation or pending consumption and failed the readiness and cancellation assertions. GREEN: both selected and untargeted choices have exactly one winner. The reservation sees the edited profile and locked binding flag. Preparation failure and a false readiness check roll back. A separate connection observes no partial state during a real pending-write lock wait. Cancelling before consumption drops the private hold; an explicit subsequent submission can succeed.
+* RED 2: holding the row lock did not prevent a wait for the relation write lock. Changing verification policy or inserting a normalized duplicate during the wait incorrectly committed all edits. GREEN: acquire the UPDATE-equivalent ROW EXCLUSIVE relation lock before the final READ COMMITTED checks. Those changes and a changed grant amount now discard the hold and restore the original pending version, user and claims. Also covered disabled session binding, stale password, TOTP and admin gates. This is not serializable isolation: absent rows are not locked against later insertion. A lost commit acknowledgement remains an unknown outcome, never a reason to replay.
+* Reference `aa5d53fe81509314f371d53e3b3aa6495ac88b00`, `auth_oauth_pending_flow.go:1640-1698`: verified order of password, policy, decision, TOTP, binding, successful login, pair generation, consumption and response in source. Go consumes separately; this Rust fixture deliberately commits binding and consumption together. Offline adjacent comparisons (`GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local`, `go run target/p323o2.go`, `go run target/p323o4.go`, `go run target/p323o5.go`) passed 481, 434 and 248 assertions. These are not Go end-to-end transaction tests.
+* `SUB2API_LOCAL_DB_TESTS=1 CARGO_BUILD_JOBS=2`, PostgreSQL 16.16 `127.0.0.1:55432/sub2api_rust_panel_test`, 306 migrations. Before and after: identical settings key/value/timestamp digest across 35 rows, 15 panel users, one identity and zero pending sessions, decisions, grants and subscriptions. Tests overlap.
+
+```text
+cargo test -p sub2api-store --lib --offline --locked -- --ignored --test-threads=1 completion_tests::bind_completion::  # RED 5 failed; GREEN 5; expanded 9; final 11 passed
+cargo test -p sub2api-store --lib --offline --locked -- --ignored --test-threads=1 bind_completion::last_wait  # RED 2 failed; GREEN 2; third case included in final suite
+cargo fmt --all --check  # passed
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings  # passed
+cargo test -p sub2api-store --offline --locked --lib -- --ignored --test-threads=1 creation_tests:: registration::staging_tests::  # 59 passed
+cargo test -p sub2api-server --lib --test panel_postgres --offline --locked -- --include-ignored --test-threads=1 pending_verify::bind_login:: pending_bind_login::  # 35 passed
+cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 pending_bind_login:: pending_verify::signup:: linuxdo_exchange::userinfo::tests email_binding:: invitations:: first_bind refresh:: email_verification:: password_registration  # 344 passed
+cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1  # 342 passed
+cargo test -p sub2api-server --test public_settings_postgres --offline --locked -- --ignored --test-threads=1  # 4 passed
+cargo test --workspace --offline --locked -q  # 167 passed
+cargo build --release --offline --locked -p sub2api-server  # passed
+```

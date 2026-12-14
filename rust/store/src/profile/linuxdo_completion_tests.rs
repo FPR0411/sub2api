@@ -458,3 +458,6 @@ async fn commit_error_drops_private_hold_without_replaying_the_operation() {
 
 #[path = "linuxdo_grant_tests.rs"]
 mod grants;
+
+#[path = "linuxdo_bind_completion_tests.rs"]
+mod bind_completion;

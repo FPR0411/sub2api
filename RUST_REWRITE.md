@@ -380,9 +380,13 @@ Only the existing in-process bind-login fixture rehearses the mutation. Fresh de
 
 The isolated bind-login rehearsal now applies the existing additive LinuxDo first-bind plan after the identity and decision and before the avatar. Disabled or previously claimed plans do nothing. Missing subscription groups abort the entire transaction. Recheck the original grant settings after waits, then verify the decision still links the exact subject to the active user, the pending receipt and deadline are current and the email is unambiguous. Success is still rolled back and returns 501. No change to the 58/743 mounted patterns.
 
-### Next slice — P3.23o.6 Atomic fixture completion and reservation
+### Closed slice — P3.23o.6 Atomic store completion and reservation
 
-Keep the existing preview and ordinary runtime closed. Add a separately tested store completion for a non-TOTP synthetic choice: run staging in that transaction, retain the locked binding policy, reread the edited identity, prepare a private reversible credential reservation, recheck validity and consume the original pending row once. Any late failure must roll back the binding and rewards and release the reservation. Test concurrency, cancellation and failed preparation before wiring a separate HTTP opt-in. Do not publish credentials on unconfirmed commit. TOTP challenge and resumption remain separate work.
+`complete_linuxdo_fixture_bind_login` reuses the locked staging path in the isolated database. It prepares private, reversible state against the edited account and locked binding flag. After obtaining the pending write lock it rechecks grants, receipt, choice and ownership. It consumes the pending row, tests readiness and returns the reservation only after confirmed commit. The HTTP route still invokes the rollback-only preview. No new route (58/743 mounted).
+
+### Next slice — P3.23o.7 Server-side session reservation
+
+Adapt the existing reversible server-side session reservation to the new store boundary with synthetic accounts only. Keep bcrypt outside database admission. Test pre-commit failure, cancellation, post-commit publication and uncertain outcomes before enabling any separate HTTP fixture. Do not reuse the preview flag to authorize writes. Successful-login activity and the eventual HTTP response need their own verification. TOTP challenge and resumption remain separate.
 
 ## Delivery gates
 

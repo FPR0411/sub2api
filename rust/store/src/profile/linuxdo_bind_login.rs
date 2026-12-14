@@ -1,13 +1,13 @@
-//! Lock only an unlinked, issuing choice. The public check is a dry run;
-//! these internal verdicts cannot authorize work in another transaction.
+//! The preview and the isolated completion both lock the original choice.
+//! Neither can reuse a verdict from an earlier transaction.
 use super::super::{
     LinuxDoFixtureChoice, confirm::NewIdentityOwner, lock_user, login_complete::policy,
 };
 use super::{Authority, LinuxDoFixtureReceipt, ProfileError, inspect, read_error};
 use crate::{
-    LocalStore,
+    LocalStore, StoreError,
     identity::{Identity, read_identity_row},
-    profile::{PendingExchange, first_bind},
+    profile::{LinuxDoFixtureBindLogin, PendingExchange, first_bind, pending_logout},
 };
 use deadpool_postgres::Transaction;
 
@@ -15,6 +15,7 @@ pub(super) enum Guard {
     Checked {
         display_name: String,
         avatar: String,
+        binding: bool,
     },
     AdminOnly,
     SecondFactor,
@@ -91,7 +92,7 @@ pub(super) async fn lock(
     {
         return Err(ProfileError::CredentialsChanged);
     }
-    let (admin_only, _binding) = policy(tx).await?;
+    let (admin_only, binding) = policy(tx).await?;
     // READ COMMITTED: statements started before a wait can miss a competing
     // owner or normalized duplicate. Check both again after the last row wait.
     if tx
@@ -126,42 +127,70 @@ pub(super) async fn lock(
         return Ok(Guard::SecondFactor);
     }
     Ok(Guard::Checked {
+        binding,
         display_name,
         avatar,
     })
 }
 
+pub(super) enum Staged {
+    Checked {
+        binding: bool,
+        grants: first_bind::GrantSnapshot,
+    },
+    AdminOnly,
+    SecondFactor,
+}
+
+impl Staged {
+    pub(super) async fn recheck(
+        &self,
+        tx: &Transaction<'_>,
+        receipt: LinuxDoFixtureReceipt,
+        verified: &Identity,
+    ) -> Result<(), ProfileError> {
+        if let Self::Checked { grants, .. } = self {
+            grants.recheck(tx).await?;
+            ensure_staged(tx, receipt, verified).await?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) async fn stage(
     tx: &Transaction<'_>,
-    receipt: LinuxDoFixtureReceipt,
-    token: &str,
-    browser: &str,
-    verified: &Identity,
-    choice: LinuxDoFixtureChoice,
+    input: LinuxDoFixtureBindLogin<'_>,
     timezone: &str,
-) -> Result<Guard, ProfileError> {
-    let result = lock(tx, receipt, token, browser, verified).await?;
-    if let Guard::Checked {
-        display_name,
-        avatar,
-    } = &result
-    {
-        let edits = choice
-            .select(Some(display_name), Some(avatar))
-            .ok_or(ProfileError::Missing)?;
-        edits
-            .insert_choice_identity(tx, receipt, NewIdentityOwner::VerifiedExisting(verified.id))
+) -> Result<Staged, ProfileError> {
+    let LinuxDoFixtureBindLogin {
+        receipt,
+        token,
+        browser,
+        verified,
+        choice,
+    } = input;
+    let (display_name, avatar, binding) = match lock(tx, receipt, token, browser, verified).await? {
+        Guard::AdminOnly => return Ok(Staged::AdminOnly),
+        Guard::SecondFactor => return Ok(Staged::SecondFactor),
+        Guard::Checked {
+            display_name,
+            avatar,
+            binding,
+        } => (display_name, avatar, binding),
+    };
+    let edits = choice
+        .select(Some(&display_name), Some(&avatar))
+        .ok_or(ProfileError::Missing)?;
+    edits
+        .insert_choice_identity(tx, receipt, NewIdentityOwner::VerifiedExisting(verified.id))
+        .await?;
+    // Match applyPendingOAuthBindingTx: claim and apply defaults after
+    // the decision, before the avatar. A failed term aborts the unit.
+    let grants =
+        first_bind::apply_with_snapshot(tx, verified.id, timezone, first_bind::Source::LinuxDo)
             .await?;
-        // Match applyPendingOAuthBindingTx: claim and apply defaults after
-        // the decision, before the avatar. A failed term aborts the unit.
-        let grants =
-            first_bind::apply_with_snapshot(tx, verified.id, timezone, first_bind::Source::LinuxDo)
-                .await?;
-        edits.apply_avatar(tx, verified.id).await?;
-        grants.recheck(tx).await?;
-        ensure_staged(tx, receipt, verified).await?;
-    }
-    Ok(result)
+    edits.apply_avatar(tx, verified.id).await?;
+    Ok(Staged::Checked { binding, grants })
 }
 
 // The earlier choice lookup now MUST fail: the transaction owns the new
@@ -201,6 +230,43 @@ pub(super) async fn ensure_staged(
 }
 
 impl LocalStore {
+    /// Existing synthetic owner only. The caller verifies the password before
+    /// admission. Callbacks must be synchronous and private; the reservation
+    /// must be reversible on Drop. No credential may be published here.
+    pub async fn complete_linuxdo_fixture_bind_login<T>(
+        &self,
+        input: LinuxDoFixtureBindLogin<'_>,
+        prepare: impl FnOnce(&Identity, bool) -> Option<T>,
+        ready: impl FnOnce(&T) -> bool,
+    ) -> Result<(T, Identity), ProfileError> {
+        let (receipt, verified) = (input.receipt, input.verified);
+        self.identity_write(async move |tx| {
+            let staged = stage(tx, input, &self.server_timezone).await?;
+            let Staged::Checked { binding, .. } = staged else {
+                return Err(ProfileError::CredentialsChanged);
+            };
+            // Adoption and first-bind defaults may have changed the profile.
+            // Reserve against the actual row the transaction will publish.
+            let user = read_identity_row(tx, verified.id).await?;
+            let held = prepare(&user, binding).ok_or(ProfileError::Store(StoreError::Busy))?;
+            // Acquire the same relation lock as UPDATE before taking the final
+            // READ COMMITTED snapshot. The pending row is already locked, but
+            // an intervening SHARE lock can still delay the first write.
+            tx.batch_execute("LOCK TABLE public.pending_auth_sessions IN ROW EXCLUSIVE MODE")
+                .await
+                .map_err(read_error)?;
+            staged.recheck(tx, receipt, verified).await?;
+            if !pending_logout::consume_locked(tx, receipt.session).await?
+                || !receipt.live()
+                || !ready(&held)
+            {
+                return Err(ProfileError::CredentialsChanged);
+            }
+            Ok((held, user))
+        })
+        .await
+    }
+
     /// Disposable fixture rehearsal only. Success rolls back the savepoint;
     /// errors roll back the entire transaction via identity_write. PostgreSQL
     /// sequence increments are not transactional. No reusable grant escapes.
@@ -216,22 +282,21 @@ impl LocalStore {
             tx.batch_execute("SAVEPOINT bind_preview")
                 .await
                 .map_err(read_error)?;
-            let result = stage(
-                tx,
+            let input = LinuxDoFixtureBindLogin {
                 receipt,
                 token,
                 browser,
                 verified,
                 choice,
-                &self.server_timezone,
-            )
-            .await?;
+            };
+            let result = stage(tx, input, &self.server_timezone).await?;
+            result.recheck(tx, receipt, verified).await?;
             tx.batch_execute("ROLLBACK TO SAVEPOINT bind_preview; RELEASE SAVEPOINT bind_preview")
                 .await
                 .map_err(read_error)?;
             Ok(match result {
-                Guard::AdminOnly => PendingExchange::LoginAdminOnly,
-                Guard::SecondFactor | Guard::Checked { .. } => PendingExchange::Unsupported,
+                Staged::AdminOnly => PendingExchange::LoginAdminOnly,
+                Staged::SecondFactor | Staged::Checked { .. } => PendingExchange::Unsupported,
             })
         })
         .await

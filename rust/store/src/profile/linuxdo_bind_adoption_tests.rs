@@ -1,6 +1,6 @@
 //! Stage with a real unlinked choice, inspect inside the transaction, then
 //! roll back before re-reading. Nothing here authenticates a browser.
-use super::super::super::super::bind_login::stage;
+use super::super::super::super::bind_login::{Staged, stage};
 use super::super::PreparedSession;
 use super::*;
 use crate::profile::{LinuxDoFixtureChoice as Choice, LinuxDoFixtureIntent, PendingLinuxDoFixture};
@@ -42,20 +42,20 @@ async fn apply(
     u: &Identity,
     name: bool,
     avatar: bool,
-) -> Result<Guard, ProfileError> {
-    stage(
-        tx,
-        s.receipt,
-        &s.token,
-        &s.browser,
-        u,
-        Choice {
+) -> Result<Staged, ProfileError> {
+    let input = crate::profile::LinuxDoFixtureBindLogin {
+        receipt: s.receipt,
+        token: &s.token,
+        browser: &s.browser,
+        verified: u,
+        choice: Choice {
             adopt_name: name,
             adopt_avatar: avatar,
         },
-        "UTC",
-    )
-    .await
+    };
+    let result = stage(tx, input, "UTC").await?;
+    result.recheck(tx, s.receipt, u).await?;
+    Ok(result)
 }
 async fn restored(tx: &Transaction<'_>, s: &Session, u: &Identity) -> bool {
     tx.query_one("SELECT u.username='' AND s.consumed_at IS NULL
@@ -72,7 +72,7 @@ async fn combinations(targeted: bool) {
         let unit = tx.transaction().await.unwrap();
         assert!(matches!(
             apply(&unit, &s, &u, name, avatar).await,
-            Ok(Guard::Checked { .. })
+            Ok(Staged::Checked { .. })
         ));
         let expected = "\u{6797}".repeat(100);
         let valid:bool=unit.query_one("SELECT EXISTS(SELECT FROM public.pending_auth_sessions s
@@ -141,7 +141,7 @@ async fn second_factor_and_admin_gate_never_stage_edits() {
     let user = read_identity_row(&tx, u.id).await.unwrap();
     assert!(matches!(
         apply(&tx, &s, &user, true, true).await,
-        Ok(Guard::SecondFactor)
+        Ok(Staged::SecondFactor)
     ));
     tx.execute(
         "UPDATE public.settings SET value='true' WHERE key='backend_mode_enabled'",
@@ -151,7 +151,7 @@ async fn second_factor_and_admin_gate_never_stage_edits() {
     .unwrap();
     assert!(matches!(
         apply(&tx, &s, &user, true, true).await,
-        Ok(Guard::AdminOnly)
+        Ok(Staged::AdminOnly)
     ));
     assert!(restored(&tx, &s, &u).await);
     tx.rollback().await.unwrap();
@@ -181,6 +181,7 @@ async fn owner_insert_after_guard_never_merges_or_transfers_claims() {
         let Guard::Checked {
             display_name,
             avatar,
+            ..
         } = check(&unit, &s, &u).await.unwrap()
         else {
             panic!("not eligible")
