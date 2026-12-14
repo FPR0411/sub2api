@@ -1424,3 +1424,13 @@ cargo test -p sub2api-server --test public_settings_postgres --offline --locked 
 cargo test --workspace --offline --locked -q  # 167 passed
 cargo build --release --offline --locked -p sub2api-server  # passed
 ```
+
+
+## M2 integrated development checks (not final module acceptance)
+
+Synthetic PostgreSQL and router tests only. `SUB2API_LOCAL_DB_TESTS=1`, `CARGO_BUILD_JOBS=2`. Original Go sources and Vue remain unchanged. The statements below describe the local working tree, not a release or deployed service.
+
+- Red baseline: `cargo test -p sub2api-server --test panel_postgres --offline --locked -- --ignored --test-threads=1` with the relevant filters before registration. `credentials::bind_http::` failed 5/6 (expected 200 vs rollback-only 501 and missing opt-in dependency). `self_announcements:: self_monitors:: self_subscriptions::` failed 4/4 before mounting; `self_notice:: self_passkeys:: self_affiliate:: self_channels:: self_redeem:: own_subscriptions` failed 6/6 in the then-registered tests. `self_affiliate:: self_channels:: announcements_scope` failed 4/4. `self_channels:: self_recovery::` failed 2/2, `self_mcp::` failed 1/1, `self_legacy::` failed 2/2, `pending_bind_totp_ self_external::` failed 4/4. These groups overlap. No missing-import failures counted.
+- Regression checks exposed unpinned local notification delivery, public-IP accounting missing or charging nonpublic peers, and the second-factor insert rejecting a verified owner (400 instead of 200). Fixed by requiring an application-owned SMTP capture, distinct normalized public-IP buckets and explicit locked second-factor identity insertion. OTP continuation uses a new narrowly scoped proof instead of expecting OAuth-path cookies on the login URL. This was exercised through the router, not a live browser.
+- `cargo test -p sub2api-server --offline --locked --lib --test panel_postgres -- --include-ignored --test-threads=1 self_ pending_verify:: pending_bind_login:: panel_rate_limit:: totp_login:: email_verification:: totp_login_requires`: 29 library and 118 HTTP/integration tests passed. Includes independent opt-ins, account ownership, duplicate and rollback behavior, refresh rotation, single-use recovery and capped frozen affiliate credit.
+- `cargo test -p sub2api-store --lib --offline --locked -- --ignored --test-threads=1 creation_tests:: registration::staging_tests::`: 59 passed. `cargo clippy -p sub2api-store -p sub2api-server --all-targets --offline --locked --message-format=short -- -D warnings` passed. These are module-development checks only; do not infer workspace, release, live-provider or production acceptance.

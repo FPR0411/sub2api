@@ -92,6 +92,84 @@ fn panel_config() -> RuntimeConfig {
     }
 }
 
+async fn public_request(
+    app: &axum::Router,
+    path: &str,
+    peer: &str,
+    forwarded: &str,
+) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .extension(axum::extract::ConnectInfo(
+                    peer.parse::<std::net::SocketAddr>().unwrap(),
+                ))
+                .header("x-forwarded-for", forwarded)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn public_settings_share_the_public_ip_budget_without_exposing_it() {
+    const KEY: &str = "panel_rate_limit_settings";
+    const PUBLIC: &str = "/api/v1/settings/public";
+    const PLAZA: &str = "/api/v1/model-plaza";
+    let f = Fixture::new().await;
+    let app = application(panel_config()).unwrap();
+    let before =
+        f.db.query_opt("SELECT value FROM public.settings WHERE key=$1", &[&KEY])
+            .await
+            .unwrap();
+    let limits = r#"{"enabled":true,"public_ip_rpm":1}"#;
+    f.db.execute("INSERT INTO public.settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value", &[&KEY,&limits]).await.unwrap();
+    let result = tokio::spawn(async move {
+        let first = public_request(&app, PUBLIC, "203.0.113.7:1000", "127.0.0.1").await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let bytes = first.into_body().collect().await.unwrap().to_bytes();
+        let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(envelope["data"].get(KEY).is_none());
+        for (path, peer) in [
+            (PUBLIC, "[::ffff:203.0.113.7]:2000"),
+            (PLAZA, "203.0.113.7:3000"),
+            ("/api/v1/settings/email-unsubscribe", "203.0.113.7:4000"),
+        ] {
+            let denied = public_request(&app, path, peer, "203.0.113.8").await;
+            assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
+            let seconds = denied.headers()["retry-after"].to_str().unwrap().parse::<u64>().unwrap();
+            assert!((1..=60).contains(&seconds));
+            let bytes = denied.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), serde_json::json!({
+                "code":"RATE_LIMITED", "message":"Too many requests, please slow down and try again later"
+            }));
+        }
+        for peer in ["203.0.113.8:1000", "127.0.0.1:1000", "127.0.0.1:1001"] {
+            let allowed = public_request(&app, PUBLIC, peer, "203.0.113.7").await;
+            assert_eq!(allowed.status(), StatusCode::OK);
+        }
+    }).await;
+    let restored = if let Some(row) = before {
+        let value: Option<String> = row.get(0);
+        f.db.execute(
+            "UPDATE public.settings SET value=$3 WHERE key=$1 AND value=$2",
+            &[&KEY, &limits, &value],
+        )
+        .await
+    } else {
+        f.db.execute(
+            "DELETE FROM public.settings WHERE key=$1 AND value=$2",
+            &[&KEY, &limits],
+        )
+        .await
+    };
+    assert_eq!(restored.unwrap(), 1);
+    result.unwrap();
+}
+
 async fn get_public() -> (StatusCode, serde_json::Value) {
     let response = application(panel_config())
         .unwrap()

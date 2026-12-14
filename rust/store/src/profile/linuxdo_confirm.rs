@@ -260,6 +260,7 @@ async fn record(
 pub(super) enum NewIdentityOwner {
     Signup(i64),
     VerifiedExisting(i64),
+    VerifiedWithTotp(i64),
 }
 
 impl Selected<'_> {
@@ -271,9 +272,10 @@ impl Selected<'_> {
         receipt: LinuxDoFixtureReceipt,
         owner: NewIdentityOwner,
     ) -> Result<(), ProfileError> {
-        let (user, signup) = match owner {
-            NewIdentityOwner::Signup(id) => (id, true),
-            NewIdentityOwner::VerifiedExisting(id) => (id, false),
+        let (user, signup, second_factor) = match owner {
+            NewIdentityOwner::Signup(id) => (id, true, false),
+            NewIdentityOwner::VerifiedExisting(id) => (id, false, false),
+            NewIdentityOwner::VerifiedWithTotp(id) => (id, false, true),
         };
         let name = self.name.as_deref();
         let edits = metadata_edits(name, self.avatar);
@@ -287,7 +289,7 @@ impl Selected<'_> {
              WHERE s.id=$1 AND s.xmin::text::bigint=$4
                AND CASE WHEN $5::boolean THEN s.target_user_id IS NULL AND u.signup_source='linuxdo'
                         ELSE (s.target_user_id IS NULL OR s.target_user_id=u.id)
-                          AND u.deleted_at IS NULL AND u.status='active' AND NOT u.totp_enabled
+                          AND u.deleted_at IS NULL AND u.status='active' AND u.totp_enabled=$6::boolean
                           AND u.email ~ '^rust-panel-[0-9]+-[0-9]+-[0-9]+@example[.]invalid$' END
                AND s.intent='login' AND s.provider_type='linuxdo' AND s.provider_key='linuxdo'
                AND s.provider_subject=s.upstream_identity_claims->>'subject'
@@ -302,6 +304,7 @@ impl Selected<'_> {
                     &edits,
                     &receipt.session_version,
                     &signup,
+                    &second_factor,
                 ],
             )
             .await

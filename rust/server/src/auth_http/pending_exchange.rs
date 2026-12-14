@@ -173,7 +173,11 @@ pub(super) fn outcome(status: PendingExchange) -> Response {
             "Backend mode is active. Only admin login is allowed.",
         ),
         Unavailable => return unavailable(),
-        BrowserContext | RegistrationContext | LoginEligible | Unsupported => return unsupported(),
+        RegistrationStatus(_)
+        | BrowserContext
+        | RegistrationContext
+        | LoginEligible
+        | Unsupported => return unsupported(),
     };
     failure(code, reason, message)
 }
@@ -345,6 +349,11 @@ async fn preflight(
             .await
     };
     Ok(match status.unwrap_or(PendingExchange::Unavailable) {
+        PendingExchange::RegistrationStatus(fields) => {
+            super::pending_complete::normalized_status(fields)
+                .map(super::success)
+                .unwrap_or_else(unsupported)
+        }
         status @ (PendingExchange::Unsupported
         | PendingExchange::LoginEligible
         | PendingExchange::AccountChoice { .. }

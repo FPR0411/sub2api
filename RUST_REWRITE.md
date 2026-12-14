@@ -13,6 +13,31 @@ This branch is a complete-backend rewrite effort, not a claim that a small proxy
 - Original source remains in `backend/` and `frontend/` as reference. Rust runtime must not require the Go executable at final parity.
 - License remains LGPL-3.0-or-later; original copyright and license notices are retained.
 
+## Six delivery modules (current plan)
+
+This supersedes the old P-series **delivery cadence**, not its evidence. Only six modules are tracked. Work within the active module can proceed in parallel in separate source areas; the integration owner wires it, runs the full gates together, repairs regressions and verifies one delivery. Do not repeat workspace builds, push or release for each endpoint. Use the [reference ledger](RUST_FEATURE_MATRIX.md) for paths and differences; a registered route or synthetic fixture is not proof of production compatibility.
+
+**Current route ledger:** the union has **131/743** registered patterns: 3 focused common contracts, 128 partial auth/user/admin/gateway patterns, and 612 not registered. Older slice notes below retain their historical implementation counts; this line is authoritative for the current branch.
+
+| Module | Primary scope | Required integrated evidence |
+|---|---|---|
+| M1 Runtime and data compatibility | F02, F33. Retain the existing local runtime, migrations, bounded pools and configuration baseline. | Local baseline available. Production setup, existing-data migration and recovery still require M6 acceptance. |
+| M2 Identity and user center **(accepted locally; partial parity)** | F03–F07, F29. Auth and user routes, keys, profile, self-service reads/writes, notifications, user-facing subscriptions, announcements, channels, model plaza and monitor views. | Compare complete user journeys and Vue contracts, including denial, revocation, persistence, ownership, concurrency and cancellation. Distinguish mock-only, unsupported and working paths. |
+| M3 Usage, settlement and payments | F16–F20, F24. Pricing, durable metering, subscriptions, credits, quotas and payment lifecycle; M2 consumes these contracts. | Reconcile amounts, retries, duplicate submissions, partial failures and database state with Go. No unrecorded billing. |
+| M4 Gateway, scheduling and providers | F09–F15, F21–F23. Dispatch, upstream adapters, all protocol families, streaming and media. | Local upstream doubles, cancellation, resource limits, routing decisions and durable M3 settlement. |
+| M5 Administration and extensions | F08, F25, F27, F28, F32. Admin API, scoped keys, policies, monitoring services, content, plugins, MCP and management workflows. | Capability isolation, audit, lifecycle and cross-module effects, including user-visible results. |
+| M6 Operations, migration and release | F01, F26, F30, F31, F34. Compatibility closure, operational tools, backups, migration and release. | Disposable upgrade and rollback, original Vue, whole-stack local measurements and honest release notes. No deployment. |
+
+The 34 families above name primary owners, not exclusive dependencies. M2 owns user-facing projections; M3 owns monetary state and M5 owns configuration and background management. All modules preserve the unchanged client and database contract throughout.
+
+**A / B / C determines implementation depth, not completion or extra milestones.**
+
+- **A — critical:** identity, permissions, secret handling, account isolation, monetary changes, durable writes, concurrency and migration. Keep behavior-first tests, Go comparison and failure-path checks, including actual isolated PostgreSQL when applicable.
+- **B — required product behavior:** common workflows, user-visible lists, filtering, pagination, validation and integration. Keep behavior-first tests and Go/Vue comparison, batching related cases in a shared fixture.
+- **C — peripheral:** presentation-only labels, static lookup values, display projections and equivalent aliases behind an already verified boundary. Port these directly as a group, then compare outputs including null/empty/default cases. A mismatch gets a regression test. No weakening authorization, availability gates, limits or billing. Mixed-risk handlers keep the highest applicable grade for each shared decision; read-only is not automatically C.
+
+During development run only affected checks. Keep a single module-level record of the real results, gaps and fixes. Use the delivery gates below once assembled. The old P identifiers remain for historical traceability only.
+
 ## User acceptance constraints
 
 1. Prioritize low idle usage and memory bounded by configured workload budgets.
@@ -31,7 +56,7 @@ This branch is a complete-backend rewrite effort, not a claim that a small proxy
 
 Single-process modular Rust service is the default; do not create extra services merely to look modular. Keep the Vue frontend and the existing PostgreSQL schema initially. Decide optional Redis/single-node coordination only after compatibility tests; do not remove a safety boundary to reduce the footprint.
 
-## Master phase plan (source of truth for forward progress)
+## Historical phase crosswalk (not the delivery queue)
 
 Work is tracked by **closed deliverables**, not by edits or test-count percentages. A phase closes only when its exit checks pass; later work must not re-open it unless a regression or newly discovered baseline behavior is recorded against that phase. Only the active cursor below is worked on at a time. Detailed route and business acceptance cases remain in `RUST_FEATURE_MATRIX.md`; data-specific contracts/evidence remain in `RUST_DATA_COMPATIBILITY.md`, `RUST_DB_VALIDATION.md`, and `RUST_FOUNDATIONS_VALIDATION.md`.
 
@@ -384,9 +409,9 @@ The isolated bind-login rehearsal now applies the existing additive LinuxDo firs
 
 `complete_linuxdo_fixture_bind_login` reuses the locked staging path in the isolated database. It prepares private, reversible state against the edited account and locked binding flag. After obtaining the pending write lock it rechecks grants, receipt, choice and ownership. It consumes the pending row, tests readiness and returns the reservation only after confirmed commit. The HTTP route still invokes the rollback-only preview. No new route (58/743 mounted).
 
-### Next slice — P3.23o.7 Server-side session reservation
+### Current integration
 
-Adapt the existing reversible server-side session reservation to the new store boundary with synthetic accounts only. Keep bcrypt outside database admission. Test pre-commit failure, cancellation, post-commit publication and uncertain outcomes before enabling any separate HTTP fixture. Do not reuse the preview flag to authorize writes. Successful-login activity and the eventual HTTP response need their own verification. TOTP challenge and resumption remain separate.
+M2 combines identity and self-service behavior under one acceptance pass. The focused identity set passed 124 tests; the full panel PostgreSQL suite passed 388 tests, the store all-targets test command completed successfully, and final `cargo fmt --all --check` plus Clippy with `-D warnings` passed. Custom-key and active-subscription-group behavior now has local PostgreSQL coverage; OAuth chooser/nonterminal status projection, passkey defaults/action CAPTCHA policy and shared public-IP limits are covered. Real provider exchange, distributed key cache, live mail/CAPTCHA verification, usage settlement and the other explicitly listed 501 paths remain outside this module's local acceptance. No live services, new production credentials or production data are used.
 
 ## Delivery gates
 

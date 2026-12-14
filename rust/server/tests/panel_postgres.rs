@@ -2557,7 +2557,79 @@ mod invitations;
 
 #[tokio::test]
 #[ignore = "requires opted-in disposable PostgreSQL"]
-async fn key_create_generates_an_owned_key_and_rejects_unsupported_controls() {
+async fn key_create_custom_is_atomic_and_rejections_are_uniform() {
+    use serde_json::json;
+    let mut f = Fixture::new().await;
+    let (a, email, version) = f.user("user").await;
+    let first = signed_token(a, &email, "user", version);
+    let (b, email, version) = f.user("user").await;
+    let second = signed_token(b, &email, "user", version);
+    let app = application(panel_config()).unwrap();
+    let value = format!("{}_Key", f.prefix);
+    let create = |token: &str, key: &str| {
+        let token = token.to_owned();
+        let payload = json!({"name":"synthetic", "custom_key":key});
+        let router = app.clone();
+        async move { router_json_request(router, "POST", "/api/v1/keys", &token, payload).await }
+    };
+    let (left, right) = tokio::join!(create(&first, &value), create(&second, &value));
+    let (winner, owner, other, loser) = if left.0 == StatusCode::OK {
+        (left, a, &second, right)
+    } else {
+        (right, b, &first, left)
+    };
+    let invalid = create(other, "short").await;
+    let symbols = create(other, &format!("{}!", f.prefix)).await;
+    let oversized = create(other, &"a".repeat(129)).await;
+    let mut errors = vec![];
+    for _ in 1..20 {
+        errors.push(create(other, &value).await);
+    }
+    let limited = create(other, "short").await;
+    let rows =
+        f.db.query(
+            "SELECT user_id,key=$2 FROM public.api_keys WHERE user_id=ANY($1)",
+            &[&f.users, &value],
+        )
+        .await
+        .unwrap();
+    let audits = f.db.query("SELECT actor_user_id,position($2 in to_jsonb(a)::text)=0 FROM public.audit_logs a WHERE actor_user_id=ANY($1)", &[&f.users,&value]).await.unwrap();
+    let hashes:Vec<String> = f.db.query("DELETE FROM public.api_keys WHERE user_id=ANY($1) RETURNING encode(sha256(convert_to(key,'UTF8')),'hex')", &[&f.users]).await.unwrap().iter().map(|r|r.get(0)).collect();
+    f.db.execute(
+        "DELETE FROM public.auth_cache_invalidation_outbox WHERE cache_key::text=ANY($1)",
+        &[&hashes],
+    )
+    .await
+    .unwrap();
+    f.db.execute(
+        "DELETE FROM public.audit_logs WHERE actor_user_id=ANY($1)",
+        &[&f.users],
+    )
+    .await
+    .unwrap();
+    f.cleanup().await;
+    assert_eq!(winner.0, StatusCode::OK);
+    assert!(winner.1["data"]["key"].as_str() == Some(value.as_str()));
+    assert_eq!(winner.1["data"]["user_id"], owner);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].get::<_, bool>(1) && rows[0].get::<_, i64>(0) == owner);
+    assert_eq!(audits.len(), 1);
+    assert!(audits[0].get::<_, bool>(1) && audits[0].get::<_, i64>(0) == owner);
+    let expected = json!({"code":400,"reason":"API_KEY_UNAVAILABLE","message":"unable to use this key, please choose another"});
+    for reply in [invalid, symbols, oversized, loser]
+        .into_iter()
+        .chain(errors)
+    {
+        assert_eq!(reply.0, StatusCode::BAD_REQUEST);
+        assert!(reply.1 == expected);
+    }
+    assert_eq!(limited.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.1["reason"], "API_KEY_RATE_LIMITED");
+}
+
+#[tokio::test]
+#[ignore = "requires opted-in disposable PostgreSQL"]
+async fn key_create_generates_an_owned_key_and_rejects_invalid_controls() {
     let mut f = Fixture::new().await;
     let (id, email, version) = f.user("user").await;
     let token = signed_token(id, &email, "user", version);
@@ -2574,9 +2646,9 @@ async fn key_create_generates_an_owned_key_and_rejects_unsupported_controls() {
         serde_json::json!({"name":"no access","group_id":group}),
     )
     .await;
-    let (custom, _) = post_key(
+    let (custom, custom_error) = post_key(
         &token,
-        serde_json::json!({"name":"custom","custom_key":"synthetic-not-a-real-key"}),
+        serde_json::json!({"name":"custom","custom_key":"too-short"}),
     )
     .await;
     let (invalid, _) = post_key(
@@ -2625,7 +2697,8 @@ async fn key_create_generates_an_owned_key_and_rejects_unsupported_controls() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(_denied, StatusCode::FORBIDDEN);
     assert_eq!(_denied_body["reason"], "GROUP_NOT_ALLOWED");
-    assert_eq!(custom, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(custom, StatusCode::BAD_REQUEST);
+    assert_eq!(custom_error["reason"], "API_KEY_UNAVAILABLE");
     assert_eq!(invalid, StatusCode::BAD_REQUEST);
     assert_eq!(live.len(), 1);
     assert_eq!(audits.len(), 1);
@@ -3047,11 +3120,10 @@ async fn key_rebinding_enforces_group_permissions_before_mutating() {
     assert_eq!(deny_foreign.1["reason"], "API_KEY_NOT_FOUND");
     assert_eq!(missing.0, StatusCode::NOT_FOUND);
     assert_eq!(missing.1["reason"], "GROUP_NOT_FOUND");
-    for denied in [deny_private, deny_inactive, deny_public] {
+    for denied in [deny_private, deny_inactive, deny_public, deny_subscription] {
         assert_eq!(denied.0, StatusCode::FORBIDDEN);
         assert_eq!(denied.1["reason"], "GROUP_NOT_ALLOWED");
     }
-    assert_eq!(deny_subscription.0, StatusCode::NOT_IMPLEMENTED);
     assert_eq!(row.get::<_, i64>(0), private);
     assert_eq!(row.get::<_, String>(1), "Original");
     assert_eq!(audits, 2);
@@ -4902,3 +4974,45 @@ async fn usage_request_and_billing_filters_include_legacy_rows() {
         );
     }
 }
+
+#[path = "panel_postgres/self_announcements.rs"]
+mod self_announcements;
+
+#[path = "panel_postgres/self_monitors.rs"]
+mod self_monitors;
+
+#[path = "panel_postgres/self_subscriptions.rs"]
+mod self_subscriptions;
+
+#[path = "panel_postgres/self_notice.rs"]
+mod self_notice;
+
+#[path = "panel_postgres/self_passkeys.rs"]
+mod self_passkeys;
+
+#[path = "panel_postgres/self_redeem.rs"]
+mod self_redeem;
+
+#[path = "panel_postgres/self_affiliate.rs"]
+mod self_affiliate;
+
+#[path = "panel_postgres/self_channels.rs"]
+mod self_channels;
+
+#[path = "panel_postgres/self_recovery.rs"]
+mod self_recovery;
+
+#[path = "panel_postgres/self_mcp.rs"]
+mod self_mcp;
+
+#[path = "panel_postgres/self_legacy.rs"]
+mod self_legacy;
+
+#[path = "panel_postgres/self_external.rs"]
+mod self_external;
+
+#[path = "panel_postgres/self_ceremony.rs"]
+mod self_ceremony;
+
+#[path = "panel_postgres/self_key_groups.rs"]
+mod self_key_groups;

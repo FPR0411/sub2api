@@ -7,14 +7,15 @@ mod login_agreement;
 use crate::{AppState, panel::Panel};
 use axum::{
     Json,
-    extract::State,
+    extract::{ConnectInfo, Request, State},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 use sub2api_store::settings::SettingsLimits;
 
 const KEYS: &[&str] = &[
+    "panel_rate_limit_settings",
     "registration_enabled",
     "email_verify_enabled",
     "force_email_on_third_party_signup",
@@ -210,6 +211,7 @@ fn table_preferences(values: &sub2api_store::settings::SettingsValues) -> (i64, 
 
 fn project(
     panel: &Panel,
+    passkey_configured: bool,
     values: &sub2api_store::settings::SettingsValues,
     utc_offset: String,
 ) -> serde_json::Value {
@@ -279,7 +281,10 @@ fn project(
     );
     bool_field!("invitation_code_enabled");
     bool_field!("totp_enabled");
-    bool_field!("passkey_enabled");
+    bool_field!(
+        "passkey_enabled",
+        passkey_configured && values.get("passkey_enabled").is_none_or(|v| v == "true")
+    );
     bool_field!(
         "login_agreement_enabled",
         is_true(values.get("login_agreement_enabled")) && !documents.is_empty()
@@ -436,7 +441,7 @@ fn project(
     bool_field!("allow_user_view_error_requests");
     serde_json::Value::Object(out)
 }
-pub(super) async fn read_public(State(state): State<Arc<AppState>>) -> Response {
+pub(super) async fn read_public(State(state): State<Arc<AppState>>, request: Request) -> Response {
     let Some(panel) = state.panel.as_ref() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -452,11 +457,19 @@ pub(super) async fn read_public(State(state): State<Arc<AppState>>) -> Response 
         Ok(values) => values,
         Err(_) => return unavailable(),
     };
+    // Share the public budget with the model plaza. Forwarded headers are untrusted.
+    if let Some(ConnectInfo(peer)) = request.extensions().get::<ConnectInfo<SocketAddr>>()
+        && let Err(response) =
+            panel.check_public_ip(peer.ip(), values.get("panel_rate_limit_settings"))
+    {
+        return response;
+    }
     let utc_offset = match panel.store.server_utc_offset().await {
         Ok(offset) => offset,
         Err(_) => return unavailable(),
     };
-    let data = project(panel, &values, utc_offset);
+    let configured = crate::auth_http::ceremony::configured(&state);
+    let data = project(panel, configured, &values, utc_offset);
     (
         StatusCode::OK,
         Json(serde_json::json!({"code":0,"message":"success","data":data})),

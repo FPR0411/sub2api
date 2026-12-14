@@ -20,11 +20,12 @@ const MAX_STEP_UP_GRANTS: usize = 1_024;
 
 type TokenHash = [u8; 32];
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Challenge {
+    pub pending: Option<std::sync::Arc<crate::auth_http::pending_bind_login::Continuation>>,
     pub user_id: i64,
     pub version: i64,
-    expires_at: u64,
+    pub expires_at: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -86,6 +87,16 @@ impl TotpLogin {
     }
 
     pub fn issue(&self, user_id: i64, version: i64, now: u64) -> Result<String, SessionError> {
+        self.issue_for(user_id, version, now, None)
+    }
+
+    pub fn issue_for(
+        &self,
+        user_id: i64,
+        version: i64,
+        now: u64,
+        pending: Option<std::sync::Arc<crate::auth_http::pending_bind_login::Continuation>>,
+    ) -> Result<String, SessionError> {
         let token = random_hex::<32>()?;
         let hash = token_hash(&token).ok_or(SessionError::Unavailable)?;
         let mut state = self.state.lock().map_err(|_| SessionError::Unavailable)?;
@@ -106,6 +117,7 @@ impl TotpLogin {
         state.challenges.insert(
             hash,
             Challenge {
+                pending,
                 user_id,
                 version,
                 expires_at: now.saturating_add(LOGIN_TTL),
@@ -287,10 +299,11 @@ impl TotpLogin {
 
 impl LoginState {
     fn live_challenge(&self, hash: &TokenHash, now: u64) -> Result<Challenge, ChallengeError> {
-        let challenge = *self
+        let challenge = self
             .challenges
             .get(hash)
             .filter(|entry| entry.expires_at > now)
+            .cloned()
             .ok_or(ChallengeError::Invalid)?;
         self.check_attempts(challenge.user_id, now)?;
         Ok(challenge)

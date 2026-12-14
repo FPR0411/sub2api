@@ -1,4 +1,4 @@
-//! Shared experimental standard-group binding policy for writes. Callers must
+//! Standard and subscription group binding policy for API key writes. Callers
 //! lock the active user's row before calling and hold it until commit.
 use crate::{StoreError, database_error};
 
@@ -21,6 +21,24 @@ pub(crate) async fn authorize(
     let status: &str = row.try_get(0).map_err(db)?;
     if status != "active" {
         return Err(KeyGroupError::Denied);
+    }
+    if kind == "subscription" {
+        // Match GetActiveByUserIDAndGroupID: starts_at and standard grants
+        // do not participate. Lock the live owner/group row through commit.
+        // Evaluate expiry outside the locking CTE so a wait cannot reuse an
+        // earlier statement timestamp or a pre-lock projection.
+        let live = tx
+            .query_opt(
+                "WITH entitlement AS MATERIALIZED (
+                    SELECT expires_at FROM public.user_subscriptions
+                    WHERE user_id=$1 AND group_id=$2 AND deleted_at IS NULL
+                      AND status='active' FOR SHARE
+                 ) SELECT 1 FROM entitlement WHERE expires_at > clock_timestamp()",
+                &[&owner, &group],
+            )
+            .await
+            .map_err(db)?;
+        return live.map(|_| ()).ok_or(KeyGroupError::Denied);
     }
     if kind != "standard" {
         return Err(KeyGroupError::Unsupported);

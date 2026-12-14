@@ -123,8 +123,18 @@ impl AuthState {
         binding: &str,
         now: u64,
     ) -> Result<(String, LoginHold<'_>), SessionError> {
+        self.reserve_verified_login(user_id, version, binding, now, false)
+    }
+    pub fn reserve_verified_login(
+        &self,
+        user_id: i64,
+        version: i64,
+        binding: &str,
+        now: u64,
+        second_factor: bool,
+    ) -> Result<(String, LoginHold<'_>), SessionError> {
         let (token, session, hash) =
-            self.insert(user_id, version, binding, Issue::Held, now, false)?;
+            self.insert(user_id, version, binding, Issue::Held, now, second_factor)?;
         Ok((
             token,
             LoginHold(Rotation {

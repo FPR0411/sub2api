@@ -55,7 +55,7 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
         transport,
         panel,
     });
-    Ok(Router::new()
+    let router = Router::new()
         .route(
             "/health",
             get(|| async { Json(serde_json::json!({"status":"ok"})) }),
@@ -175,6 +175,38 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
             post(auth_http::pending_verify::send),
         )
         .route(
+            "/api/v1/auth/oauth/linuxdo/bind-login",
+            post(auth_http::pending_bind_login::linuxdo_bind_login),
+        )
+        .route(
+            "/api/v1/auth/oauth/linuxdo/create-account",
+            post(auth_http::pending_verify::linuxdo_create_account),
+        )
+        .route(
+            "/api/v1/auth/oauth/wechat/bind-login",
+            post(auth_http::pending_bind_login::wechat_bind_login),
+        )
+        .route(
+            "/api/v1/auth/oauth/wechat/create-account",
+            post(auth_http::pending_verify::wechat_create_account),
+        )
+        .route(
+            "/api/v1/auth/oauth/oidc/bind-login",
+            post(auth_http::pending_bind_login::oidc_bind_login),
+        )
+        .route(
+            "/api/v1/auth/oauth/oidc/create-account",
+            post(auth_http::pending_verify::oidc_create_account),
+        )
+        .route(
+            "/api/v1/auth/oauth/dingtalk/bind-login",
+            post(auth_http::pending_bind_login::dingtalk_bind_login),
+        )
+        .route(
+            "/api/v1/auth/oauth/dingtalk/create-account",
+            post(auth_http::pending_verify::dingtalk_create_account),
+        )
+        .route(
             "/api/v1/auth/oauth/pending/bind-login",
             post(auth_http::pending_bind_login::bind_login),
         )
@@ -215,8 +247,21 @@ pub fn application(mut config: config::RuntimeConfig) -> Result<Router, config::
             "/api/v1/auth/validate-invitation-code",
             post(auth_http::validate_invitation_code),
         )
-        .route("/api/v1/settings/public", get(public_settings::read_public))
-        .with_state(state))
+        .route("/api/v1/settings/public", get(public_settings::read_public));
+    let router = panel::self_announcements::routes(router);
+    let router = panel::self_monitors::routes(router);
+    let router = panel::self_notice::routes(router);
+    let router = panel::self_passkeys::routes(router);
+    let router = auth_http::ceremony::routes(router);
+    let router = auth_http::pending_complete::routes(router);
+    let router = panel::self_subscriptions::routes(router);
+    let router = panel::self_affiliate::routes(router);
+    let router = panel::self_redeem::routes(router);
+    let router = panel::self_recovery::routes(router);
+    let router = panel::self_channels::routes(router);
+    let router = panel::self_mcp::routes(router);
+    let router = panel::self_external::routes(router);
+    Ok(router.with_state(state))
 }
 
 fn api_error(status: StatusCode, code: &'static str, message: &'static str) -> Response {

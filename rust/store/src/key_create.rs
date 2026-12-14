@@ -4,7 +4,59 @@ use crate::{
     LocalStore, QuarantinedClient, StoreError, database_error,
     key_detail::{KEY_FIELDS, KeyDetail},
 };
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+#[derive(Default)]
+pub(crate) struct CustomFailures(Mutex<HashMap<i64, (u8, Instant)>>);
+
+impl CustomFailures {
+    // Go's Redis pipeline renews the full TTL on every collision. Only
+    // retain owner IDs, counts and deadlines. The owner row serializes writes.
+    const TTL: Duration = Duration::from_secs(24 * 60 * 60);
+    const CAPACITY: usize = 16_384;
+    fn allowed(&self, owner: i64, now: Instant) -> bool {
+        let mut entries = self.0.lock().expect("custom key failures");
+        if let Some(&(count, until)) = entries.get(&owner) {
+            return now >= until || count < 20;
+        }
+        if entries.len() >= Self::CAPACITY {
+            entries.retain(|_, (_, until)| now < *until);
+        }
+        entries.len() < Self::CAPACITY
+    }
+    fn record(&self, owner: i64, now: Instant) {
+        let mut entries = self.0.lock().expect("custom key failures");
+        if entries.len() >= Self::CAPACITY && !entries.contains_key(&owner) {
+            return;
+        }
+        let (count, until) = entries.entry(owner).or_insert((0, now));
+        *count = if now >= *until {
+            1
+        } else {
+            count.saturating_add(1)
+        };
+        *until = now + Self::TTL;
+    }
+}
+
+#[test]
+fn custom_conflicts_expire_one_day_after_last_conflict_per_user() {
+    let failures = CustomFailures::default();
+    let start = Instant::now();
+    for _ in 0..19 {
+        failures.record(7, start);
+    }
+    let later = start + Duration::from_secs(1800);
+    assert!(failures.allowed(7, later));
+    failures.record(7, later);
+    assert!(failures.allowed(8, later));
+    assert!(!failures.allowed(7, later + Duration::from_secs(86399)));
+    assert!(failures.allowed(7, later + Duration::from_secs(86400)));
+}
 
 pub struct GeneratedKey<'a> {
     pub credential: &'a str,
@@ -19,6 +71,10 @@ pub struct GeneratedKey<'a> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum KeyCreateError {
+    #[error("custom key unavailable")]
+    Unavailable,
+    #[error("custom key collision limit reached")]
+    CollisionLimit,
     #[error("invalid key request")]
     Invalid,
     #[error("user not found")]
@@ -50,7 +106,28 @@ impl LocalStore {
                 && digits
                     .bytes()
                     .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        }) || key.escaped_name.is_empty()
+        }) {
+            return Err(KeyCreateError::Invalid);
+        }
+        self.insert_key(owner_id, key, None).await
+    }
+
+    pub async fn create_custom_key(
+        &self,
+        owner_id: i64,
+        key: GeneratedKey<'_>,
+    ) -> Result<KeyDetail, KeyCreateError> {
+        self.insert_key(owner_id, key, Some(&self.custom_failures))
+            .await
+    }
+
+    async fn insert_key(
+        &self,
+        owner_id: i64,
+        key: GeneratedKey<'_>,
+        failures: Option<&CustomFailures>,
+    ) -> Result<KeyDetail, KeyCreateError> {
+        if key.escaped_name.is_empty()
             || key.escaped_name.chars().count() > 100
             || key.escaped_name.contains('\0')
             || !key.quota.is_finite()
@@ -85,6 +162,7 @@ impl LocalStore {
                 lease.object.as_mut().expect("owned until drop"),
                 owner_id,
                 key,
+                failures,
                 self.limits.statement_timeout,
             ),
         )
@@ -99,6 +177,7 @@ async fn create(
     client: &mut deadpool_postgres::Object,
     owner_id: i64,
     key: GeneratedKey<'_>,
+    failures: Option<&CustomFailures>,
     timeout: Duration,
 ) -> Result<KeyDetail, KeyCreateError> {
     let whitelist_json = key
@@ -127,6 +206,32 @@ async fn create(
                 KeyGroupError::Store(error) => KeyCreateError::Store(error),
             })?;
     }
+    if let Some(failures) = failures {
+        if !failures.allowed(owner_id, Instant::now()) {
+            return Err(KeyCreateError::CollisionLimit);
+        }
+        if !(16..=128).contains(&key.credential.len())
+            || !key
+                .credential
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err(KeyCreateError::Unavailable);
+        }
+        // Keep Go's error precedence when the owner has reached a creation cap.
+        if tx
+            .query_opt(
+                "SELECT 1 FROM public.api_keys WHERE key=$1",
+                &[&key.credential],
+            )
+            .await
+            .map_err(database_error)?
+            .is_some()
+        {
+            failures.record(owner_id, Instant::now());
+            return Err(KeyCreateError::Unavailable);
+        }
+    }
     // Count soft-deleted keys in the recent limit, so revocation never refunds it.
     let limits = tx.query_one(r#"SELECT
         EXISTS(SELECT 1 FROM public.api_keys WHERE user_id=$1 AND deleted_at IS NULL OFFSET 199 LIMIT 1),
@@ -144,11 +249,11 @@ async fn create(
         VALUES($1,$2,$3,$4,'active',$5::float8::numeric,
                statement_timestamp()+make_interval(days => $6::int),statement_timestamp(),statement_timestamp(),$7::text::jsonb,$8::text::jsonb,
                COALESCE($9::float8::numeric,0),COALESCE($10::float8::numeric,0),COALESCE($11::float8::numeric,0))
-        RETURNING *
+        ON CONFLICT (key) DO NOTHING RETURNING *
     ) SELECT id,to_jsonb(data)::text FROM (SELECT {KEY_FIELDS} FROM inserted) data"#
     );
     let row = tx
-        .query_one(
+        .query_opt(
             &query,
             &[
                 &owner_id,
@@ -166,6 +271,15 @@ async fn create(
         )
         .await
         .map_err(database_error)?;
+    let Some(row) = row else {
+        // Another owner may win between the lookup and insert. Count the
+        // conflict before releasing the owner row lock.
+        if let Some(failures) = failures {
+            failures.record(owner_id, Instant::now());
+            return Err(KeyCreateError::Unavailable);
+        }
+        return Err(StoreError::Unavailable.into());
+    };
     let id: i64 = row.try_get(0).map_err(database_error)?;
     let json: String = row.try_get(1).map_err(database_error)?;
     tx.execute(r#"INSERT INTO public.audit_logs(actor_user_id,actor_role,auth_method,action,method,path,status_code,extra)

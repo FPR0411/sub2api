@@ -1,4 +1,4 @@
-//! Only the issuing test router can check synthetic credentials. No completion.
+//! Only the issuing test router can check synthetic credentials. Completion requires an additional opt-in.
 use super::*;
 use sub2api_auth::password::PasswordWorker;
 use zeroize::Zeroizing;
@@ -23,7 +23,10 @@ fn enabled(mock: &Mock) -> crate::RuntimeConfig {
 }
 impl Probe {
     async fn start(mock: &Mock, compat: bool) -> Self {
-        let (mut b, jar, q) = configured_login(enabled(mock)).await;
+        Self::configured(enabled(mock), compat).await
+    }
+    async fn configured(cfg: crate::RuntimeConfig, compat: bool) -> Self {
+        let (mut b, jar, q) = configured_login(cfg).await;
         let (second, other, _) = b.f.user("user").await;
         let worker = PasswordWorker::new(Default::default()).unwrap();
         let hash = worker.hash(PASSWORD.as_bytes()).await.unwrap();
@@ -399,3 +402,6 @@ async fn preview_wait(expire: bool) {
 
 #[path = "pending_bind_rewards.rs"]
 mod reward_waits;
+
+#[path = "pending_bind_http.rs"]
+mod bind_http;

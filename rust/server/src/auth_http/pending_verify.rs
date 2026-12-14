@@ -1,6 +1,7 @@
 //! Only the isolated signup fixture may complete a new account after mailbox proof.
 use super::{
     AppState, Panel, bad_request, bounded_body, clock, failure, peer,
+    pending_bind_login::PendingRoute,
     pending_exchange::{outcome, projection, unsupported},
     rate, registration_captcha_error, registration_settings, unavailable, valid_address,
     valid_email,
@@ -212,11 +213,18 @@ async fn handle(
     capture: Option<SocketAddr>,
     signup_enabled: bool,
     action: Action,
+    route: PendingRoute,
     request: Request,
 ) -> Result<Response, Response> {
     let (key, limit) = match action {
         Action::SendCode => ("oauth-pending-send-verify-code", 5),
-        Action::CreateAccount => ("oauth-pending-create-account", 10),
+        Action::CreateAccount => match route {
+            PendingRoute::Generic => ("oauth-pending-create-account", 10),
+            PendingRoute::LinuxDo => ("oauth-linuxdo-create-account", 10),
+            PendingRoute::WeChat => ("oauth-wechat-create-account", 10),
+            PendingRoute::Oidc => ("oauth-oidc-create-account", 10),
+            PendingRoute::DingTalk => ("oauth-dingtalk-create-account", 10),
+        },
     };
     let addr = peer(&request);
     rate(&panel.auth_state, key, &addr, limit, clock()?)?;
@@ -245,12 +253,24 @@ async fn handle(
         .ok_or_else(|| deny(PendingExchange::NotFound))?;
     let browser = oauth_logout::pending_browser(&parts.headers)
         .ok_or_else(|| deny(PendingExchange::BrowserMismatch))?;
-    match panel
-        .store
-        .inspect_pending_registration(&token, &browser)
-        .await
-        .map_err(|_| deny(PendingExchange::Unavailable))?
-    {
+    let inspect = async || {
+        let context = if let Some(provider) = route.provider() {
+            panel
+                .store
+                .inspect_provider_pending_registration(&token, &browser, provider)
+                .await
+        } else {
+            panel
+                .store
+                .inspect_pending_registration(&token, &browser)
+                .await
+                .map(Some)
+        };
+        context
+            .map_err(|_| deny(PendingExchange::Unavailable))?
+            .ok_or_else(|| bad_request("Pending oauth session provider mismatch"))
+    };
+    match inspect().await? {
         PendingExchange::InvalidRegistration => {
             return Err(outcome(PendingExchange::InvalidRegistration));
         }
@@ -295,11 +315,7 @@ async fn handle(
             Err(ProfileError::Missing) => Err(unsupported()),
             Err(ProfileError::CredentialsChanged) => {
                 // A competing transition or logout may have won during lock wait.
-                let current = panel
-                    .store
-                    .inspect_pending_registration(&token, &browser)
-                    .await
-                    .unwrap_or(PendingExchange::Unavailable);
+                let current = inspect().await?;
                 Err(match current {
                     PendingExchange::InvalidRegistration => outcome(current),
                     PendingExchange::RegistrationContext => {
@@ -409,28 +425,79 @@ async fn handle(
 }
 
 pub(crate) async fn send(State(state): State<Arc<AppState>>, request: Request) -> Response {
-    respond(&state, Action::SendCode, request).await
+    respond(&state, Action::SendCode, PendingRoute::Generic, request).await
 }
 
 pub(crate) async fn create_account(
     State(state): State<Arc<AppState>>,
     request: Request,
 ) -> Response {
-    respond(&state, Action::CreateAccount, request).await
+    respond(
+        &state,
+        Action::CreateAccount,
+        PendingRoute::Generic,
+        request,
+    )
+    .await
 }
 
-async fn respond(state: &AppState, action: Action, request: Request) -> Response {
-    let mock = state
-        .linuxdo_mock
-        .as_ref()
-        .filter(|_| state.config.linuxdo_connect.local_pending_fixture);
+pub(crate) async fn linuxdo_create_account(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    respond(
+        &state,
+        Action::CreateAccount,
+        PendingRoute::LinuxDo,
+        request,
+    )
+    .await
+}
+
+pub(crate) async fn wechat_create_account(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    respond(&state, Action::CreateAccount, PendingRoute::WeChat, request).await
+}
+
+pub(crate) async fn oidc_create_account(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    respond(&state, Action::CreateAccount, PendingRoute::Oidc, request).await
+}
+
+pub(crate) async fn dingtalk_create_account(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    respond(
+        &state,
+        Action::CreateAccount,
+        PendingRoute::DingTalk,
+        request,
+    )
+    .await
+}
+
+async fn respond(
+    state: &AppState,
+    action: Action,
+    route: PendingRoute,
+    request: Request,
+) -> Response {
+    let mock = state.linuxdo_mock.as_ref().filter(|_| {
+        route.allows_linuxdo_fixture() && state.config.linuxdo_connect.local_pending_fixture
+    });
     let mut response = match state.panel.as_ref() {
         Some(panel) => handle(
             panel,
             mock,
             state.config.linuxdo_connect.local_mail_capture,
-            state.config.linuxdo_connect.local_signup_fixture,
+            route.allows_linuxdo_fixture() && state.config.linuxdo_connect.local_signup_fixture,
             action,
+            route,
             request,
         )
         .await

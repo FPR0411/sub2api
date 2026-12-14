@@ -41,6 +41,9 @@ pub struct LinuxDoConnect {
     /// Permit synthetic password checks and rollback-only adoption, never token issuance.
     #[serde(skip)]
     pub local_bind_login_fixture: bool,
+    /// Additional opt-in for committing a synthetic password binding.
+    #[serde(skip)]
+    pub local_bind_completion_fixture: bool,
     /// Only a test owning both the login fixture and SMTP capture can opt in.
     #[serde(skip)]
     pub local_signup_fixture: bool,
@@ -61,6 +64,7 @@ impl Default for LinuxDoConnect {
             local_pending_fixture: false,
             local_login_fixture: false,
             local_bind_login_fixture: false,
+            local_bind_completion_fixture: false,
             local_signup_fixture: false,
             local_mail_capture: None,
         }
@@ -229,6 +233,13 @@ impl RuntimeConfig {
         if self.linuxdo_connect.local_login_fixture && !self.linuxdo_connect.local_pending_fixture {
             return Err(ConfigError(
                 "LinuxDo login fixture requires the pending fixture",
+            ));
+        }
+        if self.linuxdo_connect.local_bind_completion_fixture
+            && !self.linuxdo_connect.local_bind_login_fixture
+        {
+            return Err(ConfigError(
+                "LinuxDo binding completion requires the bind-login fixture",
             ));
         }
         if self.linuxdo_connect.local_bind_login_fixture
@@ -518,6 +529,25 @@ mod transport_configuration_tests {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PanelConfig {
+    /// Browser authorization preparation in synthetic tests only.
+    #[serde(skip)]
+    pub local_external_fixture: bool,
+    /// In-process provider double and independent, ephemeral test signing key.
+    #[serde(skip)]
+    pub local_wechat_payment: Option<LocalWechatPayment>,
+    /// Canonical public MCP resource origin. Never derived from request headers.
+    #[serde(default)]
+    pub mcp_public_url: Option<String>,
+    /// Test-owned ephemeral SMTP listener, never configured through JSON.
+    #[serde(skip)]
+    pub local_mail_capture: Option<SocketAddr>,
+    /// Ceremonies additionally require an explicit relying party and exact trusted origins.
+    #[serde(default)]
+    pub webauthn_enabled: bool,
+    #[serde(default)]
+    pub webauthn_rp_id: String,
+    #[serde(default)]
+    pub webauthn_origins: Vec<String>,
     pub database_url: String,
     pub jwt_secret: String,
     #[serde(default = "standard_run_mode")]
@@ -525,6 +555,14 @@ pub struct PanelConfig {
     #[serde(default)]
     pub totp_encryption_key: Option<String>,
 }
+/// Only available when constructing the application directly in a test.
+#[derive(Clone)]
+pub struct LocalWechatPayment {
+    pub exchange: fn(&str) -> Option<(String, String)>,
+    pub signing_key: zeroize::Zeroizing<[u8; 32]>,
+    pub now: fn() -> u64,
+}
+
 fn standard_run_mode() -> String {
     "standard".into()
 }

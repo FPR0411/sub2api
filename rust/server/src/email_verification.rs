@@ -372,7 +372,9 @@ impl Smtp {
         capture: SocketAddr,
     ) -> Result<Self, EmailError> {
         let smtp = Self::from_settings(values)?;
-        if smtp.endpoint != capture
+        if capture.ip() != std::net::Ipv4Addr::LOCALHOST
+            || capture.port() < 1024
+            || smtp.endpoint != capture
             || smtp.from != "sender@example.invalid"
             || values.get("smtp_use_tls") != Some("false")
         {
@@ -382,6 +384,49 @@ impl Smtp {
     }
 
     async fn deliver(&self, to: &str, code: &[u8; 6]) -> Result<(), EmailError> {
+        let code = std::str::from_utf8(code).map_err(|_| EmailError::Unavailable)?;
+        let message = Zeroizing::new(format!(
+            "From: <{}>\r\nTo: <{to}>\r\nSubject: [Sub2API] Email Verification Code\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nYour verification code is:\r\n{code}\r\nIt expires in 15 minutes.\r\n.\r\n",
+            self.from
+        ));
+        self.send_message(to, &message).await
+    }
+
+    /// Only the test-owned, numeric-loopback capture can accept reset links.
+    pub(super) async fn deliver_reset(&self, to: &str, link: &str) -> Result<(), EmailError> {
+        if self.endpoint.ip() != std::net::Ipv4Addr::LOCALHOST
+            || self.endpoint.port() < 1024
+            || self.from != "sender@example.invalid"
+            || !valid_address(to)
+            || !to.to_ascii_lowercase().ends_with("@example.invalid")
+            || link.len() > 960
+            || !link.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(EmailError::Unconfigured);
+        }
+        {
+            let url = reqwest::Url::parse(link).map_err(|_| EmailError::Unconfigured)?;
+            if url.scheme() != "http"
+                || url.host_str() != Some("127.0.0.1")
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.path() != "/reset-password"
+                || url.query().is_none()
+                || url.fragment().is_some()
+            {
+                return Err(EmailError::Unconfigured);
+            }
+        }
+        let message = Zeroizing::new(format!(
+            "From: <{}>\r\nTo: <{to}>\r\nSubject: [Sub2API] Password Reset\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n{link}\r\n.\r\n",
+            self.from
+        ));
+        tokio::time::timeout(SMTP_TIMEOUT, self.send_message(to, &message))
+            .await
+            .map_err(|_| EmailError::Unavailable)?
+    }
+
+    async fn send_message(&self, to: &str, message: &str) -> Result<(), EmailError> {
         let stream = TcpStream::connect(self.endpoint)
             .await
             .map_err(|_| EmailError::Unavailable)?;
@@ -391,12 +436,7 @@ impl Smtp {
         command(&mut io, &format!("MAIL FROM:<{}>\r\n", self.from), &[250]).await?;
         command(&mut io, &format!("RCPT TO:<{to}>\r\n"), &[250, 251]).await?;
         command(&mut io, "DATA\r\n", &[354]).await?;
-        let code = std::str::from_utf8(code).map_err(|_| EmailError::Unavailable)?;
-        let message = Zeroizing::new(format!(
-            "From: <{}>\r\nTo: <{to}>\r\nSubject: [Sub2API] Email Verification Code\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nYour verification code is:\r\n{code}\r\nIt expires in 15 minutes.\r\n.\r\n",
-            self.from
-        ));
-        command(&mut io, &message, &[250]).await?;
+        command(&mut io, message, &[250]).await?;
         // The SMTP server has accepted the message. Closing this connection is sufficient.
         Ok(())
     }

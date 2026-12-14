@@ -36,6 +36,17 @@ pub(super) mod linuxdo_exchange;
 pub(super) mod linuxdo_start;
 pub(super) mod oauth_logout;
 pub(super) use identity_start::start_identity_binding;
+pub(super) mod self_affiliate;
+pub(super) mod self_announcements;
+pub(super) mod self_channels;
+pub(super) mod self_external;
+pub(super) mod self_mcp;
+pub(super) mod self_monitors;
+pub(super) mod self_notice;
+pub(super) mod self_passkeys;
+pub(super) mod self_recovery;
+pub(super) mod self_redeem;
+pub(super) mod self_subscriptions;
 mod totp;
 pub(super) use admin_key::revoke_legacy_admin_key;
 pub(super) use totp::{
@@ -51,11 +62,33 @@ pub(super) struct Panel {
     pub(super) auth_state: crate::refresh::AuthState,
     pub(super) email_verification: crate::email_verification::EmailVerification,
     pub(super) totp_login: Option<crate::totp_login::TotpLogin>,
+    pub(super) ceremonies: crate::auth_http::ceremony::Ceremonies,
     rate_limiter: PanelRateLimiter,
     profile_writes: Arc<tokio::sync::Semaphore>,
 }
 
 impl Panel {
+    pub(super) fn check_public_ip(
+        &self,
+        ip: std::net::IpAddr,
+        settings: Option<&str>,
+    ) -> Result<(), Response> {
+        self.rate_limiter
+            .check_public(ip, settings)
+            .map_err(|wait| {
+                let seconds = (wait.as_secs() + u64::from(wait.subsec_nanos() != 0)).max(1);
+                let mut response = error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "RATE_LIMITED",
+                    "Too many requests, please slow down and try again later",
+                );
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, seconds.into());
+                response
+            })
+    }
+
     pub(super) fn open(
         config: &PanelConfig,
         timezone: &str,
@@ -71,6 +104,7 @@ impl Panel {
                 .expect("default password limits are valid"),
             auth_state: crate::refresh::AuthState::default(),
             email_verification: crate::email_verification::EmailVerification::default(),
+            ceremonies: Default::default(),
             totp_login: config
                 .totp_key()?
                 .map(|key| crate::totp_login::TotpLogin::new(&key))
@@ -376,6 +410,14 @@ async fn authenticate(
         settings,
         session_id: claims.sid,
     })
+}
+
+pub(super) fn authenticated_owner<'a>(
+    state: &'a AppState,
+    request: &'a Request,
+) -> impl Future<Output = Result<Identity, Response>> + Send + use<'a> {
+    let auth = authenticate_global_request(state, request);
+    async move { Ok(auth.await?.user) }
 }
 
 fn authenticate_global_request<'a>(
@@ -1762,13 +1804,6 @@ pub(super) async fn create_key(State(state): State<Arc<AppState>>, request: Requ
             "Invalid request: key name, quota, limits or expiration",
         );
     }
-    if input.custom_key.as_ref().is_some_and(|key| !key.is_empty()) {
-        return handler_error(
-            StatusCode::NOT_IMPLEMENTED,
-            501,
-            "Custom keys are not supported in this build",
-        );
-    }
     if input
         .ip_whitelist
         .as_deref()
@@ -1784,19 +1819,26 @@ pub(super) async fn create_key(State(state): State<Arc<AppState>>, request: Requ
         )
             .into_response();
     }
-    let mut random = [0u8; 32];
-    if getrandom::fill(&mut random).is_err() {
-        return handler_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            500,
-            "Failed to generate API key",
-        );
-    }
-    let mut credential = String::with_capacity(67);
-    credential.push_str("sk-");
-    for byte in random {
-        write!(&mut credential, "{byte:02x}").expect("writing to String is infallible");
-    }
+    let custom = input.custom_key.filter(|v| !v.is_empty());
+    let is_custom = custom.is_some();
+    let credential = zeroize::Zeroizing::new(if let Some(value) = custom {
+        value
+    } else {
+        let mut random = [0u8; 32];
+        if getrandom::fill(&mut random).is_err() {
+            return handler_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                500,
+                "Failed to generate API key",
+            );
+        }
+        let mut credential = String::with_capacity(67);
+        credential.push_str("sk-");
+        for byte in random {
+            write!(&mut credential, "{byte:02x}").expect("writing to String is infallible");
+        }
+        credential
+    });
     let name = escaped_key_name(&input.name);
     let key = GeneratedKey {
         credential: &credential,
@@ -1808,13 +1850,20 @@ pub(super) async fn create_key(State(state): State<Arc<AppState>>, request: Requ
         ip_blacklist: input.ip_blacklist.as_deref(),
         rate_limits: rates,
     };
-    let detail = match panel.store.create_generated_key(auth.user.id, key).await {
+    let created = if is_custom {
+        panel.store.create_custom_key(auth.user.id, key).await
+    } else {
+        panel.store.create_generated_key(auth.user.id, key).await
+    };
+    let detail = match created {
         Ok(detail) => detail,
+        Err(KeyCreateError::Unavailable) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"code":400,"reason":"API_KEY_UNAVAILABLE","message":"unable to use this key, please choose another"}))).into_response(),
+        Err(KeyCreateError::CollisionLimit) => return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({"code":429,"reason":"API_KEY_RATE_LIMITED","message":"too many failed attempts, please try again later"}))).into_response(),
         Err(KeyCreateError::Invalid) => return handler_error(StatusCode::BAD_REQUEST, 400, "Invalid request: key name, quota, limits or expiration"),
         Err(KeyCreateError::MissingUser) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({"code":404,"message":"user not found","reason":"USER_NOT_FOUND"}))).into_response(),
         Err(KeyCreateError::MissingGroup) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({"code":404,"message":"group not found","reason":"GROUP_NOT_FOUND"}))).into_response(),
         Err(KeyCreateError::GroupDenied) => return (StatusCode::FORBIDDEN, Json(serde_json::json!({"code":403,"message":"user is not allowed to bind this group","reason":"GROUP_NOT_ALLOWED"}))).into_response(),
-        Err(KeyCreateError::UnsupportedGroup) => return handler_error(StatusCode::NOT_IMPLEMENTED, 501, "Subscription binding is not supported in this build"),
+        Err(KeyCreateError::UnsupportedGroup) => return handler_error(StatusCode::NOT_IMPLEMENTED, 501, "Unsupported group type"),
         Err(KeyCreateError::HourlyLimit) => return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({"code":429,"message":"too many api keys created recently, please try again later","reason":"API_KEY_CREATE_RATE_LIMITED"}))).into_response(),
         Err(KeyCreateError::ActiveLimit) => return (StatusCode::FORBIDDEN, Json(serde_json::json!({"code":403,"message":"api key count limit reached, please delete unused keys first","reason":"API_KEY_COUNT_EXCEEDED"}))).into_response(),
         Err(KeyCreateError::OutcomeUnknown) => return handler_error(StatusCode::INTERNAL_SERVER_ERROR, 500, "Creation outcome could not be confirmed; reload key list"),

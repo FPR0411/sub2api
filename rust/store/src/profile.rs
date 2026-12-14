@@ -105,6 +105,10 @@ pub enum ProfileError {
     CredentialsChanged,
     #[error("subscription group unavailable for first bind")]
     GrantUnavailable,
+    #[error("binding requires an administrator")]
+    BindAdminOnly,
+    #[error("binding requires second factor")]
+    BindSecondFactor,
     #[error("profile update outcome not confirmed")]
     OutcomeUnknown,
     #[error(transparent)]

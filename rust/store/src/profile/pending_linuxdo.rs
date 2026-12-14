@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 // Binding requires two explicit choices. A new login decision defaults each
 // omitted choice to false. Never accept a caller-supplied URL or name.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub struct LinuxDoFixtureChoice {
     pub adopt_name: bool,
     pub adopt_avatar: bool,

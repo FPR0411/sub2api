@@ -8,7 +8,7 @@ JOIN public.auth_identities i ON i.id=d.identity_id AND i.user_id=$3
     AND i.provider_type=s.provider_type AND i.provider_key=s.provider_key
     AND i.provider_subject=s.provider_subject
 JOIN public.users u ON u.id=i.user_id AND u.email=$4 AND u.status='active'
-    AND u.deleted_at IS NULL AND NOT u.totp_enabled
+    AND u.deleted_at IS NULL AND u.totp_enabled=$8
 WHERE s.id=$1 AND s.xmin::text::bigint=$2 AND s.intent='login'
   AND s.provider_type='linuxdo' AND s.provider_key='linuxdo'
   AND s.target_user_id IS NOT DISTINCT FROM $5::bigint

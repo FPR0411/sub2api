@@ -56,6 +56,7 @@ pub fn validate_timezone_text(name: &str) -> Result<(), StoreError> {
 pub struct LocalStore {
     pool: Pool,
     admission: Arc<Semaphore>,
+    custom_failures: Arc<key_create::CustomFailures>,
     limits: StoreLimits,
     server_timezone: Arc<str>,
 }
@@ -155,6 +156,7 @@ impl LocalStore {
         Ok(Self {
             pool,
             admission: Arc::new(Semaphore::new(limits.admitted)),
+            custom_failures: Arc::default(),
             limits,
             server_timezone: Arc::from(DEFAULT_SERVER_TIMEZONE),
         })
@@ -401,3 +403,24 @@ mod tests {
 
 pub mod api_key;
 pub mod profile;
+
+pub mod self_announcements;
+
+pub mod self_monitors;
+
+pub mod self_notice;
+
+pub mod ceremony;
+pub mod self_passkeys;
+
+pub mod self_subscriptions;
+
+pub mod self_affiliate;
+
+pub mod self_redeem;
+
+pub mod self_recovery;
+
+pub mod self_channels;
+
+pub mod self_mcp;

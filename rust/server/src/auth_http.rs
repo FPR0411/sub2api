@@ -1,7 +1,10 @@
 //! Real database/password login with explicitly process-local refresh sessions.
 //! This transport is experimental: auth state is process-local.
+pub(super) mod ceremony;
+mod ceremony_codec;
 pub(super) mod email_binding;
 pub(super) mod pending_bind_login;
+pub(super) mod pending_complete;
 pub(super) mod pending_exchange;
 pub(super) mod pending_verify;
 
@@ -252,12 +255,26 @@ fn reserve_pair<'a>(
     user: &Identity,
     binding: &str,
 ) -> Option<(crate::refresh::LoginHold<'a>, Value)> {
+    reserve_verified_pair(panel, user, binding, false)
+}
+fn reserve_verified_pair<'a>(
+    panel: &'a Panel,
+    user: &Identity,
+    binding: &str,
+    second_factor: bool,
+) -> Option<(crate::refresh::LoginHold<'a>, Value)> {
     let now = clock().ok()?;
     let version = derived_token_version(&user.email, user.password_hash.expose_secret(), 0);
-    let (refresh, hold) = panel
-        .auth_state
-        .reserve_login(user.id, version, binding, now)
-        .ok()?;
+    let (refresh, hold) = if second_factor {
+        panel
+            .auth_state
+            .reserve_verified_login(user.id, version, binding, now, true)
+    } else {
+        panel
+            .auth_state
+            .reserve_login(user.id, version, binding, now)
+    }
+    .ok()?;
     let pair = signed_pair(panel, user, &refresh, hold.session(), now).ok()?;
     Some((hold, pair))
 }
@@ -486,6 +503,8 @@ pub(super) async fn login_totp(State(state): State<Arc<AppState>>, request: Requ
     if let Err(response) = rate(&panel.auth_state, "auth-login-2fa", &peer, 20, now) {
         return response;
     }
+    let proof = pending_bind_login::factor_cookie(&request);
+    let secure = crate::panel::bind_cookie::secure(&request);
     let req: LoginTotpRequest = match body(request).await {
         Ok(input) => input,
         Err(response) => return response,
@@ -533,6 +552,13 @@ pub(super) async fn login_totp(State(state): State<Arc<AppState>>, request: Requ
         Ok(value) => value,
         Err(response) => return response,
     };
+    if challenge
+        .pending
+        .as_ref()
+        .is_some_and(|p| !p.matches(&state, &user, proof, secure))
+    {
+        return challenge_error(ChallengeError::Invalid);
+    }
     let valid = match totp.verify(encrypted.expose_secret(), &req.totp_code, now) {
         Ok(valid) => valid,
         Err(_) => {
@@ -545,6 +571,11 @@ pub(super) async fn login_totp(State(state): State<Arc<AppState>>, request: Requ
     };
     if let Err(error) = totp.finish(&req.temp_token, now, valid) {
         return challenge_error(error);
+    }
+    if let Some(pending) = challenge.pending {
+        return pending
+            .finish(&state, panel, &user, &bound, challenge.expires_at)
+            .await;
     }
     login_response(panel, &user, version, &bound, &settings, now, true).await
 }

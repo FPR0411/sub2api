@@ -21,12 +21,24 @@ pub(super) enum Guard {
     SecondFactor,
 }
 
+#[cfg(test)]
 pub(super) async fn lock(
     tx: &Transaction<'_>,
     receipt: LinuxDoFixtureReceipt,
     token: &str,
     browser: &str,
     verified: &Identity,
+) -> Result<Guard, ProfileError> {
+    lock_for(tx, receipt, token, browser, verified, false).await
+}
+
+async fn lock_for(
+    tx: &Transaction<'_>,
+    receipt: LinuxDoFixtureReceipt,
+    token: &str,
+    browser: &str,
+    verified: &Identity,
+    second_factor: bool,
 ) -> Result<Guard, ProfileError> {
     let Authority::Choice(stamp) = receipt.authority else {
         return Err(ProfileError::CredentialsChanged);
@@ -123,8 +135,18 @@ pub(super) async fn lock(
         return Ok(Guard::AdminOnly);
     }
     // Never fall through to a one-factor path for an enrolled account.
-    if user.totp_enabled {
+    if user.totp_enabled && !second_factor {
         return Ok(Guard::SecondFactor);
+    }
+    if second_factor {
+        let secret = verified
+            .totp_secret_encrypted
+            .as_ref()
+            .ok_or(ProfileError::CredentialsChanged)?;
+        if !user.totp_enabled || user.totp_secret_encrypted.as_ref().is_none_or(|s|s.expose_secret()!=secret.expose_secret())
+            || tx.query_opt("SELECT 1 FROM public.settings WHERE key='totp_enabled' AND value='true' FOR SHARE",&[]).await.map_err(read_error)?.is_none() {
+            return Err(ProfileError::CredentialsChanged);
+        }
     }
     Ok(Guard::Checked {
         binding,
@@ -162,6 +184,15 @@ pub(super) async fn stage(
     input: LinuxDoFixtureBindLogin<'_>,
     timezone: &str,
 ) -> Result<Staged, ProfileError> {
+    stage_for(tx, input, timezone, false).await
+}
+
+async fn stage_for(
+    tx: &Transaction<'_>,
+    input: LinuxDoFixtureBindLogin<'_>,
+    timezone: &str,
+    second_factor: bool,
+) -> Result<Staged, ProfileError> {
     let LinuxDoFixtureBindLogin {
         receipt,
         token,
@@ -169,20 +200,29 @@ pub(super) async fn stage(
         verified,
         choice,
     } = input;
-    let (display_name, avatar, binding) = match lock(tx, receipt, token, browser, verified).await? {
-        Guard::AdminOnly => return Ok(Staged::AdminOnly),
-        Guard::SecondFactor => return Ok(Staged::SecondFactor),
-        Guard::Checked {
-            display_name,
-            avatar,
-            binding,
-        } => (display_name, avatar, binding),
-    };
+    let (display_name, avatar, binding) =
+        match lock_for(tx, receipt, token, browser, verified, second_factor).await? {
+            Guard::AdminOnly => return Ok(Staged::AdminOnly),
+            Guard::SecondFactor => return Ok(Staged::SecondFactor),
+            Guard::Checked {
+                display_name,
+                avatar,
+                binding,
+            } => (display_name, avatar, binding),
+        };
     let edits = choice
         .select(Some(&display_name), Some(&avatar))
         .ok_or(ProfileError::Missing)?;
     edits
-        .insert_choice_identity(tx, receipt, NewIdentityOwner::VerifiedExisting(verified.id))
+        .insert_choice_identity(
+            tx,
+            receipt,
+            if second_factor {
+                NewIdentityOwner::VerifiedWithTotp(verified.id)
+            } else {
+                NewIdentityOwner::VerifiedExisting(verified.id)
+            },
+        )
         .await?;
     // Match applyPendingOAuthBindingTx: claim and apply defaults after
     // the decision, before the avatar. A failed term aborts the unit.
@@ -215,6 +255,7 @@ pub(super) async fn ensure_staged(
                 &target,
                 &stamp.verify,
                 &stamp.force,
+                &verified.totp_enabled,
             ],
         )
         .await
@@ -239,11 +280,34 @@ impl LocalStore {
         prepare: impl FnOnce(&Identity, bool) -> Option<T>,
         ready: impl FnOnce(&T) -> bool,
     ) -> Result<(T, Identity), ProfileError> {
+        self.complete_binding(input, false, prepare, ready).await
+    }
+
+    /// Only after the trusted adapter has consumed the matching one-time
+    /// password challenge and verified the exact current encrypted TOTP key.
+    pub async fn complete_linuxdo_fixture_bind_after_totp<T>(
+        &self,
+        input: LinuxDoFixtureBindLogin<'_>,
+        prepare: impl FnOnce(&Identity, bool) -> Option<T>,
+        ready: impl FnOnce(&T) -> bool,
+    ) -> Result<(T, Identity), ProfileError> {
+        self.complete_binding(input, true, prepare, ready).await
+    }
+
+    async fn complete_binding<T>(
+        &self,
+        input: LinuxDoFixtureBindLogin<'_>,
+        second_factor: bool,
+        prepare: impl FnOnce(&Identity, bool) -> Option<T>,
+        ready: impl FnOnce(&T) -> bool,
+    ) -> Result<(T, Identity), ProfileError> {
         let (receipt, verified) = (input.receipt, input.verified);
         self.identity_write(async move |tx| {
-            let staged = stage(tx, input, &self.server_timezone).await?;
-            let Staged::Checked { binding, .. } = staged else {
-                return Err(ProfileError::CredentialsChanged);
+            let staged = stage_for(tx, input, &self.server_timezone, second_factor).await?;
+            let binding = match staged {
+                Staged::Checked { binding, .. } => binding,
+                Staged::AdminOnly => return Err(ProfileError::BindAdminOnly),
+                Staged::SecondFactor => return Err(ProfileError::BindSecondFactor),
             };
             // Adoption and first-bind defaults may have changed the profile.
             // Reserve against the actual row the transaction will publish.

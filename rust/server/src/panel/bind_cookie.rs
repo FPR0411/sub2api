@@ -79,7 +79,7 @@ pub(crate) async fn issue(State(state): State<Arc<AppState>>, request: Request) 
     response
 }
 
-pub(super) fn pairs(headers: &axum::http::HeaderMap) -> impl Iterator<Item = (&str, &[u8])> {
+pub(crate) fn pairs(headers: &axum::http::HeaderMap) -> impl Iterator<Item = (&str, &[u8])> {
     headers
         .get_all(axum::http::header::COOKIE)
         .iter()
